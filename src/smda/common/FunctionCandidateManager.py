@@ -643,6 +643,28 @@ class FunctionCandidateManager:
             index -= 1
         return None
 
+    def _ehFrameSection(self):
+        """(virtual address, size) of the image's `.eh_frame` section, or None.
+
+        ELF images carry one, and so do PE images built with DWARF unwinding (mingw-w64 i686,
+        and the Rust and Go toolchains that link with it). On a PE the section address is
+        relative to the image base.
+        """
+        lief_binary = self.disassembly.binary_info.getLiefBinary()
+        if isinstance(lief_binary, lief.ELF.Binary):
+            image_base = 0
+        elif isinstance(lief_binary, lief.PE.Binary):
+            image_base = self.disassembly.binary_info.base_addr
+        else:
+            return None
+        # a PE section name is cut to eight bytes once the string table holding the long one is
+        # stripped
+        names = (".eh_frame", ".eh_fram") if isinstance(lief_binary, lief.PE.Binary) else (".eh_frame",)
+        eh_frame = next((section for section in lief_binary.sections if section.name in names), None)
+        if eh_frame is None or not eh_frame.virtual_address or not eh_frame.size:
+            return None
+        return image_base + eh_frame.virtual_address, eh_frame.size
+
     def ehFrameFdeRanges(self):
         """(start, end) for every FDE the image's own `.eh_frame` section declares.
 
@@ -655,20 +677,19 @@ class FunctionCandidateManager:
             return self._eh_frame_fde_ranges
         ranges = []
         binary_info = self.disassembly.binary_info
-        lief_binary = binary_info.getLiefBinary()
-        if isinstance(lief_binary, lief.ELF.Binary):
-            eh_frame = next((section for section in lief_binary.sections if section.name == ".eh_frame"), None)
-            if eh_frame is not None and eh_frame.virtual_address and eh_frame.size:
-                section_bytes = self.disassembly.getBytes(eh_frame.virtual_address, eh_frame.size)
-                if section_bytes:
-                    pointer_size = 8 if binary_info.bitness == 64 else 4
-                    ranges = sorted(
-                        (start, start + length)
-                        for start, length in decodeEhFrameFdeRanges(
-                            bytes(section_bytes), eh_frame.virtual_address, pointer_size=pointer_size
-                        )
-                        if length
+        eh_frame = self._ehFrameSection()
+        if eh_frame is not None:
+            eh_frame_va, eh_frame_size = eh_frame
+            section_bytes = self.disassembly.getBytes(eh_frame_va, eh_frame_size)
+            if section_bytes:
+                pointer_size = 8 if binary_info.bitness == 64 else 4
+                ranges = sorted(
+                    (start, start + length)
+                    for start, length in decodeEhFrameFdeRanges(
+                        bytes(section_bytes), eh_frame_va, pointer_size=pointer_size
                     )
+                    if length
+                )
         self._eh_frame_fde_ranges = ranges
         self._eh_frame_fde_starts = [start for start, _ in ranges]
         return ranges
@@ -686,19 +707,18 @@ class FunctionCandidateManager:
             return self._declared_landing_pads
         pads = set()
         binary_info = self.disassembly.binary_info
-        lief_binary = binary_info.getLiefBinary()
-        if isinstance(lief_binary, lief.ELF.Binary):
-            eh_frame = next((section for section in lief_binary.sections if section.name == ".eh_frame"), None)
-            if eh_frame is not None and eh_frame.virtual_address and eh_frame.size:
-                section_bytes = self.disassembly.getBytes(eh_frame.virtual_address, eh_frame.size)
-                if section_bytes:
-                    pointer_size = 8 if binary_info.bitness == 64 else 4
-                    pads = decodeEhFrameLandingPads(
-                        bytes(section_bytes),
-                        eh_frame.virtual_address,
-                        lambda addr, length: bytes(self.disassembly.getBytes(addr, length) or b""),
-                        pointer_size=pointer_size,
-                    )
+        eh_frame = self._ehFrameSection()
+        if eh_frame is not None:
+            eh_frame_va, eh_frame_size = eh_frame
+            section_bytes = self.disassembly.getBytes(eh_frame_va, eh_frame_size)
+            if section_bytes:
+                pointer_size = 8 if binary_info.bitness == 64 else 4
+                pads = decodeEhFrameLandingPads(
+                    bytes(section_bytes),
+                    eh_frame_va,
+                    lambda addr, length: bytes(self.disassembly.getBytes(addr, length) or b""),
+                    pointer_size=pointer_size,
+                )
         self._declared_landing_pads = pads
         return pads
 

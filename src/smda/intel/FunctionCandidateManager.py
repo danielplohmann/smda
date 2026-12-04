@@ -7,6 +7,7 @@ prologue byte-pattern seeding, jmp/call-pointer and PLT stub-chain discovery,
 PE x64 ``.pdata`` exception-record seeding, and the NOP/padding-aware gap scan.
 """
 
+import bisect
 import logging
 import re
 import struct
@@ -20,8 +21,10 @@ from .definitions import (
     COMMON_PROLOGUES,
     DEFAULT_PROLOGUES,
     DEFAULT_PROLOGUES_64,
+    END_INS,
     ENDBR64_BYTES,
     GAP_SEQUENCES,
+    JMP_INS,
 )
 from .FunctionCandidate import FunctionCandidate
 
@@ -112,7 +115,7 @@ _FAILED_GAP_RESUME_WINDOW = 4096
 #: that follows padding without being aligned is padding inside something else.
 _ENTRY_ALIGNMENT = 16
 #: Instructions after which straight-line code has nowhere to fall through to.
-_STRAIGHT_LINE_TERMINATORS = frozenset({"ret", "retn", "jmp", "ljmp", "hlt", "ud2"})
+_STRAIGHT_LINE_TERMINATORS = END_INS | JMP_INS
 
 
 class FunctionCandidateManager(_CommonFunctionCandidateManager):
@@ -221,6 +224,26 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             end += size
             last_mnemonic = mnemonic.split(" ")[-1]
         self.failed_gap_extent_end = end if last_mnemonic in _STRAIGHT_LINE_TERMINATORS else None
+
+    def _skipCodeInGap(self, address):
+        """The next address past the code at `address`, while still inside the gap it sits in.
+
+        The gap map is snapshotted once, so functions analysed since can cover the start of a
+        gap and leave the rest of it open. Jumping to the next gap from there abandons that rest.
+        """
+        gaps = self.function_gaps
+        index = bisect.bisect_right(gaps, address, key=lambda gap: gap[0]) - 1
+        if index < 0 or address >= gaps[index][1]:
+            return self.getNextGap()
+        gap_end = gaps[index][1]
+        code_map = self.disassembly.code_map
+        if gap_end not in code_map:
+            # only a gap closed by code on both sides: the scan has no end of its own and stops
+            # where it meets code, which the edge gaps of a code area do not provide
+            return self.getNextGap()
+        while address < gap_end and address in code_map:
+            address += 1
+        return address if address < gap_end else self.getNextGap()
 
     def _failedGapResumeTarget(self):
         """The first address past the next int3 run after the failed candidate, when aligned.
@@ -426,14 +449,15 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                     "nextGapCandidate() gap_ptr is already inside code map: 0x%08x",
                     self.gap_pointer,
                 )
-                self.gap_pointer = self.getNextGap()
+                self.gap_pointer = self._skipCodeInGap(self.gap_pointer)
                 continue
             # Three rules refuse a gap candidate on evidence the image itself declares, and
             # each resumes the scan at what its own structure says the address belongs to.
-            # They are format-disjoint in practice -- `_pdata_ranges` is only ever filled from
-            # a PE exception directory, and both .eh_frame rules decode nothing unless lief
-            # reports an ELF -- so the order below is about cost and selectivity, not about
-            # arbitrating a contested address. Cheapest test first, and the landing-pad rule
+            # They rarely meet -- `_pdata_ranges` is only ever filled from a PE exception
+            # directory, and both .eh_frame rules decode nothing unless the image carries that
+            # section (ELF, and PE built with DWARF unwinding: 32-bit without an exception
+            # directory, or 64-bit next to one, where the .pdata rule runs first) -- so the order
+            # below is about cost and selectivity, not about arbitrating a contested address. Cheapest test first, and the landing-pad rule
             # ahead of the range rule because it is the more selective of the two: a pad is
             # interior by construction and needs no recovered entry to say so, while the range
             # rule waits for one.
