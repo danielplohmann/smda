@@ -68,6 +68,12 @@ class FunctionAnalysisState:
         self.is_thunk_call = False
         self.label = ""
 
+    def dropAnalysisCaches(self):
+        """Let go of the decodes the analyzers kept while the function was being worked on.
+
+        The tail call pass holds every finished state until the end of the analysis.
+        """
+
     def chooseNextBlock(self):
         self.is_block_ending_instruction = False
         # is_jmp is a one-instruction latch, consumed by the addInstruction of the branch

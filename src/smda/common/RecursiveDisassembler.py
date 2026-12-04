@@ -557,6 +557,7 @@ class RecursiveDisassembler:
                 self.indcall_analyzer.resolveComputedImportSlots(state)
             if self.config.RECORD_IMPORT_SLOT_LOADS:
                 self.backend.recordImportSlotLoads(self, state)
+            state.dropAnalysisCaches()
             # finalizeFunction is the only place that flushes TailcallAnalyzer's per-function
             # jumps into its cross-function state, and initFunction() clears them at the start
             # of every function - so gating it on RESOLVE_REGISTER_CALLS made RESOLVE_TAILCALLS

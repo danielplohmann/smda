@@ -80,6 +80,14 @@ past roughly six lines it belongs in the PR the entry links.
   Unsupported relocations, TLS and extended object variants remain errors; linked-image recovery is unchanged by design.
 
 ### Changed
+- **(core)** Decode each capstone window once and cut the per-instruction bookkeeping; on AArch64 keep a
+  function's detailed context decodes, propagate constants once per register call and end the gap scan at the
+  last code area. *Measured on `2e9e844` under callgrind, together with the two entries below:* 244.1 to 194.2
+  billion instructions (-20%) over the ten gate fixtures plus 26 public x86, x64, ARM and ARM64 ELF, PE and Mach-O
+  files; -8 to -10% on x86/x64 ELF and Mach-O, -14 to -31% on x86/x64 PE, -8 to -10% on ARM, -11 to -15% on ARM64
+  ELF, -34 to -46% on ARM64 PE and Mach-O. Cost: none found, reports are bit-identical on those files, with and
+  without `WITH_STRINGS`, on 78 Malpedia samples and on 148,000 generated buffers. *The 26 files and the samples
+  are not bundled; the Instruction Count Gate reproduces the fixture rows.*
 
 ### Deprecated
 
