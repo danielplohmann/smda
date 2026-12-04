@@ -100,10 +100,19 @@ past roughly six lines it belongs in the PR the entry links.
   default-config output is unchanged. The shared demangling dispatch moves to the public
   `labelprovider.symbol_names.readable_name`, so `BinaryInfo` and `ObjectSymbolProvider` no longer import a private
   helper of `PeSymbolProvider`. (follow-up to #435)
+- **(arm)** Follow Thumb-1's inline switch, `add rt, pc; ldrb rt, [rt, #disp]; lsls rt, rt, #1; add pc, rt`. The
+  dispatch was resolved only when a load wrote the branch register directly, so the `lsls` between them left the
+  table unread: its bytes decoded as code and every case became a function of its own. This is what clang 18 emits
+  for a dense switch at `-mcpu=cortex-m0`/`m0plus`, `-O2` and `-Os`. *Measured on a ten-case switch built that way:*
+  10 false functions removed at `-O2`, 5 at `-Os`, the switch function gets all its cases. Cost: none on the four
+  armhf files of the local corpus (Thumb-2 and A32 only, bit-identical) or on the `tbb` form cortex-m3 gets.
+  *Covered by `ArmThumbOneInlineSwitchTest`.*
 
 ### Security
 
 ### Compatibility
+- **(arm)** Function sets move on Thumb-1 images with inline byte or halfword switches: the switch function takes
+  its case blocks back and its `pic_hash` moves.
 
 ## [v5.0.2] - 2026-10-29
 
