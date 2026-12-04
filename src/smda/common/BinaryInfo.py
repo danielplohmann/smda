@@ -10,6 +10,7 @@ from smda.common.labelprovider.ElfSymbolProvider import ElfSymbolProvider
 from smda.common.labelprovider.MachoSymbolProvider import MachoSymbolProvider
 from smda.common.labelprovider.PeSymbolProvider import PeSymbolProvider
 from smda.common.labelprovider.symbol_names import readable_name
+from smda.utility.common import pe_section_alignment
 from smda.utility.ElfFileLoader import ElfFileLoader
 from smda.utility.lief_helper import lief_name, safe_lief_parse
 from smda.utility.MachoFileLoader import MachoFileLoader
@@ -271,11 +272,12 @@ class BinaryInfo:
             return
 
         if lief_type == "PE":
+            alignment = pe_section_alignment(parsed_binary.optional_header.section_alignment)
             for section in parsed_binary.sections:
                 section_start = self.base_addr + section.virtual_address
                 section_size = section.virtual_size or section.sizeof_raw_data
-                if section_size % 0x1000 != 0:
-                    section_size += 0x1000 - (section_size % 0x1000)
+                if section_size % alignment != 0:
+                    section_size += alignment - (section_size % alignment)
                 yield lief_name(section), section_start, section_start + section_size
         elif lief_type == "ELF":
             for section in parsed_binary.sections:

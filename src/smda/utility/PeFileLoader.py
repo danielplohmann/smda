@@ -4,7 +4,7 @@ import struct
 import lief
 
 from smda.SmdaConfig import SmdaConfig
-from smda.utility.common import mergeCodeAreas
+from smda.utility.common import mergeCodeAreas, pe_section_alignment
 from smda.utility.lief_helper import safe_lief_parse
 
 LOGGER = logging.getLogger(__name__)
@@ -84,6 +84,13 @@ class PeFileLoader:
                     )
                     if section_info["raw_offset"] >= 0x200:
                         min_raw_section_offset = min(min_raw_section_offset, section_info["raw_offset"])
+                # the Windows loader maps the file up to SizeOfHeaders at RVA 0, whatever the section
+                # raw offsets say; they are only the fallback when the field is zero
+                size_of_headers_offset = pe_offset + 0x18 + 0x3C
+                if len(binary) >= size_of_headers_offset + 4:
+                    (size_of_headers,) = struct.unpack_from("<I", binary, size_of_headers_offset)
+                    if size_of_headers:
+                        min_raw_section_offset = size_of_headers
             # isCompatible() only checks for the "MZ" magic, so a DOS-stub-only binary, a
             # corrupted PE, or one with a garbage e_lfanew reaches this point with no usable
             # section data. That is not an oversized image - report it the way the ELF and
@@ -96,6 +103,9 @@ class PeFileLoader:
             if max_virt_section_offset > SmdaConfig.MAX_IMAGE_SIZE:
                 raise ValueError("PE file larger than MAX_IMAGE_SIZE")
             mapped_binary = bytearray(max_virt_section_offset)
+            section_alignment = 0x1000
+            if len(binary) >= pe_offset + 0x3C:
+                section_alignment = pe_section_alignment(struct.unpack_from("<I", binary, pe_offset + 0x38)[0])
             # clamp to both the raw file's actual length and mapped_binary's capacity so this
             # header-copy slice assignment can never resize mapped_binary (same length on
             # both sides of the assignment, mirroring the per-section copy clamp below)
@@ -108,6 +118,11 @@ class PeFileLoader:
                 # (the target region stays zero-filled beyond whatever was actually copied)
                 available_raw_bytes = max(0, len(binary) - section_info["raw_offset"])
                 copy_size = min(section_info["raw_size"], available_raw_bytes)
+                # a section never extends past its own (alignment-rounded) virtual size, even if
+                # SizeOfRawData is larger; otherwise it overwrites the following section
+                mapped_size = section_info["virt_size"] or section_info["raw_size"]
+                mapped_size = (mapped_size + section_alignment - 1) // section_alignment * section_alignment
+                copy_size = min(copy_size, mapped_size)
                 mapped_from = section_info["virt_offset"]
                 mapped_binary[mapped_from : mapped_from + copy_size] = binary[
                     section_info["raw_offset"] : section_info["raw_offset"] + copy_size
@@ -252,14 +267,16 @@ class PeFileLoader:
         code_areas = []
         base_address = PeFileLoader.getBaseAddress(binary)
         if pefile and pefile.sections:
+            # sections are padded to SectionAlignment, which is not always the page size
+            alignment = pe_section_alignment(pefile.optional_header.section_alignment)
             for section in pefile.sections:
                 # MEM_EXECUTE
                 if section.characteristics & 0x20000000:
                     section_start = base_address + section.virtual_address
                     # the PE loader maps a zero-VirtualSize section to its raw size
                     section_size = section.virtual_size or section.sizeof_raw_data
-                    if section_size % 0x1000 != 0:
-                        section_size += 0x1000 - (section_size % 0x1000)
+                    if section_size % alignment != 0:
+                        section_size += alignment - (section_size % alignment)
                     section_end = section_start + section_size
                     if section_end > section_start:
                         code_areas.append([section_start, section_end])
