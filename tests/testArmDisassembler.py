@@ -245,6 +245,44 @@ class ArmGccIdiomTest(unittest.TestCase):
         )
 
 
+class ArmThumbOneInlineSwitchTest(unittest.TestCase):
+    """``clang --target=thumbv7m-none-eabi -mcpu=cortex-m0 -O2`` of a ten-case dense switch (each case
+    calls a distinct extern) + ``ld.lld -Ttext=0x10000``, ``.text`` only; ``sw`` is
+    cmp r0, #9; bhi default; add r0, pc; ldrb r0, [r0, #4]; lsls r0, r0, #1; add pc, r0; .byte table."""
+
+    SWITCH = bytes.fromhex(
+        "80b500af092836d878440079400087440422121608282e1c350c00f03bf8401c80bd00f03ff80b3080bd00f045"
+        "f801461d20484380bd00f031f8c01f80bd00f02ff801460520484080bd00f031f801461320484080bd00f01ff8"
+        "01460320484380bd00f021f801460d20484380bd00f01df8113880bd0020c04380bd00f01af8173080bd80b500"
+        "af00f004f8fff7b8ff80bdd4d40120704702207047032070470420704705207047062070470720704708207047"
+        "092070470a207047"
+    )
+
+    def test_a_byte_table_scaled_by_lsls_and_added_to_pc_is_followed(self):
+        report = _disassemble(self.SWITCH)
+        function = report.getFunction(0x10000)
+        self.assertEqual(
+            sorted(block.offset for block in function.getBlocks()),
+            [
+                0x10000,
+                0x10008,
+                0x1001A,
+                0x10022,
+                0x1002A,
+                0x10036,
+                0x1003E,
+                0x1004A,
+                0x10056,
+                0x10062,
+                0x1006E,
+                0x10076,
+                0x1007C,
+            ],
+        )
+        # the table bytes and the case blocks are no functions of their own
+        self.assertEqual(sorted(f.offset for f in report.getFunctions() if f.offset < 0x1007E), [0x10000])
+
+
 class ArmMsvcIdiomTest(unittest.TestCase):
     """MSVC's Thumb-2 switch, ``llvm-mc -triple=thumbv7a-none-eabi`` + ``ld.lld -Ttext=0x10000``."""
 
