@@ -3,8 +3,6 @@
 import re
 from functools import lru_cache
 
-import demangle
-
 _STRING_LITERAL = re.compile(r"\?\?_C@_[01]([0-9]|[A-P]+@)[^@]*@([^@]*)@$")
 _LITERAL_BYTE = re.compile(r"\?\$..|\?.|.", re.DOTALL)
 # MSVC writes at most 32 bytes of a literal and records the full length beside them.
@@ -59,6 +57,8 @@ def demangle_msvc_symbol(name):
         return name
     if _is_malformed(name):
         return name
+    import demangle
+
     demangled = demangle.demangle(name, language="msvc")
     if len(demangled) > 8 * len(name) + 256:
         return name

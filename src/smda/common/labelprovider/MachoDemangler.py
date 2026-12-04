@@ -2,8 +2,6 @@
 
 from functools import lru_cache
 
-import demangle
-
 from .ItaniumDemangler import demangle_itanium_symbol
 
 _CXX_PREFIXES = ("__Z", "_Z")
@@ -32,5 +30,7 @@ def demangle_macho_symbol(name):
     if name.startswith(_CXX_PREFIXES):
         return demangle_itanium_symbol(name)
     if name.startswith(_SWIFT_PREFIXES):
+        import demangle
+
         return demangle.demangle(name, language="swift")
     return name

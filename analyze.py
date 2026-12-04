@@ -246,6 +246,10 @@ if __name__ == "__main__":
             _printDalvikSummary(SMDA_REPORT, ARGS.output_path, INPUT_FILENAME)
         else:
             print(SMDA_REPORT)
+        # the report is all that is still needed, so the analysis state and the input do not
+        # have to sit next to it while the JSON is built
+        DISASSEMBLER = None
+        BUFFER = None
     if SMDA_REPORT and ARGS.output_path and os.path.isdir(ARGS.output_path):
         output_file = os.path.join(ARGS.output_path, INPUT_FILENAME + ".smda")
         with open(output_file, "w") as fout:

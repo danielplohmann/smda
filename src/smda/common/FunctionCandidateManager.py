@@ -16,6 +16,7 @@ import struct
 
 import lief
 
+from smda.DisassemblyResult import codeRuns
 from smda.utility.BracketQueue import BracketQueue
 from smda.utility.MachoBinary import get_active_macho_binary, get_macho_address_adjustment
 from smda.utility.PriorityQueue import PriorityQueue
@@ -221,9 +222,10 @@ class FunctionCandidateManager:
         if self.disassembly is None:
             return
         gaps = []
-        prev_ins = 0
-        min_code = min(self.disassembly.code_map) if self.disassembly.code_map else self.getBitMask()
-        max_code = max(self.disassembly.code_map) if self.disassembly.code_map else 0
+        prev_end = 0
+        code_runs = codeRuns(self.disassembly.code_map)
+        min_code = code_runs[0][0] if code_runs else self.getBitMask()
+        max_code = code_runs[-1][1] - 1 if code_runs else 0
         # Raw memory dumps are loaded without section info, so self._code_areas is empty; fall back to
         # the full mapped image so the head (before the first instruction) and tail (after the last
         # instruction) still get gap-scanned. Without this, functions that lie entirely before the
@@ -242,17 +244,18 @@ class FunctionCandidateManager:
             if code_area[0] < max_code < code_area[1] and max_code != code_area[1]:
                 # For the synthetic full-image fallback (raw memory dumps with no section info),
                 # the tail gap must start AFTER the last instruction's address, mirroring the
-                # interior-hole branch's prev_ins + 1 below. max_code is itself in code_map, so a
+                # interior-hole branch's prev_end below. max_code is itself in code_map, so a
                 # gap starting at max_code leaves the gap-pointer on a code_map address;
                 # getNextGap()'s strict "gap[0] > gap_pointer" test then finds no further gap,
                 # returns the end-of-image sentinel, and the scan terminates -- abandoning the whole tail
                 # region unscanned. Section-derived code areas keep the legacy start (behavior-neutral).
                 tail_start = max_code + 1 if using_synthetic_area else max_code
                 gaps.append([tail_start, code_area[1], code_area[1] - tail_start])
-        for ins in sorted(self.disassembly.code_map.keys()):
-            if prev_ins != 0 and ins - prev_ins > 1:
-                gaps.append([prev_ins + 1, ins, ins - prev_ins])
-            prev_ins = ins
+        for code_run in code_runs:
+            # a hole right behind a code byte at address 0 has never been listed here
+            if prev_end > 1:
+                gaps.append([prev_end, code_run[0], code_run[0] - prev_end + 1])
+            prev_end = code_run[1]
         self.function_gaps = sorted(gaps)
 
     def _gapScanEnd(self):

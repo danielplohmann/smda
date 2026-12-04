@@ -4,8 +4,6 @@ import logging
 import os
 from bisect import bisect_right
 
-import purepdb
-
 from smda.common.ExceptionHandling import reraise_non_operational_exception
 
 from .AbstractLabelProvider import AbstractLabelProvider
@@ -69,6 +67,9 @@ class PdbSymbolProvider(AbstractLabelProvider):
             self._warnAboutUnusedPdb(binary_info.file_path)
             return
         try:
+            # only a PDB handed in next to the image gets here; the import costs every other run 14 ms
+            import purepdb
+
             pdb = purepdb.PDB.from_bytes(binary_data)
             self._parseSymbols(pdb)
             self._loaded_pdb_path = binary_info.file_path
