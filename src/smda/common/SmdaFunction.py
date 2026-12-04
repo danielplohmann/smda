@@ -17,7 +17,6 @@ from smda.arm.ArmInstructionEscaper import ArmInstructionEscaper
 from smda.arm.definitions import CALL_BASES as ARM_CALL_BASES
 from smda.arm.definitions import is_return_instruction as arm_is_return_instruction
 from smda.arm.definitions import split_mnemonic as arm_split_mnemonic
-from smda.cil.CilInstructionEscaper import CilInstructionEscaper
 from smda.common.CodeXref import CodeXref
 from smda.common.DominatorTree import build_dominator_tree, get_nesting_depth
 from smda.common.ExceptionHandling import reraise_non_operational_exception
@@ -283,6 +282,9 @@ class SmdaFunction:
         if architecture == "arm":
             return ArmInstructionEscaper
         if architecture == "cil":
+            # pulls in dncil, which only a .NET report needs
+            from smda.cil.CilInstructionEscaper import CilInstructionEscaper
+
             return CilInstructionEscaper
         if architecture == "dalvik":
             return DalvikInstructionEscaper

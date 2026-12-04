@@ -80,6 +80,12 @@ past roughly six lines it belongs in the PR the entry links.
   Unsupported relocations, TLS and extended object variants remain errors; linked-image recovery is unchanged by design.
 
 ### Changed
+- **(cil)** Load the .NET backend (`dnfile`, `dncil`) on first use instead of with every import of
+  `smda.Disassembler`. *Measured on `2e9e844` under callgrind:* the import drops from 2,607 to 2,504 million
+  instructions (-3.9%). Cost: the first .NET analysis of a process pays that import inside its run. The
+  Instruction Count Gate reports fixtures net of the import, so its `njrat` row reads +12.8% and fails on this
+  change; with the import counted `njrat` is +0.4% and the other nine fixtures are 1.7 to 3.9% cheaper. Output
+  is unchanged.
 
 ### Deprecated
 
