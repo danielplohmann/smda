@@ -52,12 +52,26 @@ class PeSymbolProvider(AbstractLabelProvider):
         self._func_symbols.update(self.parseExports(lief_binary, active_base))
         self._func_symbols.update(self.parseSymbols(lief_binary, active_base))
 
+    @staticmethod
+    def _ordinalExportRanges(lief_binary, export):
+        """RVA ranges an export without a name is taken from: the executable sections, and none at
+        all when the directory is implausible (ordinals are 16 bits wide; dumped or damaged images
+        carry garbage export tables)."""
+        if export.ordinal_base + len(export.entries) > 0x10000:
+            return []
+        return [
+            (section.virtual_address, section.virtual_address + max(section.virtual_size, section.size))
+            for section in lief_binary.sections
+            if section.characteristics & 0x20000000
+        ]
+
     def parseExports(self, lief_binary, base_addr=None):
         active_base = self._resolve_base_addr(lief_binary, base_addr)
         function_symbols = {}
         export = lief_binary.get_export()
         if export is None:
             return function_symbols
+        code_ranges = None
         for function in export.entries:
             if function.is_extern or function.is_forwarded:
                 # forwarder/extern entries redirect to another module's export and have no
@@ -66,6 +80,13 @@ class PeSymbolProvider(AbstractLabelProvider):
             function_name = lief_name(function)
             if function_name and all(ord(c) in range(0x20, 0x7F) for c in function_name):
                 function_symbols[active_base + function.address] = readable_name(function_name)
+            elif not function.name and function.address:
+                if code_ranges is None:
+                    code_ranges = self._ordinalExportRanges(lief_binary, export)
+                if not any(start <= function.address < end for start, end in code_ranges):
+                    continue
+                # ordinal-only export (NONAME): a local entry point without a name
+                function_symbols.setdefault(active_base + function.address, f"Ordinal_{function.ordinal}")
         return function_symbols
 
     def parseSymbols(self, lief_binary, base_addr=None):

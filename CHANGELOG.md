@@ -113,6 +113,12 @@ past roughly six lines it belongs in the PR the entry links.
   header copy is `SizeOfHeaders` long, as the Windows loader maps it (sections with raw offsets below 0x200 were
   copied into it). *Measured on `2e9e844`:* the 28 files of the smda-perf corpus and 43 Malpedia samples (not bundled)
   -- identical function sets. Cost: none observed. *Covered by `testPeSectionAlignment`.*
+- **(labels)** Name ordinal-only PE exports `Ordinal_<n>`. `parseExports` took only exports that carry a name, so a
+  `NONAME` export was neither labelled nor a function seed. Only entries pointing into an executable section are
+  taken, and none from a directory whose ordinal base leaves no room for 16-bit ordinals (dumped images carry
+  garbage export tables). Forwarders are still skipped, and a named export at the same address keeps its name.
+  *Measured on `2e9e844`:* the 28 files of the smda-perf corpus and 43 Malpedia samples (not bundled) -- identical
+  function sets. *Covered by `testPeOrdinalExports`.*
 
 ### Security
 
