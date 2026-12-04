@@ -100,10 +100,26 @@ past roughly six lines it belongs in the PR the entry links.
   default-config output is unchanged. The shared demangling dispatch moves to the public
   `labelprovider.symbol_names.readable_name`, so `BinaryInfo` and `ObjectSymbolProvider` no longer import a private
   helper of `PeSymbolProvider`. (follow-up to #435)
+- **(aarch64)** Stop reading a pointer table behind an unindexed `ldr xN, [xM, #off]; br xN`. Without an index
+  register or a relative entry the load reads one slot, but the analyzer walked 32 entries from the page base and
+  booked every code pointer there as a case of the branching function: PLT0, Mach-O stubs and tail calls (`br`)
+  through a fixed slot absorbed the functions their GOT, lazy-pointer or slot array named. *Measured on `2e9e844`,
+  local corpus of 11 arm64 ELF, PE and Mach-O files plus Go builds:* +34 functions (`elf_arm64_ls` PLT0 held 167
+  blocks, 28 of them `bti c` entries; three Rust `call_once` shims; Mach-O `__stub_helper` leaves `_matches_member`),
+  none lost.
+  *Covered by `testAArch64IndirectBranchFixes`, built from clang/lld output.*
+- **(aarch64)** Stop at a function that begins with a `nop` when walking the padding after a call. The walk stepped
+  over every `nop` before asking whether a function starts there, so a symbol that opens with one stayed inside the
+  caller. A mid-walk stop needs a symbol or a finished function, not a data-pointer candidate, which Go images
+  hold at `nop`s inside functions. *Measured on `2e9e844`:* `go_windows_arm64` +1 function at a `pclntab` symbol;
+  no other file of the corpus moves. *Covered by `testAArch64IndirectBranchFixes`.*
 
 ### Security
 
 ### Compatibility
+- **(aarch64)** Function sets move on images with PLT stubs, Mach-O stubs, slot calls through a fixed pointer, or
+  `nop`-led functions after a call: the branching function loses the blocks it absorbed and its `pic_hash` moves,
+  the absorbed functions are reported on their own.
 
 ## [v5.0.2] - 2026-10-29
 
