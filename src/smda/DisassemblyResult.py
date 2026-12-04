@@ -312,12 +312,29 @@ class DisassemblyResult:
 
     def mergeCodeRefs(self, code_refs_from):
         """Add every edge of a function's {addr_from: {addr_to}} map."""
-        add_from = self.code_refs_from.add
-        add_to = self.code_refs_to.add
+        # AddressRefs.add() for both directions, written out: this runs once per edge of the
+        # image, and nearly every edge is a fall-through that is the first for both its ends
+        refs_from = self.code_refs_from
+        refs_to = self.code_refs_to
+        stored = dict.get
         for addr_from, dests in code_refs_from.items():
             for addr_to in dests:
-                add_from(addr_from, addr_to)
-                add_to(addr_to, addr_from)
+                refs = stored(refs_from, addr_from)
+                if refs is None:
+                    refs_from[addr_from] = addr_to
+                elif refs.__class__ is int:
+                    if refs != addr_to:
+                        refs_from[addr_from] = {refs, addr_to}
+                else:
+                    refs.add(addr_to)
+                refs = stored(refs_to, addr_to)
+                if refs is None:
+                    refs_to[addr_to] = addr_from
+                elif refs.__class__ is int:
+                    if refs != addr_from:
+                        refs_to[addr_to] = {refs, addr_from}
+                else:
+                    refs.add(addr_from)
 
     def removeCodeRefs(self, addr_from, addr_to):
         self.code_refs_from.discard(addr_from, addr_to)

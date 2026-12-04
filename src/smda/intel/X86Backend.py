@@ -34,6 +34,7 @@ LOGGER = logging.getLogger(__name__)
 _ENTRY_ALIGNMENT = 16
 # the filler a compiler pads up to an aligned function entry with
 _ALIGNMENT_PADDING = frozenset((0xCC, 0x90))
+_GAP_SEQUENCE_FIRST_BYTE_VALUES = frozenset(first_byte[0] for first_byte in GAP_SEQUENCE_FIRST_BYTES)
 # how far behind its entry an early-return body is taken back from a function of its own
 _BODY_REACH = 0x100
 _RET = 0xC3
@@ -171,6 +172,7 @@ class X86Backend(ArchBackend):
     name = "intel"
     # maximum x86/x64 instruction size in bytes (used to size the look-ahead window)
     max_instruction_size = 15
+    resumes_decode_windows = True
 
     # --- collaborator factories ------------------------------------------
     def createCapstone(self, bitness):
@@ -293,6 +295,20 @@ class X86Backend(ArchBackend):
         elif i_op_str.startswith("qword ptr ["):
             # case = "QWORD-PTR-REG"
             self._collectMemRegSlot(state, i_address, i_op_str)
+
+    @staticmethod
+    def _opensWithFillerByte(d, addr):
+        """Whether the byte at `addr` can open an alignment filler sequence.
+
+        Nearly every instruction is asked whether padding starts at it and nearly none opens
+        with such a byte, so it is read in place before a window is sliced out for the full test.
+        """
+        binary_info = d.disassembly.binary_info
+        if binary_info is None:
+            return False
+        offset = addr - binary_info.base_addr
+        binary = binary_info.binary
+        return 0 <= offset < len(binary) and binary[offset] in _GAP_SEQUENCE_FIRST_BYTE_VALUES
 
     @staticmethod
     def _paddingFillsToAlignment(d, addr):
@@ -732,7 +748,130 @@ class X86Backend(ArchBackend):
         # bracket here rather than paying a call to find out there is nothing to record
         if i_op_str and "[" in i_op_str:
             self._recordAbsoluteDataRefs(d, i_address, i_op_str, state)
-        if i_kind == _KIND_CALL:
+        if i_kind is None:
+            if i_mnemonic_noprefix.startswith("j"):
+                LOGGER.error(
+                    "unsupported jump @0x%08x (0x%08x): %s %s",
+                    i_address,
+                    start_addr,
+                    i_mnemonic,
+                    i_op_str,
+                )
+            elif i_mnemonic_noprefix == "int" and i_op_str == "0x80":
+                # int 0x80 is always the 32-bit ABI syscall gate (eax), even from a 64-bit process.
+                # Backtrack with bitness=64 regardless: its register set (rax/eax/ax/al/ah) is a
+                # strict superset of the 32-bit one, so it also catches a full-width "mov rax, N"
+                # write that a 64-bit binary may still use before dropping into int 0x80 -- forcing
+                # 32 here would drop "rax" from the clobber set and silently walk past that write.
+                syscall_number = self._resolveSyscallNumber(state.current_block, 64)
+                # int 0x80 only reads the low 32 bits (eax); truncate in case a full-width
+                # "mov rax, N" write resolved a value wider than that (e.g. mov rax, 0x100000001).
+                if syscall_number is not None and (syscall_number & 0xFFFFFFFF) in INT80_EXIT_NUMBERS:
+                    self._analyzeEndInstruction(state)
+                    if LOGGER.isEnabledFor(logging.DEBUG):
+                        LOGGER.debug(
+                            "  analyzeFunction() found program ending instruction @0x%08x",
+                            i_address,
+                        )
+            elif (
+                previous_address is not None
+                and i_address != start_addr
+                # a call used to be the only way in, on the theory that padding follows a function
+                # that ended in a noreturn call; GCC pads between functions whatever the previous
+                # one ended with, and those were swallowed into their predecessor
+                and (
+                    previous_mnemonic == "call"
+                    or (self._opensWithFillerByte(d, i_address) and self._paddingFillsToAlignment(d, i_address))
+                )
+            ):
+                reached_by_call = previous_mnemonic == "call"
+                instruction_bytes = d._getDisasmWindowBuffer(i_address)
+                # isAlignmentSequence can only return True when the FIRST decoded instruction's bytes
+                # are in GAP_SEQUENCES (otherwise it breaks with instructions_analyzed == 0, and the
+                # trailing-mnemonic check can only force False), so this byte-level test is a
+                # necessary condition and rejecting on its negation cannot change any outcome.
+                # Measured on the bundled fixtures: rejects 99.0% of 3616 calls with zero false rejects.
+                has_alignment_sequence = False
+                if instruction_bytes[:1] in GAP_SEQUENCE_FIRST_BYTES:
+                    for size, sequences in GAP_SEQUENCES.items():
+                        if instruction_bytes[:size] in sequences:
+                            instruction_sequence = list(d.capstone.disasm_lite(instruction_bytes, i_address))
+                            has_alignment_sequence = d.fc_manager.isAlignmentSequence(
+                                instruction_sequence, instruction_bytes
+                            )
+                            break
+                is_alignment_evidence = (
+                    getattr(d.disassembly, "language_guess", None) != "go" and has_alignment_sequence
+                )
+                is_candidate_evidence = d.fc_manager.isFunctionCandidate(i_address)
+                # padding reached by falling through carries no prior that the function ended, so it
+                # is gated on every format, not only on PE
+                needs_entry_shape = d.disassembly.binary_info._getLiefType() == "PE" or not reached_by_call
+                if is_alignment_evidence and not is_candidate_evidence and needs_entry_shape:
+                    if d.fc_manager.isHotpatchPrologue(instruction_bytes[:5]):
+                        seed_address = i_address
+                    else:
+                        seed_address = (i_address + 15) & ~15
+                    # MSVC also int3/nop-pads mid-function (after noreturn calls, loop-head
+                    # alignment) on PE images, so alignment-only evidence (no candidate hit at
+                    # i_address) needs its seed to actually decode as a function entry before
+                    # cutting -- real PE starts are seeded by exports/pdata/candidates anyway.
+                    # GCC aligns loop heads with the encodings it pads between functions with, so
+                    # a fall-through cut needs the same on any format; after a call the other
+                    # formats stay exempt, where clang/GCC/Go pad between real functions with
+                    # prologue-less entries the cut would lose.
+                    if not d.fc_manager.hasCommonPrologue(seed_address):
+                        if LOGGER.isEnabledFor(logging.DEBUG):
+                            LOGGER.debug(
+                                "    current function: 0x%x ---> alignment sequence after call seeds non-entry-shaped 0x%08x, NOT cutting block at -> 0x%08x.",
+                                start_addr,
+                                seed_address,
+                                i_address,
+                            )
+                        return False
+                if is_alignment_evidence or is_candidate_evidence:
+                    # LLVM and GCC sometimes tends to produce lots of tailcalls that basically mess with function end detection, we cut whenever we find effective nops after calls
+                    # however, Go tends to insert alignment NOPs after calls, too, but in this case, they are no tailcall indicator
+                    # apparently calls are frequently padded with NOPs, so one last chance to continue disassembly is when we already have instructions for our function beyond this call.
+                    max_instruction_start = getattr(state, "max_instruction_start", None)
+                    if max_instruction_start is None:
+                        max_instruction_start = max(state.instruction_start_bytes, default=-1)
+                    if max_instruction_start <= i_address:
+                        if LOGGER.isEnabledFor(logging.DEBUG):
+                            LOGGER.debug(
+                                "    current function: 0x%x ---> ran into alignment sequence after call -> 0x%08x, cutting block here.",
+                                start_addr,
+                                i_address,
+                            )
+                        # remove next instruction from references
+                        state.removeCodeRef(previous_address, i_address)
+                        # end block
+                        state.setBlockEndingInstruction(True)
+                        state.endBlock()
+                        state.setSanelyEnding(True)
+                        if has_alignment_sequence:
+                            # A hotpatch stub right after a call can look like alignment padding
+                            # (its leading `mov edi, edi` is an effective NOP), but that byte pair
+                            # is the next function's true entry. Seed it directly rather than the
+                            # 16-byte-rounded address, which would land two bytes late.
+                            if d.fc_manager.isHotpatchPrologue(instruction_bytes[:5]):
+                                next_candidate_address = i_address
+                            else:
+                                next_candidate_address = (i_address + 15) & ~15
+                            if LOGGER.isEnabledFor(logging.DEBUG):
+                                LOGGER.debug(
+                                    "  Adding: 0x%x as candidate.",
+                                    next_candidate_address,
+                                )
+                            d.fc_manager.addCandidate(next_candidate_address, is_gap=True)
+                        return True
+                    elif LOGGER.isEnabledFor(logging.DEBUG):
+                        LOGGER.debug(
+                            "    current function: 0x%x ---> alignment sequence seems to just pad a call -> 0x%08x, NOT cutting block here.",
+                            start_addr,
+                            i_address,
+                        )
+        elif i_kind == _KIND_CALL:
             self._analyzeCallInstruction(d, i, state)
         elif i_kind == _KIND_JMP:
             self._analyzeJmpInstruction(d, i, state)
@@ -740,14 +879,6 @@ class X86Backend(ArchBackend):
             self._analyzeLoopInstruction(d, i, state)
         elif i_kind == _KIND_CJMP:
             self._analyzeCondJmpInstruction(d, i, state)
-        elif i_kind is None and i_mnemonic_noprefix.startswith("j"):
-            LOGGER.error(
-                "unsupported jump @0x%08x (0x%08x): %s %s",
-                i_address,
-                start_addr,
-                i_mnemonic,
-                i_op_str,
-            )
             # we do not analyze any potential exception handler (tricks), so treat breakpoints as exit condition
         elif i_kind == _KIND_RET:
             self._analyzeEndInstruction(state)
@@ -779,115 +910,6 @@ class X86Backend(ArchBackend):
                 if LOGGER.isEnabledFor(logging.DEBUG):
                     LOGGER.debug(
                         "  analyzeFunction() found program ending instruction @0x%08x",
-                        i_address,
-                    )
-        elif i_mnemonic_noprefix == "int" and i_op_str == "0x80":
-            # int 0x80 is always the 32-bit ABI syscall gate (eax), even from a 64-bit process.
-            # Backtrack with bitness=64 regardless: its register set (rax/eax/ax/al/ah) is a
-            # strict superset of the 32-bit one, so it also catches a full-width "mov rax, N"
-            # write that a 64-bit binary may still use before dropping into int 0x80 -- forcing
-            # 32 here would drop "rax" from the clobber set and silently walk past that write.
-            syscall_number = self._resolveSyscallNumber(state.current_block, 64)
-            # int 0x80 only reads the low 32 bits (eax); truncate in case a full-width
-            # "mov rax, N" write resolved a value wider than that (e.g. mov rax, 0x100000001).
-            if syscall_number is not None and (syscall_number & 0xFFFFFFFF) in INT80_EXIT_NUMBERS:
-                self._analyzeEndInstruction(state)
-                if LOGGER.isEnabledFor(logging.DEBUG):
-                    LOGGER.debug(
-                        "  analyzeFunction() found program ending instruction @0x%08x",
-                        i_address,
-                    )
-        elif (
-            previous_address is not None
-            and i_address != start_addr
-            # a call used to be the only way in, on the theory that padding follows a function
-            # that ended in a noreturn call; GCC pads between functions whatever the previous
-            # one ended with, and those were swallowed into their predecessor
-            and (previous_mnemonic == "call" or self._paddingFillsToAlignment(d, i_address))
-        ):
-            reached_by_call = previous_mnemonic == "call"
-            instruction_bytes = d._getDisasmWindowBuffer(i_address)
-            # isAlignmentSequence can only return True when the FIRST decoded instruction's bytes
-            # are in GAP_SEQUENCES (otherwise it breaks with instructions_analyzed == 0, and the
-            # trailing-mnemonic check can only force False), so this byte-level test is a
-            # necessary condition and rejecting on its negation cannot change any outcome.
-            # Measured on the bundled fixtures: rejects 99.0% of 3616 calls with zero false rejects.
-            has_alignment_sequence = False
-            if instruction_bytes[:1] in GAP_SEQUENCE_FIRST_BYTES:
-                for size, sequences in GAP_SEQUENCES.items():
-                    if instruction_bytes[:size] in sequences:
-                        instruction_sequence = list(d.capstone.disasm_lite(instruction_bytes, i_address))
-                        has_alignment_sequence = d.fc_manager.isAlignmentSequence(
-                            instruction_sequence, instruction_bytes
-                        )
-                        break
-            is_alignment_evidence = getattr(d.disassembly, "language_guess", None) != "go" and has_alignment_sequence
-            is_candidate_evidence = d.fc_manager.isFunctionCandidate(i_address)
-            # padding reached by falling through carries no prior that the function ended, so it
-            # is gated on every format, not only on PE
-            needs_entry_shape = d.disassembly.binary_info._getLiefType() == "PE" or not reached_by_call
-            if is_alignment_evidence and not is_candidate_evidence and needs_entry_shape:
-                if d.fc_manager.isHotpatchPrologue(instruction_bytes[:5]):
-                    seed_address = i_address
-                else:
-                    seed_address = (i_address + 15) & ~15
-                # MSVC also int3/nop-pads mid-function (after noreturn calls, loop-head
-                # alignment) on PE images, so alignment-only evidence (no candidate hit at
-                # i_address) needs its seed to actually decode as a function entry before
-                # cutting -- real PE starts are seeded by exports/pdata/candidates anyway.
-                # GCC aligns loop heads with the encodings it pads between functions with, so
-                # a fall-through cut needs the same on any format; after a call the other
-                # formats stay exempt, where clang/GCC/Go pad between real functions with
-                # prologue-less entries the cut would lose.
-                if not d.fc_manager.hasCommonPrologue(seed_address):
-                    if LOGGER.isEnabledFor(logging.DEBUG):
-                        LOGGER.debug(
-                            "    current function: 0x%x ---> alignment sequence after call seeds non-entry-shaped 0x%08x, NOT cutting block at -> 0x%08x.",
-                            start_addr,
-                            seed_address,
-                            i_address,
-                        )
-                    return False
-            if is_alignment_evidence or is_candidate_evidence:
-                # LLVM and GCC sometimes tends to produce lots of tailcalls that basically mess with function end detection, we cut whenever we find effective nops after calls
-                # however, Go tends to insert alignment NOPs after calls, too, but in this case, they are no tailcall indicator
-                # apparently calls are frequently padded with NOPs, so one last chance to continue disassembly is when we already have instructions for our function beyond this call.
-                max_instruction_start = getattr(state, "max_instruction_start", None)
-                if max_instruction_start is None:
-                    max_instruction_start = max(state.instruction_start_bytes, default=-1)
-                if max_instruction_start <= i_address:
-                    if LOGGER.isEnabledFor(logging.DEBUG):
-                        LOGGER.debug(
-                            "    current function: 0x%x ---> ran into alignment sequence after call -> 0x%08x, cutting block here.",
-                            start_addr,
-                            i_address,
-                        )
-                    # remove next instruction from references
-                    state.removeCodeRef(previous_address, i_address)
-                    # end block
-                    state.setBlockEndingInstruction(True)
-                    state.endBlock()
-                    state.setSanelyEnding(True)
-                    if has_alignment_sequence:
-                        # A hotpatch stub right after a call can look like alignment padding
-                        # (its leading `mov edi, edi` is an effective NOP), but that byte pair
-                        # is the next function's true entry. Seed it directly rather than the
-                        # 16-byte-rounded address, which would land two bytes late.
-                        if d.fc_manager.isHotpatchPrologue(instruction_bytes[:5]):
-                            next_candidate_address = i_address
-                        else:
-                            next_candidate_address = (i_address + 15) & ~15
-                        if LOGGER.isEnabledFor(logging.DEBUG):
-                            LOGGER.debug(
-                                "  Adding: 0x%x as candidate.",
-                                next_candidate_address,
-                            )
-                        d.fc_manager.addCandidate(next_candidate_address, is_gap=True)
-                    return True
-                elif LOGGER.isEnabledFor(logging.DEBUG):
-                    LOGGER.debug(
-                        "    current function: 0x%x ---> alignment sequence seems to just pad a call -> 0x%08x, NOT cutting block here.",
-                        start_addr,
                         i_address,
                     )
         return False

@@ -62,6 +62,10 @@ class ArmCapstone:
     IT blocks intact across window boundaries. Capstone only applies an IT instruction's
     conditions to the instructions decoded in the same call, so a window that opens inside
     an IT block is decoded again from the ``it`` itself and the already-seen part dropped.
+
+    Only the traversal calls ``disasm_lite`` here and reads one window at a time, though it
+    may hold on to others; the analyzers go to the ``arm`` and ``thumb`` engines directly.
+    The IT bookkeeping below relies on that.
     """
 
     def __init__(self):
@@ -69,11 +73,18 @@ class ArmCapstone:
         self.arm.detail = True
         self.thumb = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
         self.thumb.detail = True
+        # the traversal reads tuples only; with detail on capstone fills it in regardless
+        self._arm_lite = Cs(CS_ARCH_ARM, CS_MODE_ARM)
+        self._thumb_lite = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
         self.is_thumb = False
         self.binary_info = None
         self._it_anchor = None
         self._it_remaining = 0
         self._next_address = None
+        # an ``it`` has been read from the current window since it was opened or taken over, so
+        # capstone may have conditions pending in it. Set whenever _it_remaining is, which
+        # covers a window decoded again from its ``it`` as well
+        self._window_has_it = False
 
     @property
     def detail(self):
@@ -82,6 +93,7 @@ class ArmCapstone:
     def setThumb(self, is_thumb):
         self.is_thumb = bool(is_thumb)
         self._it_remaining = 0
+        self._window_has_it = False
         self._next_address = None
 
     def current(self):
@@ -91,7 +103,7 @@ class ArmCapstone:
         return self.current().disasm(code, offset, count)
 
     def disasm_lite(self, code, offset, count=0):
-        engine = self.current()
+        engine = self._thumb_lite if self.is_thumb else self._arm_lite
         binary_info = self.binary_info
         if (
             self.is_thumb
@@ -105,7 +117,48 @@ class ArmCapstone:
             if 0 <= start < end:
                 return self._track(engine.disasm_lite(binary_info.binary[start:end], self._it_anchor), offset)
         self._it_remaining = 0
+        self._window_has_it = False
         return self._track(engine.disasm_lite(code, offset, count), offset)
+
+    def canKeepWindow(self):
+        """Whether the Thumb window that yielded the last instruction can be continued later.
+
+        Only while no ``it`` has been read from it. Capstone applies an IT block inside one
+        call, and which instructions use up a slot of it is capstone's business: an ``it``
+        inside an IT block does not, nor do some ARMv8 float instructions, so the count kept
+        here cannot say whether conditions are still pending behind an ``it``. A fresh call at
+        the next address would start without any, and before the first ``it`` so does the rest
+        of this window.
+        """
+        return not self._window_has_it
+
+    def resumeWindow(self, offset):
+        """Whether a kept window may stand in for a fresh disasm_lite(code, offset) call.
+
+        A fresh call right behind an IT block that is unfinished by the count kept here goes
+        back to the ``it``, so it is left to do that. Any other one starts with no IT block
+        open, which is the state a kept window was left in.
+        """
+        if self._it_remaining and offset == self._next_address:
+            return False
+        self._it_remaining = 0
+        self._window_has_it = False
+        return True
+
+    def restOfWindow(self, code, start, offset):
+        """What a window decoded fresh over ``code`` at ``start`` holds from ``offset`` on, or None.
+
+        A kept window stops short of where a fresh one at the block's start would have, and a
+        Thumb block has to be cut into windows at the same addresses either way, because what
+        follows an ``it`` depends on where the call that decoded it began and ended. So a block
+        that outruns its kept window gets the remainder of the fresh one before the usual refill.
+        """
+        if offset - start >= len(code):
+            return None
+        if self._window_has_it:
+            # conditions may be pending at offset, and only a decode from the start has them
+            return self._track(self._thumb_lite.disasm_lite(code, start), offset)
+        return self._track(self._thumb_lite.disasm_lite(code[offset - start :], offset), offset)
 
     def _track(self, instructions, offset):
         for ins in instructions:
@@ -113,6 +166,7 @@ class ArmCapstone:
                 continue
             if self.is_thumb:
                 if ins[2] in IT_MNEMONICS:
+                    self._window_has_it = True
                     self._it_anchor = ins[0]
                     self._it_remaining = len(ins[2]) - 1
                 elif self._it_remaining:
@@ -139,11 +193,17 @@ class ArmBackend(ArchBackend):
 
     name = "arm"
     max_instruction_size = A32_INSTRUCTION_SIZE
+    resumes_decode_windows = True
 
     # --- collaborator factories ------------------------------------------
     def createCapstone(self, bitness):
         del bitness
         return ArmCapstone()
+
+    def decodeWindowGuard(self, disassembler):
+        # A32 decodes every instruction on its own; only a Thumb function needs the IT guard
+        capstone = disassembler.capstone
+        return capstone if capstone is not None and capstone.is_thumb else None
 
     def createTfIdf(self, bitness):
         return ArmTfIdf(bitness=bitness)

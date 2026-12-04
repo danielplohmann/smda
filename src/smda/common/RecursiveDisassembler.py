@@ -48,6 +48,7 @@ class RecursiveDisassembler:
         self.backend = backend
         self._forced_bitness = forced_bitness
         self.capstone = None
+        self._lite_capstone = None
         self._tfidf = None
         self.binary_info = None
         self.label_providers = []
@@ -362,6 +363,12 @@ class RecursiveDisassembler:
         declared_end = start_addr + declared_size if declared_size else None
         blocks_processed = 0
         reverted_gap_functions = []
+        # a window decodes past the end of most blocks, and the block that starts right there is
+        # usually queued; its instructions are already decoded, so the window is kept to be
+        # continued instead of decoding the same bytes again
+        open_windows = {} if self.backend.resumes_decode_windows else None
+        window_guard = self.backend.decodeWindowGuard(self)
+        lite_capstone = self._lite_capstone if self._lite_capstone is not None else self.capstone
         while state.hasUnprocessedBlocks():
             blocks_processed += 1
             if blocks_processed % _TIMEOUT_POLL_BLOCKS == 0 and self._analysisTimeoutTripped():
@@ -375,12 +382,21 @@ class RecursiveDisassembler:
             state.chooseNextBlock()
             if debug_logging:
                 LOGGER.debug("  analyzeFunction() now processing block @0x%08x", state.block_start)
-            cache = self.capstone.disasm_lite(
-                self._getDisasmWindowBuffer(state.block_start, size=decode_window_size),
-                state.block_start,
-            )
+            cache = open_windows.pop(state.block_start, None) if open_windows else None
+            if cache is not None and window_guard is not None and not window_guard.resumeWindow(state.block_start):
+                cache = None
+            # a guarded decoder is told when a block outruns the window it took over
+            continues_guarded = cache is not None and window_guard is not None
+            if cache is None:
+                cache = iter(
+                    lite_capstone.disasm_lite(
+                        self._getDisasmWindowBuffer(state.block_start, size=decode_window_size),
+                        state.block_start,
+                    )
+                )
             cache_pos = 0
             previous_i = None
+            last_decoded = None
             # per-instruction locals: the maps are only ever mutated in place during
             # analysis, so aliasing them here stays identity-safe through the whole loop
             code_map = self.disassembly.code_map
@@ -394,6 +410,7 @@ class RecursiveDisassembler:
             table_bytes = state.table_bytes
             while True:
                 for i in cache:
+                    last_decoded = i
                     i_address, i_size, i_mnemonic, i_op_str = i
                     # a table this function reads (a switch's jump table) is not code, however
                     # its bytes decode: the block ran into it past a call that does not return
@@ -476,17 +493,34 @@ class RecursiveDisassembler:
                         break
                 else:
                     # if the inner loop did not break, we need to refill the cache in order to finish the block-analysis
-                    cache = self.capstone.disasm_lite(
-                        self._getDisasmWindowBuffer(state.block_start + cache_pos, size=decode_window_size),
-                        state.block_start + cache_pos,
-                    )
-                    # a generator is always truthy, so emptiness has to be probed by consuming
-                    first_of_refill = next(cache, None)
+                    first_of_refill = None
+                    if continues_guarded:
+                        continues_guarded = False
+                        cache = window_guard.restOfWindow(
+                            self._getDisasmWindowBuffer(state.block_start, size=decode_window_size),
+                            state.block_start,
+                            state.block_start + cache_pos,
+                        )
+                        if cache is not None:
+                            first_of_refill = next(cache, None)
                     if first_of_refill is None:
-                        break
+                        cache = lite_capstone.disasm_lite(
+                            self._getDisasmWindowBuffer(state.block_start + cache_pos, size=decode_window_size),
+                            state.block_start + cache_pos,
+                        )
+                        # a generator is always truthy, so emptiness has to be probed by consuming
+                        first_of_refill = next(cache, None)
+                        if first_of_refill is None:
+                            break
                     cache = chain((first_of_refill,), cache)
                     continue
                 # if the inner loop did break, the cache didn't run empty and thus block-analysis is finished
+                if (
+                    open_windows is not None
+                    and last_decoded is not None
+                    and (window_guard is None or window_guard.canKeepWindow())
+                ):
+                    open_windows[last_decoded[0] + last_decoded[1]] = cache
                 break
             if not state.is_block_ending_instruction:
                 if i is not None:
@@ -589,6 +623,7 @@ class RecursiveDisassembler:
             self.fc_manager.symbol_addresses.append(binary_info.base_addr + binary_info.oep)
         self.fc_manager.init(self.disassembly, cbAnalysisTimeout)
         self.capstone = self.backend.createCapstone(binary_info.bitness)
+        self._lite_capstone = self.backend.createLiteCapstone(binary_info.bitness) or self.capstone
         self._tfidf = self.backend.createTfIdf(binary_info.bitness)
         LOGGER.debug("Starting heuristical analysis.")
         # first pass, analyze locations identifiable by heuristics (e.g. call-reference, common prologue)

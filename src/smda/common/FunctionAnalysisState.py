@@ -99,9 +99,25 @@ class FunctionAnalysisState:
         if i_address > self.max_instruction_start:
             self.max_instruction_start = i_address
         self.current_block.append(ins)
-        self.processed_bytes.update(range(i_address, i_address + i_size))
+        i_end = i_address + i_size
+        self.processed_bytes.update(range(i_address, i_end))
         if self.is_next_instruction_reachable:
-            self.addCodeRef(i_address, i_address + i_size, self.is_jmp)
+            # addCodeRef(i_address, i_end, self.is_jmp), written out: once per instruction
+            code_refs_from = self.code_refs_from
+            dests = code_refs_from.get(i_address)
+            if dests is None:
+                code_refs_from[i_address] = {i_end}
+            else:
+                dests.add(i_end)
+            code_refs_to = self.code_refs_to
+            srcs = code_refs_to.get(i_end)
+            if srcs is None:
+                code_refs_to[i_end] = {i_address}
+            else:
+                srcs.add(i_address)
+            if self.is_jmp:
+                self.jump_refs.add((i_address, i_end))
+                self.jump_targets.add(i_end)
         self.is_jmp = False
 
     @property
@@ -193,6 +209,9 @@ class FunctionAnalysisState:
         instructions = self.instructions
         fn_min = instructions[0][0]
         fn_max = fn_min + instructions[0][1]
+        # instructions arrive in decode order, so the bytes of a block are one run; each run
+        # is booked in one step, in the order its bytes would have been booked one by one
+        run_start = run_end = fn_min
         # this loop must stay ahead of getBlocks() below, which sorts self.instructions
         for ins in instructions:
             ins_addr = ins[0]
@@ -203,8 +222,13 @@ class FunctionAnalysisState:
                 fn_max = ins_end
             shape = (ins[2], ins[1])
             instructions_map[ins_addr] = shapes.setdefault(shape, shape)
-            for byte_addr in range(ins_addr, ins_end):
-                ins2fn[byte_addr] = start_addr
+            if ins_addr == run_end:
+                run_end = ins_end
+            else:
+                ins2fn.update(dict.fromkeys(range(run_start, run_end), start_addr))
+                run_start = ins_addr
+                run_end = ins_end
+        ins2fn.update(dict.fromkeys(range(run_start, run_end), start_addr))
         self.disassembly.function_borders[start_addr] = (fn_min, fn_max)
         self.disassembly.data_map.update(self.data_bytes)
         self.disassembly.functions[self.start_addr] = self.getBlocks()
