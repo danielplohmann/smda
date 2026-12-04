@@ -20,6 +20,8 @@ from .definitions import (
     REGS_32BIT,
     REGS_64BIT,
     RET_INS,
+    SYSTEM_RETURN_INS,
+    TRAP_INS,
     stripFlatSegmentOverride,
 )
 from .FunctionAnalysisState import FunctionAnalysisState
@@ -144,7 +146,7 @@ SYSCALL_EXIT_NUMBERS = {60, 231}  # exit, exit_group
 INT80_EXIT_NUMBERS = {1, 252}  # exit, exit_group
 
 # hoisted membership tables for the per-instruction dispatch in analyzeInstruction()
-_TRAP_TERMINATOR_INS = frozenset({"int3", "hlt"})
+_TRAP_TERMINATOR_INS = TRAP_INS | SYSTEM_RETURN_INS
 _SYSCALL_INS = frozenset({"syscall"})
 
 _KIND_CALL, _KIND_JMP, _KIND_LOOP, _KIND_CJMP, _KIND_RET, _KIND_TRAP, _KIND_SYSCALL = range(7)

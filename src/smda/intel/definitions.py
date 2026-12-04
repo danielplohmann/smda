@@ -56,26 +56,16 @@ RET_INS = frozenset({"ret", "retn", "retf", "retfq", "iret", "iretd", "iretq"})
 # resolve a wrong target. Excluding push here would stop that walk more often, and stopping it
 # costs recovered functions rather than API names -- measure before changing it.
 VALUE_PRESERVING_MNEMONICS = frozenset({"cmp", "test", "push", "bt", "nop"}) | CJMP_INS | JMP_INS
-END_INS = frozenset(
-    {
-        "ret",
-        "retn",
-        "retf",
-        "retfq",
-        "iret",
-        "iretd",
-        "iretq",
-        # capstone puts sysret/sysexit in its own "iret" group: control transfers with no
-        # fallthrough successor, like the iret forms above
-        "sysret",
-        "sysexit",
-        "int3",
-        "hlt",
-        "ud0",
-        "ud1",
-        "ud2",
-    }
-)
+# capstone puts sysret/sysexit in its own "iret" group: control transfers with no fallthrough
+# successor, like the iret forms in RET_INS
+SYSTEM_RETURN_INS = frozenset({"sysret", "sysretq", "sysexit", "sysexitq"})
+# trap and halt: nothing after them in the same function is reached through them
+TRAP_INS = frozenset({"int3", "hlt", "ud0", "ud1", "ud2"})
+# Every instruction that ends a function's path. Traversal (X86Backend), block building
+# (FunctionAnalysisState.getBlocks) and the gap scan all read their terminators from here; when
+# they disagreed, traversal ran past a ud2 that the block builder stopped at, and the run-on
+# claimed the next function's bytes without putting them in any block.
+END_INS = RET_INS | SYSTEM_RETURN_INS | TRAP_INS
 REGS_32BIT = frozenset({"eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp"})
 REGS_64BIT = frozenset(
     {
