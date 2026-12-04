@@ -1,4 +1,4 @@
-"""Function boundaries on x86/x64 images that clang and lld built.
+"""Function boundaries on x86/x64 images that clang, lld and mingw-w64 gcc built.
 
 The images are kept zlib-compressed and base64-encoded.
 
@@ -7,6 +7,14 @@ The images are kept zlib-compressed and base64-encoded.
     __attribute__((noinline)) int checked_div(int a, int b) { if (b == 0) __builtin_trap(); return a / b; }
     __attribute__((noinline)) int after_trap(int x) { return x * 7 + 3; }
     void _start(void) { volatile int r = checked_div(10, 2); r += after_trap(r); for (;;); }
+
+`noreturn.exe`, `x86_64-w64-mingw32-gcc -O2 -nostdlib -Wl,--entry=start -Wl,-s`:
+
+    __attribute__((noreturn, noinline)) void die(int code) { for (;;) { __asm__ volatile("" :: "r"(code)); } }
+    __attribute__((noinline)) int checked(int x) { if (x < 0) die(x); return x * 2; }
+    __attribute__((noinline)) void fail_hard(int x) { die(x + 1); }
+    __attribute__((noinline)) int answer(void) { return 42; }
+    void start(void) { volatile int r = checked(3) + answer(); fail_hard(r); }
 
 """
 
@@ -28,6 +36,16 @@ TRAP_ELF = (
     "qCIGBr28/JJUvfS8Ur2k0sycFN3MFAa91Iz4tKLE3NT4jJQiBI9BryS1ooRBLzk/Nzc1D8goziguKSpJTGKgEgBFNzs4"
     "H6HHO2p8M6DFOwNS+DMi6UekU9T0iUu/Epr+C1D9F6D6Y9DUc6DxdaD6YWkenr+Y0PIVavaCAyOofgM08Saofics4YVM"
     "W0PTODo4AtXvikM/DAAAG6pvTg=="
+)
+
+NORETURN_EXE = (
+    "eNrzjZrAwMzAwMACxP//MzDsYIAABwbCoAGI+eR38TFs4TyruIPR56xiSEZmsUJBUX56UWKuQnJiXl5+iUJSqkJRaZ5C"
+    "Zp6Ci3+wQm5+SqoeLy+XCtSMAFcGhpQ2Voa0RKFsmLkfGPSYuJmYNBmYgBwOqDoBICEAcRojA5TNBHE3CLCCFQNBAsQz"
+    "X5kZgf5KACpVgIgLwEwXQOOjMIEWMTBIIPMNGBhsGGgP9EpSK0qA9AIkv8E9BwVAnyToFaUkliRCfaUAVceGqg4Ydw56"
+    "BRB1NlA/IIcliroKJPMcoOq4sKjLhKiTgIYRWB0PhroDDKNgSIHX/9LS9PjlW8AcfnkGj+Y3Gq0nKzh6WTg9mo9oHH5x"
+    "+////xMQSkDyzQcZXxwBCQPV79ACCh5GkbfYCSpQXmwCqug8BNbPeKgzREWn20dF58UekD4k8B8KYO5B548C2gJ3Z2cr"
+    "BQ13v1BNBUNj3fLMPGOj0UAZSQBY1zAJQApvASCtBsQsQLYBkLYFYh5Q4Q+k3YBYxAFSD5cCsYTDaNANBwBqSzGyMDKw"
+    "OCHRMLGk0fAZBaNgOAMAgUuBZQ=="
 )
 
 
@@ -62,6 +80,16 @@ class TrapEndsTheFunctionTest(unittest.TestCase):
             for instruction in block
         }
         self.assertEqual(sorted(set(self.disassembly.instructions) - in_blocks), [])
+
+
+class PaddingAfterNoreturnCallTest(unittest.TestCase):
+    def test_a_candidate_behind_the_padding_ends_the_function(self):
+        # fail_hard (0x140001030) ends in call die; nop; nopl, then answer at 0x140001040, a
+        # prologue-less called function; checked (0x140001010) ends the same way before fail_hard
+        _, functions = _disassemble(NORETURN_EXE)
+        self.assertEqual(functions[0x140001010], [0x140001010, 0x140001018, 0x140001020])
+        self.assertEqual(functions.get(0x140001030), [0x140001030])
+        self.assertEqual(functions.get(0x140001040), [0x140001040])
 
 
 if __name__ == "__main__":

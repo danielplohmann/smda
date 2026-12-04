@@ -805,32 +805,42 @@ class X86Backend(ArchBackend):
                 is_alignment_evidence = (
                     getattr(d.disassembly, "language_guess", None) != "go" and has_alignment_sequence
                 )
-                is_candidate_evidence = d.fc_manager.isFunctionCandidate(i_address)
+                # the entry the padding leads to: a hotpatch prologue is its own entry
+                seed_address = (
+                    i_address if d.fc_manager.isHotpatchPrologue(instruction_bytes[:5]) else (i_address + 15) & ~15
+                )
+                # after a call, a candidate at the entry the padding leads to is as much evidence as
+                # one at the padding itself; asking only the padding's address swallowed
+                # prologue-less candidates behind a noreturn call. Padding reached by falling
+                # through can be loop-head alignment, so it keeps the entry-shape gate below.
+                is_candidate_evidence = d.fc_manager.isFunctionCandidate(i_address) or (
+                    has_alignment_sequence and reached_by_call and d.fc_manager.isFunctionCandidate(seed_address)
+                )
                 # padding reached by falling through carries no prior that the function ended, so it
                 # is gated on every format, not only on PE
                 needs_entry_shape = d.disassembly.binary_info._getLiefType() == "PE" or not reached_by_call
-                if is_alignment_evidence and not is_candidate_evidence and needs_entry_shape:
-                    if d.fc_manager.isHotpatchPrologue(instruction_bytes[:5]):
-                        seed_address = i_address
-                    else:
-                        seed_address = (i_address + 15) & ~15
-                    # MSVC also int3/nop-pads mid-function (after noreturn calls, loop-head
-                    # alignment) on PE images, so alignment-only evidence (no candidate hit at
-                    # i_address) needs its seed to actually decode as a function entry before
-                    # cutting -- real PE starts are seeded by exports/pdata/candidates anyway.
-                    # GCC aligns loop heads with the encodings it pads between functions with, so
-                    # a fall-through cut needs the same on any format; after a call the other
-                    # formats stay exempt, where clang/GCC/Go pad between real functions with
-                    # prologue-less entries the cut would lose.
-                    if not d.fc_manager.hasCommonPrologue(seed_address):
-                        if LOGGER.isEnabledFor(logging.DEBUG):
-                            LOGGER.debug(
-                                "    current function: 0x%x ---> alignment sequence after call seeds non-entry-shaped 0x%08x, NOT cutting block at -> 0x%08x.",
-                                start_addr,
-                                seed_address,
-                                i_address,
-                            )
-                        return False
+                # MSVC also int3/nop-pads mid-function (after noreturn calls, loop-head
+                # alignment) on PE images, so alignment-only evidence (no candidate hit at
+                # i_address) needs its seed to actually decode as a function entry before
+                # cutting -- real PE starts are seeded by exports/pdata/candidates anyway.
+                # GCC aligns loop heads with the encodings it pads between functions with, so
+                # a fall-through cut needs the same on any format; after a call the other
+                # formats stay exempt, where clang/GCC/Go pad between real functions with
+                # prologue-less entries the cut would lose.
+                if (
+                    is_alignment_evidence
+                    and not is_candidate_evidence
+                    and needs_entry_shape
+                    and not d.fc_manager.hasCommonPrologue(seed_address)
+                ):
+                    if LOGGER.isEnabledFor(logging.DEBUG):
+                        LOGGER.debug(
+                            "    current function: 0x%x ---> alignment sequence after call seeds non-entry-shaped 0x%08x, NOT cutting block at -> 0x%08x.",
+                            start_addr,
+                            seed_address,
+                            i_address,
+                        )
+                    return False
                 if is_alignment_evidence or is_candidate_evidence:
                     # LLVM and GCC sometimes tends to produce lots of tailcalls that basically mess with function end detection, we cut whenever we find effective nops after calls
                     # however, Go tends to insert alignment NOPs after calls, too, but in this case, they are no tailcall indicator

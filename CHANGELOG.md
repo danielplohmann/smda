@@ -171,6 +171,10 @@ past roughly six lines it belongs in the PR the entry links.
   stripped clang/gcc/mingw/rustc/Go builds with symbol truth:* +4144 functions, 3504 of them at symbols; -2193, 8 at
   symbols. *The `ud2` stop is covered by `testX86FunctionBoundaryFixes`; the gap-scan and PE `.eh_frame` parts only
   by that measurement.*
+- **(intel)** After a call into padding, cut when a function candidate sits at the aligned entry behind the padding,
+  not only at the padding itself. A prologue-less function after a `noreturn` call stayed inside the caller. This
+  holds on every format, Go included, as a candidate at the padding already did; padding reached by falling through
+  keeps the entry-shape check, as it can be loop-head alignment. *Covered by `testX86FunctionBoundaryFixes`.*
 
 ### Security
 
