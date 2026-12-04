@@ -3,13 +3,12 @@ import gc
 import hashlib
 import logging
 import traceback
-from typing import Any, List, Optional, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Union
 
 from smda.aarch64.AArch64Disassembler import AArch64Disassembler
 from smda.aarch64.definitions import looksLikeAArch64
 from smda.arm.ArmDisassembler import ArmDisassembler
 from smda.arm.definitions import looksLikeArm
-from smda.cil.CilDisassembler import CilDisassembler
 from smda.common.BinaryInfo import BinaryInfo
 from smda.common.ExceptionHandling import reraise_non_operational_exception
 from smda.common.instruction_set_probe import detectUnsupportedInstructionSet
@@ -27,6 +26,9 @@ from smda.utility.MachoFileLoader import MachoFileLoader
 from smda.utility.MemoryFileLoader import MemoryFileLoader
 from smda.utility.PeFileLoader import PeFileLoader
 from smda.utility.StringExtractor import extract_strings
+
+if TYPE_CHECKING:
+    from smda.cil.CilDisassembler import CilDisassembler
 
 LOGGER = logging.getLogger(__name__)
 
@@ -68,6 +70,13 @@ def declaredArchitecture(file_content: bytes) -> str:
     return ""
 
 
+def _cilDisassembler(config):
+    # dnfile and dncil are about 4% of the import and only a .NET image needs them
+    from smda.cil.CilDisassembler import CilDisassembler
+
+    return CilDisassembler(config)
+
+
 class Disassembler:
     def __init__(self, config: Optional[SmdaConfig] = None, backend: Optional[str] = None) -> None:
         if config is None:
@@ -87,7 +96,7 @@ class Disassembler:
         elif backend == "arm":
             self.disassembler = ArmDisassembler(self.config)
         elif backend == "cil":
-            self.disassembler = CilDisassembler(self.config)
+            self.disassembler = _cilDisassembler(self.config)
         elif backend == "dalvik":
             self.disassembler = DalvikDisassembler(self.config)
         elif backend == "IDA":
@@ -118,7 +127,7 @@ class Disassembler:
         elif architecture == "arm":
             self.disassembler = ArmDisassembler(self.config)
         elif architecture == "cil":
-            self.disassembler = CilDisassembler(self.config)
+            self.disassembler = _cilDisassembler(self.config)
         elif architecture == "dalvik":
             self.disassembler = DalvikDisassembler(self.config)
         else:

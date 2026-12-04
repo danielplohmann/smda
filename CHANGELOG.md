@@ -102,6 +102,12 @@ past roughly six lines it belongs in the PR the entry links.
   under callgrind:* the import 2,607 to 2,500 million instructions, and 0.6 billion fewer for a PE file analysed
   with the XP collection configured. Cost: an image with a PDB or mangled symbols pays that import when it meets
   the first one, and a missing or broken collection file goes unnoticed until a buffer is analysed.
+- **(cil)** Load the .NET backend (`dnfile`, `dncil`) on first use instead of with every import of
+  `smda.Disassembler`. *Measured on `2e9e844` under callgrind:* the import drops from 2,607 to 2,504 million
+  instructions (-3.9%). Cost: the first .NET analysis of a process pays that import inside its run. The
+  Instruction Count Gate reports fixtures net of the import, so its `njrat` row reads +12.8% and fails on this
+  change; with the import counted `njrat` is +0.4% and the other nine fixtures are 1.7 to 3.9% cheaper. Output
+  is unchanged.
 
 ### Deprecated
 
