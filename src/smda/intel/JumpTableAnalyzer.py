@@ -124,6 +124,27 @@ _IMPLICIT_REGISTER_WRITES = {
 _INDEX_READ_ONLY_MNEMONICS = frozenset({"test", "push", "bt", "nop"})
 
 
+class _DeferredDataRefs:
+    """Holds the data refs a dispatch books until a table behind it has resolved.
+
+    Every arm books the table base it guessed before reading any entry. A guess that yields
+    no target would otherwise stay booked as data, and a function starting there - the
+    address a `lea` before an indirect tail call put in a register - collides with it.
+    """
+
+    __slots__ = ("refs",)
+
+    def __init__(self):
+        self.refs = []
+
+    def addDataRef(self, addr_from, addr_to, size=1, is_table=False):
+        self.refs.append((addr_from, addr_to, size, is_table))
+
+    def commit(self, state):
+        for addr_from, addr_to, size, is_table in self.refs:
+            state.addDataRef(addr_from, addr_to, size=size, is_table=is_table)
+
+
 class JumpTableAnalyzer:
     """Perform jump table handling.
     There are generally a few typical patterns here:
@@ -545,6 +566,11 @@ class JumpTableAnalyzer:
             # four of them into one 14 KB routine in libc and two multi-megabyte ones in
             # libcrypto, all of which the labelled corpus - executables only - could not see.
             return []
+        if not jumptable_size:
+            # Without a bound on the index nothing tells a switch from a call through a table of
+            # function pointers (a vtable, a dispatch array), whose entries are functions of their
+            # own. Compilers bound-check a switch index before the dispatch.
+            return []
         branch_operand = stripFlatSegmentOverride(jump_instruction_op_str)
         match = _BASEREG_TABLE_RE.match(branch_operand)
         preceding = backtracked
@@ -733,49 +759,50 @@ class JumpTableAnalyzer:
             for instr in state.backtrackInstructions(jump_instruction_address, 50)
         ]
         backtracked_sequence = "-".join([ins[2] for ins in backtracked[::-1]][:3])
+        pending = _DeferredDataRefs()
         index_keys = self._dispatchIndexKeys(stripFlatSegmentOverride(jump_instruction_op_str))
         jumptable_size = self._findJumpTableSize(backtracked, index_keys)
         # if False and jump_instruction_address:
         #     print("0x%x %s %s -> %s" % (jump_instruction_address, jump_instruction_mnemonic, jump_instruction_op_str, backtracked_sequence))
         if jump_instruction_op_str.startswith(("dword ptr [", "qword ptr [")):
             off_jumptable = self.disassembler.getReferencedAddr(jump_instruction_op_str)
-            table_offsets = self._resolveExplicitTable(jump_instruction_address, state, off_jumptable, jumptable_size)
+            table_offsets = self._resolveExplicitTable(jump_instruction_address, pending, off_jumptable, jumptable_size)
         else:
             # 32bit cases typically load into target register directly
             if backtracked_sequence.startswith("mov"):
-                off_jumptable, entry_size = self._directHandler(jump_instruction_op_str, state, backtracked)
+                off_jumptable, entry_size = self._directHandler(jump_instruction_op_str, pending, backtracked)
                 table_offsets = self._extractDirectTableOffsets(
                     jumptable_size,
                     off_jumptable,
-                    state=state,
+                    state=pending,
                     jump_instruction_address=jump_instruction_address,
                     entry_size=entry_size,
                 )
             elif backtracked_sequence.startswith("add-movsxd"):
-                off_jumptable = self._x64Handler(state, backtracked)
+                off_jumptable = self._x64Handler(pending, backtracked)
                 alternative_base = 0
                 if "rsi" in backtracked[::-1][0][3]:
-                    alternative_base = self._x64Handler(state, backtracked, "rsi")
+                    alternative_base = self._x64Handler(pending, backtracked, "rsi")
                 table_offsets = self._extractRelativeTableOffsets(
                     jumptable_size,
                     off_jumptable,
                     alternative_base=alternative_base,
-                    state=state,
+                    state=pending,
                     jump_instruction_address=jump_instruction_address,
                 )
             elif backtracked_sequence.startswith(("lea", "add-add", "add-shr")):
-                off_jumptable = self._x64Handler(state, backtracked)
+                off_jumptable = self._x64Handler(pending, backtracked)
                 table_offsets = self._extractRelativeTableOffsets(
-                    jumptable_size, off_jumptable, state=state, jump_instruction_address=jump_instruction_address
+                    jumptable_size, off_jumptable, state=pending, jump_instruction_address=jump_instruction_address
                 )
             elif backtracked_sequence.startswith("add-mov"):
-                off_jumptable = self._x64Handler(state, backtracked)
+                off_jumptable = self._x64Handler(pending, backtracked)
                 bonus = self._getx64BonusOffset(backtracked)
                 table_offsets = self._extractRelativeTableOffsets(
                     jumptable_size,
                     off_jumptable,
                     bonus_offset=bonus,
-                    state=state,
+                    state=pending,
                     jump_instruction_address=jump_instruction_address,
                 )
         if not table_offsets:
@@ -784,9 +811,10 @@ class JumpTableAnalyzer:
             # so those arms come back empty on a table the compiler addressed that way and this
             # is the only place it can be recovered.
             table_offsets = self._resolveRegisterBaseTable(
-                jump_instruction_address, jump_instruction_op_str, state, backtracked, jumptable_size
+                jump_instruction_address, jump_instruction_op_str, pending, backtracked, jumptable_size
             )
         if table_offsets:
+            pending.commit(state)
             self._recordIndexTable(jump_instruction, state, backtracked)
         # if False and off_jumptable and table_offsets:
         #     print("  Found jump table: 0x%x -> %d" % (off_jumptable, len(table_offsets)))

@@ -175,6 +175,13 @@ past roughly six lines it belongs in the PR the entry links.
   not only at the padding itself. A prologue-less function after a `noreturn` call stayed inside the caller. This
   holds on every format, Go included, as a candidate at the padding already did; padding reached by falling through
   keeps the entry-shape check, as it can be loop-head alignment. *Covered by `testX86FunctionBoundaryFixes`.*
+- **(intel)** Book a jump table's data only once a table resolves. The table arms added the `lea` base and the
+  entries they read to the data map before anything checked them, so an unresolved `lea; jmp reg` left the start of
+  its target marked as data: Go's `runtime.call*` were found four bytes late or not at all. The refs of all arms are
+  held back and dropped when none resolves; when one does, an earlier arm's failed guess is still booked with it, as
+  before. A register-based table is now only walked with a bound (compare or mask) in the window: without one it is
+  a call through a pointer array (vtable, dispatch array), and walking it merged the pointed-to functions into the
+  caller. *Covered by `testX86FunctionBoundaryFixes` and `testJumpTableAnalyzer`.*
 
 ### Security
 
