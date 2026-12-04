@@ -100,6 +100,25 @@ past roughly six lines it belongs in the PR the entry links.
   default-config output is unchanged. The shared demangling dispatch moves to the public
   `labelprovider.symbol_names.readable_name`, so `BinaryInfo` and `ObjectSymbolProvider` no longer import a private
   helper of `PeSymbolProvider`. (follow-up to #435)
+- **(loaders)** Map ELF and Mach-O segments that start at address 0. Every mapping pass skipped each segment
+  with a zero `virtual_address`, which also dropped the first `PT_LOAD` of a PIE or shared object linked with
+  `--no-rosegment`, so a section-less ELF mapped none of its code. Only unmapped segments (non-load, empty, or
+  `__PAGEZERO`) are skipped now; a Mach-O dylib whose smallest section offset is 0 (zerofill) also gets its header
+  mapped. *Measured on `2e9e844`:* the 28 files of the smda-perf corpus (not bundled) -- identical function sets, the
+  mapped Mach-O header bytes now match the file. Cost: none observed. *Covered by `testZeroVaddrSegments`.*
+- **(loaders)** Honour the PE `SectionAlignment` and clamp raw copies. Section sizes were always rounded up to 0x1000,
+  so with `/align:0x200` the code areas of `.text` swallowed the following `.rdata` and its bytes were disassembled as
+  functions. `getCodeAreas`, `BinaryInfo.getSections` and `mapBinary` now round to the header's alignment (a power of
+  two up to 64 KiB, else the page), a section's raw data is no longer copied past its own virtual extent, and the
+  header copy is `SizeOfHeaders` long, as the Windows loader maps it (sections with raw offsets below 0x200 were
+  copied into it). *Measured on `2e9e844`:* the 28 files of the smda-perf corpus and 43 Malpedia samples (not bundled)
+  -- identical function sets. Cost: none observed. *Covered by `testPeSectionAlignment`.*
+- **(labels)** Name ordinal-only PE exports `Ordinal_<n>`. `parseExports` took only exports that carry a name, so a
+  `NONAME` export was neither labelled nor a function seed. Only entries pointing into an executable section are
+  taken, and none from a directory whose ordinal base leaves no room for 16-bit ordinals (dumped images carry
+  garbage export tables). Forwarders are still skipped, and a named export at the same address keeps its name.
+  *Measured on `2e9e844`:* the 28 files of the smda-perf corpus and 43 Malpedia samples (not bundled) -- identical
+  function sets. *Covered by `testPeOrdinalExports`.*
 
 ### Security
 

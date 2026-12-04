@@ -120,6 +120,15 @@ def _get_load_segments(elffile):
         return [segment for segment in elffile.segments if segment.type == lief.ELF.Segment.TYPE.LOAD]
 
 
+def _skip_zero_vaddr_segment(segment):
+    """segments without an address are unmapped, except a non-empty PT_LOAD placed at vaddr 0 (typical for PIE/.so)."""
+    if segment.virtual_address:
+        return False
+    if segment.type != lief.ELF.Segment.TYPE.LOAD:
+        return True
+    return not (segment.virtual_size or segment.physical_size)
+
+
 def _calculate_base_address(elffile):
     base_addr = 0
     candidates = [0xFFFFFFFFFFFFFFFF]
@@ -155,7 +164,7 @@ def _calculate_base_address(elffile):
         base_addr = 0
         candidates = [0xFFFFFFFFFFFFFFFF]
         for segment in elffile.segments:
-            if not segment.virtual_address:
+            if _skip_zero_vaddr_segment(segment):
                 continue
             candidates.append(segment.virtual_address)
     if len(candidates) > 1:
@@ -186,7 +195,7 @@ def _get_boundaries(elffile, base_addr=0):
         LOGGER.warning("ELF: found possibly bogus section information, trying to parse segments.")
     # parse segments regardless
     for segment in elffile.segments:
-        if not segment.virtual_address:
+        if _skip_zero_vaddr_segment(segment):
             continue
         LOGGER.debug(
             f"ELF: segment: 0x{segment.virtual_address:x} 0x{segment.virtual_size:x} 0x{segment.file_offset:x}"
@@ -233,7 +242,7 @@ class ElfFileLoader:
         # technically, we should only have to load PT_LOAD segments,
         # but we do all of them here.
         for segment in sorted(elffile.segments, key=lambda segment: segment.physical_size, reverse=True):
-            if not segment.virtual_address:
+            if _skip_zero_vaddr_segment(segment):
                 continue
             rva = segment.virtual_address - base_addr
             if rva < 0:
