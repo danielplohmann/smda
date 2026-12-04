@@ -254,7 +254,8 @@ class CodeSectionNameTest(unittest.TestCase):
         binary_info._lief_binary = SimpleNamespace(
             sections=[
                 SimpleNamespace(name=UNDECODABLE, virtual_address=0x1000, virtual_size=0x1000, sizeof_raw_data=0x1000)
-            ]
+            ],
+            optional_header=SimpleNamespace(section_alignment=0x1000),
         )
         binary_info._lief_type = "PE"
         binary_info._symbol_provider = PeSymbolProvider(None)

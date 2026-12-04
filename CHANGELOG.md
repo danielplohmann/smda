@@ -106,6 +106,13 @@ past roughly six lines it belongs in the PR the entry links.
   `__PAGEZERO`) are skipped now; a Mach-O dylib whose smallest section offset is 0 (zerofill) also gets its header
   mapped. *Measured on `2e9e844`:* the 28 files of the smda-perf corpus (not bundled) -- identical function sets, the
   mapped Mach-O header bytes now match the file. Cost: none observed. *Covered by `testZeroVaddrSegments`.*
+- **(loaders)** Honour the PE `SectionAlignment` and clamp raw copies. Section sizes were always rounded up to 0x1000,
+  so with `/align:0x200` the code areas of `.text` swallowed the following `.rdata` and its bytes were disassembled as
+  functions. `getCodeAreas`, `BinaryInfo.getSections` and `mapBinary` now round to the header's alignment (a power of
+  two up to 64 KiB, else the page), a section's raw data is no longer copied past its own virtual extent, and the
+  header copy is `SizeOfHeaders` long, as the Windows loader maps it (sections with raw offsets below 0x200 were
+  copied into it). *Measured on `2e9e844`:* the 28 files of the smda-perf corpus and 43 Malpedia samples (not bundled)
+  -- identical function sets. Cost: none observed. *Covered by `testPeSectionAlignment`.*
 
 ### Security
 
