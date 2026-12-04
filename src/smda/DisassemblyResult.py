@@ -1,5 +1,6 @@
 import datetime
 import struct
+from collections.abc import MutableMapping
 
 from smda.common.BasicBlock import BasicBlock
 
@@ -73,6 +74,158 @@ class AddressRefs(dict):
             refs.discard(ref)
 
 
+_PAGE_BITS = 8
+_PAGE_SIZE = 1 << _PAGE_BITS
+_PAGE_MASK = _PAGE_SIZE - 1
+
+
+class CodeOwners(MutableMapping):
+    """Maps the address of every byte of recovered code to the start of the function owning it.
+
+    As a dict this was the largest thing an analysis held on to: one entry and one int object
+    per code byte, about 80 bytes each. Code is dense, so the owners sit in one list per 256
+    addresses instead, at 8 bytes per address. The lists are kept that short so a lone
+    function in the middle of data costs about what its dict entries did. It reads and writes
+    like a dict, iterates in address order, and books a whole stretch with setRange().
+    """
+
+    __slots__ = ("_pages",)
+
+    def __init__(self, owners=None):
+        self._pages = {}
+        if owners:
+            self.update(owners)
+
+    def __reduce__(self):
+        return self.__class__, (dict(self.items()),)
+
+    def __contains__(self, addr):
+        try:
+            page = self._pages.get(addr >> _PAGE_BITS)
+        except TypeError:
+            return False
+        return page is not None and page[addr & _PAGE_MASK] is not _MISSING
+
+    def __getitem__(self, addr):
+        owner = self.get(addr, _MISSING)
+        if owner is _MISSING:
+            raise KeyError(addr)
+        return owner
+
+    def get(self, addr, default=None):
+        try:
+            page = self._pages.get(addr >> _PAGE_BITS)
+        except TypeError:
+            return default
+        if page is None:
+            return default
+        owner = page[addr & _PAGE_MASK]
+        return default if owner is _MISSING else owner
+
+    def __setitem__(self, addr, owner):
+        page = self._pages.get(addr >> _PAGE_BITS)
+        if page is None:
+            page = self._pages[addr >> _PAGE_BITS] = [_MISSING] * _PAGE_SIZE
+        page[addr & _PAGE_MASK] = owner
+
+    def setRange(self, start, end, owner):
+        """Book every address in [start, end) for owner."""
+        pages = self._pages
+        while start < end:
+            page = pages.get(start >> _PAGE_BITS)
+            if page is None:
+                page = pages[start >> _PAGE_BITS] = [_MISSING] * _PAGE_SIZE
+            offset = start & _PAGE_MASK
+            count = min(end - start, _PAGE_SIZE - offset)
+            page[offset : offset + count] = [owner] * count
+            start += count
+
+    def __delitem__(self, addr):
+        if self.pop(addr, _MISSING) is _MISSING:
+            raise KeyError(addr)
+
+    def pop(self, addr, *default):
+        owner = self.get(addr, _MISSING)
+        if owner is not _MISSING:
+            self._pages[addr >> _PAGE_BITS][addr & _PAGE_MASK] = _MISSING
+            return owner
+        if default:
+            return default[0]
+        raise KeyError(addr)
+
+    def copy(self):
+        return self.__class__(self)
+
+    def runs(self):
+        """The booked addresses as a list of [start, end) stretches, in address order."""
+        runs = []
+        run_start = None
+        page_end = None
+        for index in sorted(self._pages):
+            base = index << _PAGE_BITS
+            if run_start is not None and base != page_end:
+                runs.append((run_start, page_end))
+                run_start = None
+            for offset, owner in enumerate(self._pages[index]):
+                if owner is _MISSING:
+                    if run_start is not None:
+                        runs.append((run_start, base + offset))
+                        run_start = None
+                elif run_start is None:
+                    run_start = base + offset
+            page_end = base + _PAGE_SIZE
+        if run_start is not None:
+            runs.append((run_start, page_end))
+        return runs
+
+    def __iter__(self):
+        for start, end in self.runs():
+            yield from range(start, end)
+
+    def __len__(self):
+        return sum(end - start for start, end in self.runs())
+
+    def __bool__(self):
+        return any(owner is not _MISSING for page in self._pages.values() for owner in page)
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({dict(self.items())!r})"
+
+
+def rangeBooker(owners):
+    """A callable(start, end, owner) that books [start, end) in owners.
+
+    CodeOwners does it per stretch. Any other mapping, such as a plain dict set as ``ins2fn``
+    or a stub's ``code_map``, gets the same entries one address at a time.
+    """
+    book = getattr(owners, "setRange", None)
+    if book is None:
+
+        def book(start, end, owner):
+            for addr in range(start, end):
+                owners[addr] = owner
+
+    return book
+
+
+def codeRuns(owners):
+    """The addresses in owners as a list of [start, end) stretches, in address order."""
+    runs = getattr(owners, "runs", None)
+    if runs is not None:
+        return runs()
+    result = []
+    run_start = run_end = None
+    for addr in sorted(owners):
+        if addr != run_end:
+            if run_start is not None:
+                result.append((run_start, run_end))
+            run_start = addr
+        run_end = addr + 1
+    if run_start is not None:
+        result.append((run_start, run_end))
+    return result
+
+
 class DisassemblyResult:
     def __init__(self):
         self.analysis_start_ts = datetime.datetime.now(datetime.timezone.utc)
@@ -96,7 +249,10 @@ class DisassemblyResult:
         # stored as key: int(i.address) = (i.size, i.mnemonic, i.op_str)
         self.instructions = {}
         # key: every byte of every recovered instruction, value: start of the owning function
-        self.ins2fn = {}
+        self.ins2fn = CodeOwners()
+        # every distinct operand string seen so far, so equal ones are one object. Their variety
+        # has no bound, which is why they live here and are not interned for the whole process
+        self.operand_strings = {}
         self.language = {}
         self.language_guess = None
         self.data_refs_from = {}
@@ -123,8 +279,8 @@ class DisassemblyResult:
     def code_map(self):
         """The bytes covered by recovered instructions.
 
-        This was a second per-byte dict next to ins2fn, holding the same keys; only membership
-        was ever asked of it.
+        The same object as ins2fn: both hold the same addresses, and only membership and the
+        covered stretches are asked of this one.
         """
         return self.ins2fn
 

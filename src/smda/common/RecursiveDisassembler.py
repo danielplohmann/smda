@@ -22,7 +22,7 @@ from smda.common.labelprovider.PeSymbolProvider import PeSymbolProvider
 from smda.common.labelprovider.RustSymbolProvider import RustSymbolProvider
 from smda.common.labelprovider.WinApiResolver import WinApiResolver
 from smda.common.TailcallAnalyzer import TailcallAnalyzer
-from smda.DisassemblyResult import DisassemblyResult
+from smda.DisassemblyResult import DisassemblyResult, rangeBooker
 
 LOGGER = logging.getLogger(__name__)
 
@@ -332,6 +332,11 @@ class RecursiveDisassembler:
         if binary_info is None:
             return None
         self.tailcall_analyzer.initFunction()
+        # analyzeBuffer() takes these out when it is done; a function analyzed on its own needs them
+        if self.indcall_analyzer is None:
+            self.indcall_analyzer = self.backend.createIndirectCallAnalyzer(self)
+        if self.jumptable_analyzer is None:
+            self.jumptable_analyzer = self.backend.createJumpTableAnalyzer(self)
         i = None
         state = self.backend.createAnalysisState(start_addr, self.disassembly)
         if known_table_bytes:
@@ -402,6 +407,7 @@ class RecursiveDisassembler:
             code_map = self.disassembly.code_map
             data_map = self.disassembly.data_map
             ins2fn = self.disassembly.ins2fn
+            operand_strings = self.disassembly.operand_strings
             raw_binary = binary_info.binary
             base_addr = binary_info.base_addr
             analyze_instruction = self.backend.analyzeInstruction
@@ -424,7 +430,9 @@ class RecursiveDisassembler:
                         state.setSanelyEnding(True)
                         break
 
+                    # equal operand strings become one object: about three in four repeat
                     i_op_str = i_op_str.strip()
+                    i_op_str = operand_strings.setdefault(i_op_str, i_op_str)
                     i_relative_address = i_address - base_addr
                     i_bytes = raw_binary[i_relative_address : i_relative_address + i_size]
                     if debug_logging:
@@ -574,6 +582,26 @@ class RecursiveDisassembler:
         return state
 
     def analyzeBuffer(self, binary_info, cbAnalysisTimeout=None):
+        try:
+            return self._analyzeBuffer(binary_info, cbAnalysisTimeout)
+        finally:
+            self._untieAnalysis()
+
+    def _untieAnalysis(self):
+        """Drop the references that tie this object, its helpers and its caller into loops.
+
+        The timeout callback is a method of the Disassembler that owns this object, and the two
+        analyzers point back at it. While those stand, nothing here goes by reference counting
+        once the caller lets go: the whole DisassemblyResult waits for a collector run. The
+        next analyzeBuffer() sets all three up again, and analyzeFunction() the analyzers.
+        """
+        self._cb_analysis_timeout = None
+        if self.fc_manager is not None:
+            self.fc_manager._cb_analysis_timeout = None
+        self.indcall_analyzer = None
+        self.jumptable_analyzer = None
+
+    def _analyzeBuffer(self, binary_info, cbAnalysisTimeout=None):
         LOGGER.debug(
             "Analyzing buffer with %d bytes @0x%08x",
             binary_info.binary_size,
@@ -804,9 +832,9 @@ class RecursiveDisassembler:
                 min(instruction[0] for instruction in instructions),
                 max(instruction[0] + instruction[1] for instruction in instructions),
             )
+            book_run = rangeBooker(self.disassembly.ins2fn)
             for instruction in instructions:
-                for byte_addr in range(instruction[0], instruction[0] + instruction[1]):
-                    self.disassembly.ins2fn[byte_addr] = segment_start
+                book_run(instruction[0], instruction[0] + instruction[1], segment_start)
 
             self.disassembly.function_symbols[segment_start] = self.resolveSymbol(segment_start)
             if not any(instruction[2].split(" ")[-1] == "call" for instruction in instructions):

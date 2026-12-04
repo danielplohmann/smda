@@ -1,5 +1,7 @@
 import logging
 
+from smda.DisassemblyResult import rangeBooker
+
 LOGGER = logging.getLogger(__name__)
 
 # Dalvik-specific lists for block derivation
@@ -161,11 +163,13 @@ class DalvikFunctionAnalysisState:
         self.disassembly.function_symbols[self.start_addr] = self.label
         self.disassembly.function_metadata[self.start_addr] = self.metadata
         instructions_map = self.disassembly.instructions
-        ins2fn = self.disassembly.ins2fn
+        book_run = rangeBooker(self.disassembly.ins2fn)
         start_addr = self.start_addr
         instructions = self.instructions
         fn_min = instructions[0][0]
         fn_max = fn_min + instructions[0][1]
+        # instructions that follow each other are booked as one run
+        run_start = run_end = fn_min
         # this loop must stay ahead of getBlocks() below, which sorts self.instructions
         for ins in instructions:
             ins_addr = ins[0]
@@ -175,8 +179,13 @@ class DalvikFunctionAnalysisState:
             if ins_end > fn_max:
                 fn_max = ins_end
             instructions_map[ins_addr] = (ins[2], ins[1])
-            for byte_addr in range(ins_addr, ins_end):
-                ins2fn[byte_addr] = start_addr
+            if ins_addr == run_end:
+                run_end = ins_end
+            else:
+                book_run(run_start, run_end, start_addr)
+                run_start = ins_addr
+                run_end = ins_end
+        book_run(run_start, run_end, start_addr)
         self.disassembly.function_borders[start_addr] = (fn_min, fn_max)
         self.disassembly.data_map.update(self.data_bytes)
         self.disassembly.functions[self.start_addr] = self.getBlocks()

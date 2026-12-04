@@ -10,6 +10,8 @@ import logging
 import sys
 from operator import itemgetter
 
+from smda.DisassemblyResult import rangeBooker
+
 LOGGER = logging.getLogger(__name__)
 
 # one shared (mnemonic, size) tuple per distinct pair, so the per-address map of a large image
@@ -210,7 +212,7 @@ class FunctionAnalysisState:
         self.disassembly.function_symbols[self.start_addr] = self.label
         instructions_map = self.disassembly.instructions
         shapes = _INSTRUCTION_SHAPES
-        ins2fn = self.disassembly.ins2fn
+        book_run = rangeBooker(self.disassembly.ins2fn)
         start_addr = self.start_addr
         instructions = self.instructions
         fn_min = instructions[0][0]
@@ -231,10 +233,10 @@ class FunctionAnalysisState:
             if ins_addr == run_end:
                 run_end = ins_end
             else:
-                ins2fn.update(dict.fromkeys(range(run_start, run_end), start_addr))
+                book_run(run_start, run_end, start_addr)
                 run_start = ins_addr
                 run_end = ins_end
-        ins2fn.update(dict.fromkeys(range(run_start, run_end), start_addr))
+        book_run(run_start, run_end, start_addr)
         self.disassembly.function_borders[start_addr] = (fn_min, fn_max)
         self.disassembly.data_map.update(self.data_bytes)
         self.disassembly.functions[self.start_addr] = self.getBlocks()

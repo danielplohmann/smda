@@ -394,6 +394,9 @@ class Disassembler:
             # every full collection the allocations trigger walks the whole growing heap for
             # nothing; on large images that was a third of the run time
             collecting = gc.isenabled()
+            # the backend lets go of its last result when it starts on the new one; this is the
+            # other reference, and with it kept the two would sit next to each other until the end
+            self.disassembly = None
             gc.disable()
             try:
                 self.disassembly = self.disassembler.analyzeBuffer(binary_info, self._callbackAnalysisTimeout)

@@ -88,6 +88,15 @@ past roughly six lines it belongs in the PR the entry links.
   ELF, -34 to -46% on ARM64 PE and Mach-O. Cost: none found, reports are bit-identical on those files, with and
   without `WITH_STRINGS`, on 78 Malpedia samples and on 148,000 generated buffers. *The 26 files and the samples
   are not bundled; the Instruction Count Gate reproduces the fixture rows.*
+- **(core)** Keep less while analysing and let a finished analysis go without the collector. `ins2fn` is a paged
+  `CodeOwners` mapping instead of a dict, equal operand strings are shared, and the reference loops between
+  `Disassembler`, backend and analyzers are taken out when `analyzeBuffer()` returns. A new analysis drops the
+  cached last result before it starts, and `analyze.py` drops the analysis state before it writes. *Measured on
+  `2e9e844` with a 230k and a 705k instruction x64 ELF (not bundled):* peak RSS of one analysis 364 to 292 MB;
+  analyse, `toDict()` and `json.dumps` ten times in one process 632 to 434 MB; `analyze.py -o` on the larger one
+  1,006 to 658 MB. Cost: none in the output. `ins2fn` iterates in address order, `Disassembler.disassembly` is
+  `None` after an analysis that fails in `analyzeBuffer()` or while its report is built, and `analyzeFunction()`
+  called on its own after `analyzeBuffer()` has no deadline, where it used to inherit the finished analysis' one.
 
 ### Deprecated
 
