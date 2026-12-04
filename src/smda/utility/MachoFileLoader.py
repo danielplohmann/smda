@@ -93,6 +93,13 @@ def _get_sorted_segments(macho_file):
     return sorted(macho_file.segments, key=lambda segment: segment.file_size, reverse=True)
 
 
+def _skip_zero_vaddr_segment(segment):
+    """segments without an address are unmapped (__PAGEZERO), except non-empty ones at vaddr 0 (e.g. dylib __TEXT)."""
+    if segment.virtual_address:
+        return False
+    return segment.name == "__PAGEZERO" or not (segment.file_size or segment.virtual_size)
+
+
 def _calculate_base_address(macho_file):
     base_addr = 0
     if not macho_file:
@@ -127,7 +134,7 @@ def _calculate_boundaries(macho_file):
         min_raw_offset = min(min_raw_offset, section.offset)
 
     for segment in macho_file.segments:
-        if not segment.virtual_address:
+        if _skip_zero_vaddr_segment(segment):
             continue
         max_virtual_address = max(max_virtual_address, segment.virtual_size + segment.virtual_address)
         min_virtual_address = min(min_virtual_address, segment.virtual_address)
@@ -236,7 +243,7 @@ class MachoFileLoader:
 
         # map segments.
         for segment in _get_sorted_segments(macho_file):
-            if not segment.virtual_address:
+            if _skip_zero_vaddr_segment(segment):
                 continue
             rva = segment.virtual_address - base_addr
             if rva < 0:
@@ -353,7 +360,7 @@ class MachoFileLoader:
         if code_areas:
             return MachoFileLoader.mergeCodeAreas(code_areas)
         for segment in macho_file.segments:
-            if not segment.virtual_address:
+            if _skip_zero_vaddr_segment(segment):
                 continue
             if not (int(segment.init_protection) & exec_prot):
                 continue
