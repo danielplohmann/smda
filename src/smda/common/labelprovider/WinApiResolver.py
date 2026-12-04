@@ -84,7 +84,7 @@ class WinApiResolver(AbstractLabelProvider):
             return
         api_db = {}
         if os.path.isfile(db_filepath):
-            with open(db_filepath, encoding="utf-8") as f_json:
+            with open(db_filepath, "rb") as f_json:
                 api_db = json.loads(f_json.read())
         else:
             LOGGER.error(
@@ -95,17 +95,19 @@ class WinApiResolver(AbstractLabelProvider):
         num_apis_loaded = 0
         has_64bit = False
         api_map = {}
-        for dll_entry in api_db["dlls"]:
+        for dll_entry, dll in api_db["dlls"].items():
             LOGGER.debug("  building address map for: %s", dll_entry)
-            dll = api_db["dlls"][dll_entry]
             dll_name = "_".join(dll_entry.split("_")[2:])
             has_64bit |= dll["bitness"] == 64
             base_address = dll["base_address"] - dll.get("aslr_offset", 0)
-            for export in dll["exports"]:
-                num_apis_loaded += 1
-                api_name = str(export["name"])
-                if api_name == "None":
-                    api_name = "None<{}>".format(export["ordinal"])
+            exports = dll["exports"]
+            num_apis_loaded += len(exports)
+            for export in exports:
+                api_name = export["name"]
+                if type(api_name) is not str or api_name == "None":
+                    api_name = str(api_name)
+                    if api_name == "None":
+                        api_name = "None<{}>".format(export["ordinal"])
                 api_map[base_address + export["address"]] = (dll_name, api_name)
         LOGGER.debug(
             "loaded %d exports from %d DLLs (%s).",
@@ -123,9 +125,11 @@ class WinApiResolver(AbstractLabelProvider):
 
     def getApi(self, to_addr, absolute_addr=None):
         """If the LabelProvider has any information about a used API for the given address, return (dll, api), else return (None, None)"""
-        self._ensureDbsLoaded()
         # if we work on a dump, use ApiScout method:
         if self._is_buffer:
+            # only a dump is looked up in the collections; a file answers from its import
+            # table below, so it never needs them parsed
+            self._ensureDbsLoaded()
             if self._os_name and self._os_name in self._api_map:
                 return self._api_map[self._os_name].get(absolute_addr, (None, None))
             if self._os_name:

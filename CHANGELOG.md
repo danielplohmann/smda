@@ -97,6 +97,11 @@ past roughly six lines it belongs in the PR the entry links.
   1,006 to 658 MB. Cost: none in the output. `ins2fn` iterates in address order, `Disassembler.disassembly` is
   `None` after an analysis that fails in `analyzeBuffer()` or while its report is built, and `analyzeFunction()`
   called on its own after `analyzeBuffer()` has no deadline, where it used to inherit the finished analysis' one.
+- **(labels)** Load less at start-up. ApiScout collections are parsed only for buffer analyses, since a file
+  answers from its import table, and `purepdb` and `demangle` are imported on first use. *Measured on `2e9e844`
+  under callgrind:* the import 2,607 to 2,500 million instructions, and 0.6 billion fewer for a PE file analysed
+  with the XP collection configured. Cost: an image with a PDB or mangled symbols pays that import when it meets
+  the first one, and a missing or broken collection file goes unnoticed until a buffer is analysed.
 
 ### Deprecated
 

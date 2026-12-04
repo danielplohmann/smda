@@ -3,8 +3,6 @@
 import re
 from functools import lru_cache
 
-import demangle
-
 from .RustSymbolEvidence import is_rust_hash_only_symbol, is_rust_language_evidence
 
 _ITANIUM_PREFIXES = ("__Z", "_Z")
@@ -24,6 +22,9 @@ def demangle_itanium_symbol(name):
         return name
     if is_rust_language_evidence(name) or is_rust_hash_only_symbol(name):
         return name
+    # imported on the first name that needs it: most images carry no mangled symbols
+    import demangle
+
     return demangle.demangle(name, language="itanium")
 
 

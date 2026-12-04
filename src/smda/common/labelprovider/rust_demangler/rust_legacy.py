@@ -1,6 +1,3 @@
-import demangle
-
-
 class UnableToLegacyDemangle(Exception):
     def __init__(self, given_str, message="Not able to demangle the given string using LegacyDemangler"):
         self.message = message
@@ -17,6 +14,8 @@ class LegacyDemangler:
     def demangle(self, inpstr: str) -> str:
         if not inpstr.startswith(("_ZN", "__ZN")):
             raise UnableToLegacyDemangle(inpstr)
+        import demangle
+
         try:
             return demangle.demangle_strict(inpstr, language="rust")
         except demangle.DemanglingError as exc:
