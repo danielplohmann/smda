@@ -837,28 +837,37 @@ class RegisterBaseTableTest(unittest.TestCase):
         return state
 
     LEA = (0x1000, 7, "lea", "rsi, [rip + 0xf9]")
+    # the switch's own bound check, ahead of the dispatch
+    BOUND = [(0x0FF0, 4, "cmp", "rax, 2"), (0x0FF4, 6, "ja", "0x1300")]
 
     def test_a_table_read_into_the_branch_register_is_resolved(self):
-        window = [self.LEA, (0x1007, 4, "mov", "rax, qword ptr [rsi + rax*8]")]
+        window = [*self.BOUND, self.LEA, (0x1007, 4, "mov", "rax, qword ptr [rsi + rax*8]")]
         state = self._state(window)
 
         self.assertEqual(self._analyzer().getJumpTargets((0x100B, 2, "jmp", "rax"), state), list(self.CASES))
 
     def test_the_branch_reading_the_table_itself_is_resolved(self):
-        state = self._state([self.LEA])
+        state = self._state([*self.BOUND, self.LEA])
 
         targets = self._analyzer().getJumpTargets((0x1007, 3, "jmp", "qword ptr [rsi + rax*8]"), state)
 
         self.assertEqual(targets, list(self.CASES))
 
     def test_every_entry_consumed_is_claimed_as_data(self):
-        state = self._state([self.LEA])
+        state = self._state([*self.BOUND, self.LEA])
         self._analyzer().getJumpTargets((0x1007, 3, "jmp", "qword ptr [rsi + rax*8]"), state)
 
         self.assertEqual(
             state.refs,
             [(0x1000, self.TABLE, 8)] + [(0x1007, self.TABLE + index * 8, 8) for index in range(len(self.CASES))],
         )
+
+    def test_a_table_without_a_bound_check_is_a_call_through_pointers(self):
+        """Nothing bounds the index of a call through a vtable or a dispatch array, and its
+        entries are functions of their own rather than cases."""
+        window = [self.LEA, (0x1007, 4, "mov", "rax, qword ptr [rsi + rax*8]")]
+
+        self.assertEqual(self._analyzer().getJumpTargets((0x100B, 2, "jmp", "rax"), self._state(window)), [])
 
     def test_a_branch_register_written_by_something_else_resolves_nothing(self):
         """Whatever last wrote the branch register decides the dispatch, and a `pop` is not a
@@ -1173,7 +1182,7 @@ class SharedObjectAbsoluteTableTest(unittest.TestCase):
         state.backtrackInstructions = MagicMock(return_value=window)
         return state
 
-    WINDOW = [(0x1000, 7, "lea", "rsi, [rip + 0xf9]")]
+    WINDOW = [(0x0FF0, 4, "cmp", "rax, 1"), (0x0FF4, 6, "ja", "0x1300"), (0x1000, 7, "lea", "rsi, [rip + 0xf9]")]
 
     def test_a_shared_object_yields_no_absolute_table(self):
         analyzer = self._analyzer(position_independent=True)
