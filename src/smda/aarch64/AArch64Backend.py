@@ -218,6 +218,18 @@ class AArch64Backend(ArchBackend):
         """
         return addr in d.fc_manager.getFunctionStartCandidates() or addr in d.disassembly.functions
 
+    @staticmethod
+    def _isDeclaredFunctionStart(d, addr):
+        """Whether a symbol, or a finished analysis, says `addr` starts a function.
+
+        A candidate set from a data pointer alone is not enough here: pointers into the middle
+        of a function, at a nop, are common enough in Go images to split a function there.
+        """
+        if addr in d.disassembly.functions:
+            return True
+        candidate = d.fc_manager.candidates.get(addr)
+        return candidate is not None and candidate.is_symbol
+
     @classmethod
     def _callFallthroughFunctionStart(cls, d, addr):
         if cls._isKnownFunctionStart(d, addr):
@@ -228,6 +240,9 @@ class AArch64Backend(ArchBackend):
         while cls._wordAt(d, cursor) == NOP:
             skipped_nop = True
             cursor += INSTRUCTION_SIZE
+            # a function can itself begin with a nop, and walking past it loses its entry
+            if cls._isDeclaredFunctionStart(d, cursor):
+                return cursor
         if skipped_nop and cls._isKnownFunctionStart(d, cursor):
             return cursor
         if skipped_nop and cursor % 16 == 0:
