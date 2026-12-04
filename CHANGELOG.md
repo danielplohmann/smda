@@ -100,10 +100,24 @@ past roughly six lines it belongs in the PR the entry links.
   default-config output is unchanged. The shared demangling dispatch moves to the public
   `labelprovider.symbol_names.readable_name`, so `BinaryInfo` and `ObjectSymbolProvider` no longer import a private
   helper of `PeSymbolProvider`. (follow-up to #435)
+- **(intel)** End a function at `ud0`, `ud1`, `ud2`, `sysret` and `sysexit`. Block building already stopped there, but
+  traversal only knew `int3` and `hlt`, so it ran on into the next function and booked its bytes without putting
+  them in any block. Traversal, block building and the gap scan now read one terminator table (so a failed gap run
+  that ends in `int3` or `retf` also counts as ending cleanly). Two follow-ups the stop exposed: the gap scan dropped
+  the rest of a gap once a function found since covered its start, and the `.eh_frame` landing-pad and FDE-range
+  refusals only ran on ELF, so 32-bit PE built with DWARF unwinding (mingw, Rust gnu; `.eh_frame` or the stripped
+  `.eh_fram`) reported its landing pads as functions. *Measured on `2e9e844` together with the two fixes below, 32
+  stripped clang/gcc/mingw/rustc/Go builds with symbol truth:* +4144 functions, 3504 of them at symbols; -2193, 8 at
+  symbols. *The `ud2` stop is covered by `testX86FunctionBoundaryFixes`; the gap-scan and PE `.eh_frame` parts only
+  by that measurement.*
 
 ### Security
 
 ### Compatibility
+- **(intel)** Function sets move on x86/x64 images with code after `ud2` (including Linux kernel `WARN` sites, where
+  execution resumes after the trap: that code can now surface as gap functions), unresolved `lea; jmp reg`
+  dispatch, calls through pointer arrays, prologue-less functions after `noreturn` calls, and 32-bit PE with
+  `.eh_frame`: absorbed functions are reported on their own and the absorbing function's `pic_hash` moves.
 
 ## [v5.0.2] - 2026-10-29
 
