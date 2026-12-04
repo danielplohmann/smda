@@ -100,6 +100,12 @@ past roughly six lines it belongs in the PR the entry links.
   default-config output is unchanged. The shared demangling dispatch moves to the public
   `labelprovider.symbol_names.readable_name`, so `BinaryInfo` and `ObjectSymbolProvider` no longer import a private
   helper of `PeSymbolProvider`. (follow-up to #435)
+- **(loaders)** Map ELF and Mach-O segments that start at address 0. Every mapping pass skipped each segment
+  with a zero `virtual_address`, which also dropped the first `PT_LOAD` of a PIE or shared object linked with
+  `--no-rosegment`, so a section-less ELF mapped none of its code. Only unmapped segments (non-load, empty, or
+  `__PAGEZERO`) are skipped now; a Mach-O dylib whose smallest section offset is 0 (zerofill) also gets its header
+  mapped. *Measured on `2e9e844`:* the 28 files of the smda-perf corpus (not bundled) -- identical function sets, the
+  mapped Mach-O header bytes now match the file. Cost: none observed. *Covered by `testZeroVaddrSegments`.*
 
 ### Security
 
