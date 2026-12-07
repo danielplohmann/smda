@@ -957,3 +957,31 @@ class SmdaFunction:
             f"{offset}: (->{self.num_inrefs:>4d}, {self.num_outrefs:>4d}->) "
             f"{self.num_blocks:>3d} blocks, {self.num_instructions:>4d} instructions."
         )
+
+
+class SmdaReportReleasedError(RuntimeError):
+    """Something reached for the functions of a report after SmdaReport.release().
+
+    Not an AttributeError on purpose: hasattr() and getattr() with a default would swallow one.
+    """
+
+
+class _ReleasedSmdaFunction(SmdaFunction):
+    """What SmdaReport.release() turns each of the report's functions into.
+
+    SmdaFunction has class-level defaults, so a function that was merely emptied would read
+    as one without blocks. Here every attribute read raises instead, for a caller that kept
+    the function and for a block or instruction that still points at it.
+    """
+
+    __slots__ = ()
+
+    def __getattribute__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            return object.__getattribute__(self, name)
+        raise SmdaReportReleasedError(
+            f"SmdaFunction.{name}: SmdaReport.release() was called on the report this function belonged to"
+        )
+
+    def __repr__(self):
+        return "<SmdaFunction of a released report>"

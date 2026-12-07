@@ -8,7 +8,7 @@ import struct
 import zipfile
 import zlib
 from array import array
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, NoReturn, Optional, Tuple
 
 from capstone import (
     CS_ARCH_ARM,
@@ -29,7 +29,7 @@ from smda.SmdaConfig import SmdaConfig
 
 from .BinaryInfo import BinaryInfo
 from .SmdaBasicBlock import SmdaBasicBlock
-from .SmdaFunction import MAX_ADDRESS_VALUE, SmdaFunction
+from .SmdaFunction import MAX_ADDRESS_VALUE, SmdaFunction, SmdaReportReleasedError, _ReleasedSmdaFunction
 
 LOGGER = logging.getLogger(__name__)
 
@@ -76,6 +76,29 @@ REQUIRED_STATISTICS_FIELDS = frozenset(
 )
 
 
+class _ReleasedFunctions(dict):
+    """Stands in for `xcfg` after release(), so that a released report is not taken for a
+    report without functions: its methods raise, and with them every accessor built on xcfg.
+    C code that reads the dict storage itself, json.dumps(report.xcfg) for one, still sees an
+    empty dict."""
+
+    __slots__ = ()
+
+    def _refuse(self, *_args, **_kwargs) -> NoReturn:
+        raise SmdaReportReleasedError("the functions of this report are gone, SmdaReport.release() was called on it")
+
+    __contains__ = __eq__ = __getitem__ = __iter__ = __len__ = __ne__ = __or__ = __reversed__ = __ror__ = _refuse
+    __delitem__ = __ior__ = __setitem__ = clear = update = _refuse
+    copy = get = items = keys = pop = popitem = setdefault = values = _refuse
+
+    def __reduce__(self):
+        # a released report can still be pickled or copied for its metadata, and stays released
+        return (_ReleasedFunctions, ())
+
+    def __repr__(self):
+        return "<functions of a released report>"
+
+
 class SmdaReport:
     architecture = None
     abi = None
@@ -98,6 +121,8 @@ class SmdaReport:
     identified_alignment = None
     is_library = None
     is_buffer = None
+    # True once release() was called: the metadata is still there, the functions are not
+    is_released = False
     language = None
     message = None
     oep = None
@@ -243,6 +268,39 @@ class SmdaReport:
         if getattr(self, "_num_instructions", None) is None:
             self._num_instructions = sum(function.num_instructions for function in self.getFunctions())
         return self._num_instructions
+
+    def release(self) -> None:
+        """Give up the functions so that their memory comes back at once.
+
+        Functions, blocks and instructions point back at their owner, so a dropped report is
+        reference loops all the way down and stays in memory until the garbage collector has
+        walked it. Call this when the report is done with, for example after toDict().
+
+        Afterwards `is_released` is True and the metadata is still readable. Everything that
+        needs the functions raises SmdaReportReleasedError: `xcfg` and the accessors on top of
+        it, toDict() included, and every attribute of a function taken from the report before.
+        A block or instruction taken before keeps its own fields and raises the same error
+        where it would go through its function. A function of a subclass of SmdaFunction is
+        emptied but keeps its class, so it reads as a function without blocks.
+        """
+        if self.is_released:
+            return
+        functions = self.xcfg
+        self.xcfg = _ReleasedFunctions()
+        self.is_released = True
+        self._sorted_functions = None
+        self.block_locator = None
+        self._has_codexrefs = False
+        self._num_blocks = None
+        self._num_instructions = None
+        self.__dict__.pop("_sorted_exported_functions", None)
+        self.__dict__.pop("_offset2ins", None)
+        for function in functions.values():
+            # everything a function holds goes at once, cross references into other functions
+            # included; what it held points back at it and at nothing else
+            function.__dict__.clear()
+            if type(function) is SmdaFunction:
+                function.__class__ = _ReleasedSmdaFunction
 
     def getBuffer(self) -> Optional[bytes]:
         return self.buffer
@@ -650,9 +708,11 @@ class SmdaReport:
         return report_dict
 
     def toFile(self, output_filepath) -> None:
+        # one C-level encode of the whole report instead of json.dump's chunked writes, and done
+        # before the file is opened: a report that cannot be written leaves the file as it was
+        encoded = json.dumps(self.toDict(), indent=1, sort_keys=True)
         with open(output_filepath, "w", encoding="utf-8") as fout:
-            # one C-level encode of the whole report instead of json.dump's chunked writes
-            fout.write(json.dumps(self.toDict(), indent=1, sort_keys=True))
+            fout.write(encoded)
             LOGGER.info(f"SmdaReport saved to: {output_filepath}")
 
     def __str__(self):
@@ -662,6 +722,5 @@ class SmdaReport:
         arch_str = f"{self.architecture}.{self.bitness}bit" if self.bitness else self.architecture
         base_addr = f"0x{self.base_addr:08x}" if self.base_addr is not None else "0x????????"
         incomplete = " -- INCOMPLETE, analysis hit the timeout" if self.status == "timeout" else ""
-        return (
-            f"{duration} -> (architecture: {arch_str}, base_addr: {base_addr}): {len(self.xcfg)} functions{incomplete}"
-        )
+        functions = "released" if self.is_released else f"{len(self.xcfg)} functions"
+        return f"{duration} -> (architecture: {arch_str}, base_addr: {base_addr}): {functions}{incomplete}"
