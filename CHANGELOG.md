@@ -72,6 +72,22 @@ past roughly six lines it belongs in the PR the entry links.
 
 ### Added
 
+### Changed
+
+### Deprecated
+
+### Removed
+
+### Fixed
+
+### Security
+
+### Compatibility
+
+## [v5.1.0] - 2026-12-07
+
+### Added
+
 - **(loaders)** Analyze ordinary x86/x64 ELF relocatable and COFF objects with deterministic section placement,
   section-relative symbols and supported relocations. Preserve the original input hash and record the derived layout,
   aliases and unresolved external references in `xmetadata.object_image`; no archive support is added.
@@ -109,10 +125,6 @@ past roughly six lines it belongs in the PR the entry links.
   Instruction Count Gate reports fixtures net of the import, so its `njrat` row reads +12.8% and fails on this
   change; with the import counted `njrat` is +0.4% and the other nine fixtures are 1.7 to 3.9% cheaper. Output
   is unchanged.
-
-### Deprecated
-
-### Removed
 
 ### Fixed
 - **(labels)** Apply the per-DLL `aslr_offset` of an ApiScout DB in `WinApiResolver`, as ApiScout does. The
@@ -189,8 +201,6 @@ past roughly six lines it belongs in the PR the entry links.
   before. A register-based table is now only walked with a bound (compare or mask) in the window: without one it is
   a call through a pointer array (vtable, dispatch array), and walking it merged the pointed-to functions into the
   caller. *Covered by `testX86FunctionBoundaryFixes` and `testJumpTableAnalyzer`.*
-
-### Security
 
 ### Compatibility
 - **(aarch64)** Function sets move on images with PLT stubs, Mach-O stubs, slot calls through a fixed pointer, or
@@ -1224,7 +1234,8 @@ the very bottom predate versioned releases entirely.
  * 2018-11-26: Better handling of multibyte NOPs, ELF loader now provides base addr.
  * 2018-09-28: We now have functional PE/ELF loaders.
 
-[Unreleased]: https://github.com/danielplohmann/smda/compare/v5.0.2...HEAD
+[Unreleased]: https://github.com/danielplohmann/smda/compare/v5.1.0...HEAD
+[v5.1.0]: https://github.com/danielplohmann/smda/compare/v5.0.2...v5.1.0
 [v5.0.2]: https://github.com/danielplohmann/smda/compare/v5.0.1...v5.0.2
 [v5.0.1]: https://github.com/danielplohmann/smda/compare/v5.0.0...v5.0.1
 [v5.0.0]: https://github.com/danielplohmann/smda/compare/v4.11.0...v5.0.0
