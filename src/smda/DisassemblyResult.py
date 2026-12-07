@@ -179,10 +179,13 @@ class CodeOwners(MutableMapping):
         return runs
 
     def __iter__(self):
+        # runs() walks every slot of every page, so iterating or len() costs a full scan each
+        # time; outside a single pass, ask runs() once and keep its result
         for start, end in self.runs():
             yield from range(start, end)
 
     def __len__(self):
+        # a full scan, see __iter__
         return sum(end - start for start, end in self.runs())
 
     def __bool__(self):

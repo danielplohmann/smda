@@ -110,7 +110,8 @@ class FunctionAnalysisState:
         i_end = i_address + i_size
         self.processed_bytes.update(range(i_address, i_end))
         if self.is_next_instruction_reachable:
-            # addCodeRef(i_address, i_end, self.is_jmp), written out: once per instruction
+            # addCodeRef(i_address, i_end, self.is_jmp), written out: once per instruction.
+            # A change to addCodeRef() has to be made here as well.
             code_refs_from = self.code_refs_from
             dests = code_refs_from.get(i_address)
             if dests is None:
@@ -143,6 +144,7 @@ class FunctionAnalysisState:
             self.code_refs_to.setdefault(addr_to, set()).add(addr_from)
 
     def addCodeRef(self, addr_from, addr_to, by_jump=False):
+        # addInstruction() carries its own copy of this for the fall-through ref; keep the two alike
         code_refs_from = self.code_refs_from
         dests = code_refs_from.get(addr_from)
         if dests is None:

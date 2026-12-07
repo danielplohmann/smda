@@ -9,9 +9,12 @@ the guard in ArmCapstone wrong. A few of them are refused as a function altogeth
 condition made them pass.
 """
 
+import collections
 import random
 import struct
+import sys
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -329,6 +332,26 @@ class TestThumbGuard(unittest.TestCase):
 
         self.assertEqual(rest, fresh[3:])
         self.assertEqual(rest[0][2], "moveq")
+
+    def test_only_the_traversal_decodes_through_the_guard(self):
+        # canKeepWindow/resumeWindow/restOfWindow read the IT state the last disasm_lite call
+        # left behind; an analyzer decoding through the guard in the middle of a block would
+        # change it under the traversal. Analyzers have to use the arm/thumb engines instead.
+        data = (Path(__file__).resolve().parent / "arm_lz4_thumb_Os_xored").read_bytes()
+        image = bytes(byte ^ (index % 256) for index, byte in enumerate(data))
+        callers = collections.Counter()
+        real = ArmCapstone.disasm_lite
+
+        def recording(guard, code, offset, count=0):
+            callers[(sys._getframe(1).f_code.co_qualname, guard.is_thumb)] += 1
+            return real(guard, code, offset, count)
+
+        with mock.patch.object(ArmCapstone, "disasm_lite", recording):
+            report = Disassembler(SmdaConfig()).disassembleUnmappedBuffer(image)
+
+        self.assertEqual(report.status, "ok")
+        self.assertGreater(callers[("RecursiveDisassembler.analyzeFunction", True)], 0)
+        self.assertEqual({caller for caller, _thumb in callers}, {"RecursiveDisassembler.analyzeFunction"})
 
     def test_a32_functions_need_no_guard(self):
         backend = ArmBackend()
