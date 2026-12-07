@@ -1,6 +1,3 @@
-import demangle
-
-
 class UnableTov0Demangle(Exception):
     def __init__(self, given_str, message="Not able to demangle the given string using v0Demangler"):
         self.message = message
@@ -17,6 +14,8 @@ class V0Demangler:
     def demangle(self, inpstr: str) -> str:
         if not inpstr.startswith(("_R", "__R")):
             raise UnableTov0Demangle(inpstr)
+        import demangle
+
         try:
             return demangle.demangle_strict(inpstr, language="rust")
         except demangle.DemanglingError as exc:

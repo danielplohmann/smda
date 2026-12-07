@@ -210,6 +210,73 @@ class TestPeSymbolProviderImports(unittest.TestCase):
                 self.assertEqual(resolver.getApi(0, 0x10001000), ("unrebased.dll_0x10000000", "UnrebasedApi"))
                 self.assertEqual(resolver.getApi(0, 0x180001000), (None, None))
 
+    def test_win_api_resolver_leaves_the_databases_unparsed_for_a_file(self):
+        api_db = {
+            "os_name": "testos",
+            "dlls": {
+                "0000_test_testdll.dll": {
+                    "bitness": 32,
+                    "base_address": 0x70000000,
+                    "exports": [{"name": "FromTheDatabase", "address": 0x1000, "ordinal": 1}],
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = os.path.join(tmp_dir, "apiscout_testos.json")
+            with open(db_path, "w", encoding="utf-8") as f_json:
+                json.dump(api_db, f_json)
+            config = SimpleNamespace(API_COLLECTION_FILES={"testos": db_path})
+            with mock.patch.object(WinApiResolver, "_db_cache", {}):
+                resolver = WinApiResolver(config)
+                # a file answers from its import table, whatever the collections say
+                resolver._api_map["lief"] = {0x402000: ("kernel32.dll", "Sleep")}
+
+                self.assertEqual(resolver.getApi(0x402000, 0x70001000), ("kernel32.dll", "Sleep"))
+                self.assertEqual(resolver.getApi(0x70001000, 0x70001000), (None, None))
+                self.assertEqual(resolver._deferred_dbs, [("testos", db_path)])
+                self.assertEqual(WinApiResolver._db_cache, {})
+
+    def test_win_api_resolver_names_unnamed_exports_by_ordinal(self):
+        api_db = {
+            "os_name": "testos",
+            "dlls": {
+                "0000_test_first.dll": {
+                    "bitness": 32,
+                    "base_address": 0x70000000,
+                    "exports": [
+                        {"name": None, "address": 0x1000, "ordinal": 7},
+                        {"name": "None", "address": 0x2000, "ordinal": 8},
+                        {"name": "Nonesuch", "address": 0x3000, "ordinal": 9},
+                        {"name": 42, "address": 0x4000, "ordinal": 10},
+                        {"name": "Gr\u00fc\u00dfe", "address": 0x5000, "ordinal": 11},
+                    ],
+                },
+                "0000_test_second.dll": {
+                    "bitness": 64,
+                    "base_address": 0x70000000,
+                    "exports": [{"name": "Shadowing", "address": 0x3000, "ordinal": 1}],
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = os.path.join(tmp_dir, "apiscout_unnamed.json")
+            # written without ASCII escapes, the loader reads the file as bytes
+            with open(db_path, "w", encoding="utf-8") as f_json:
+                json.dump(api_db, f_json, ensure_ascii=False)
+            config = SimpleNamespace(API_COLLECTION_FILES={"testos": db_path})
+            with mock.patch.object(WinApiResolver, "_db_cache", {}):
+                resolver = WinApiResolver(config)
+                resolver.update(SimpleNamespace(is_buffer=True))
+
+                self.assertEqual(resolver.getApi(0, 0x70001000), ("first.dll", "None<7>"))
+                self.assertEqual(resolver.getApi(0, 0x70002000), ("first.dll", "None<8>"))
+                self.assertEqual(resolver.getApi(0, 0x70004000), ("first.dll", "42"))
+                self.assertEqual(resolver.getApi(0, 0x70005000), ("first.dll", "Gr\u00fc\u00dfe"))
+                # a later DLL at the same address wins, as it always did
+                self.assertEqual(resolver.getApi(0, 0x70003000), ("second.dll", "Shadowing"))
+                self.assertTrue(resolver._has_64bit)
+                self.assertEqual(len(resolver._api_map["testos"]), 5)
+
     def test_win_api_resolver_keeps_an_explicit_os_name_across_deferred_loading(self):
         api_db = {
             "os_name": "present",

@@ -31,11 +31,34 @@ class ArchBackend:
     name = "abstract"
     #: maximum instruction size in bytes; sizes the disassembly look-ahead window
     max_instruction_size = 16
+    #: whether a decode window left open at the end of one block may be continued by the block
+    #: that starts where it stopped. Needs a decoder whose result at an address does not
+    #: depend on which call reached it, or a decodeWindowGuard() that knows when it does.
+    resumes_decode_windows = False
 
     # --- architecture-specific collaborator factories ---------------------
     def createCapstone(self, bitness):
         """Return a capstone ``Cs`` instance configured for this architecture/bitness."""
         raise NotImplementedError
+
+    def decodeWindowGuard(self, disassembler):
+        """An object with canKeepWindow(), resumeWindow(address) and restOfWindow(code, start,
+        address), or None if any window may be kept and continued. For a decoder that carries
+        state from one instruction to the next: it refuses whenever a fresh call would not
+        decode what the open window holds, and restOfWindow() supplies what a fresh window at
+        a block's start held past the end of the one the block took over (None or nothing at
+        all if that is where it ended, and the usual refill follows)."""
+        del disassembler
+        return None
+
+    def createLiteCapstone(self, bitness):
+        """An engine for the traversal's ``disasm_lite`` calls, or None to use createCapstone's.
+
+        A backend whose analyzers read instruction detail needs detail switched on for those,
+        and capstone then fills it in for every instruction it decodes, tuples included.
+        """
+        del bitness
+        return None
 
     def createTfIdf(self, bitness):
         """Return a TF-IDF mnemonic scorer for confidence estimation."""

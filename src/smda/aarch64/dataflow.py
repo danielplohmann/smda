@@ -187,12 +187,35 @@ def propagateConstantsHistory(cap_insns, disassembler):
     the single trailing map from :func:`propagateConstants` no longer reflects the value
     instruction i actually read - only the map as of just before it does.
     """
+    return propagateConstantsTrace(cap_insns, disassembler)[0]
+
+
+def propagateConstantsTrace(cap_insns, disassembler, previous=None):
+    """Both answers from one pass: :func:`propagateConstantsHistory`'s list and
+    :func:`propagateConstants`'s final map, for a caller that needs the two.
+
+    `previous` is an earlier ``(cap_insns, history, constants)`` of the same function. The
+    context of one register call mostly repeats the last one's: same predecessor blocks, the
+    same block a few instructions further on. Where the two sequences open with the very same
+    decoded instructions the maps up to there are the same too, so the pass picks up where
+    they part instead of starting over. The history's maps are shared with `previous`, not
+    copied; nothing writes to them after the pass that made them.
+    """
     constants = {}
     history = []
-    for cap_ins in cap_insns:
+    start = 0
+    if previous is not None:
+        previous_insns, previous_history, previous_constants = previous
+        limit = min(len(previous_insns), len(cap_insns))
+        while start < limit and previous_insns[start] is cap_insns[start]:
+            start += 1
+        if start:
+            history = previous_history[:start]
+            constants = dict(previous_history[start] if start < len(previous_history) else previous_constants)
+    for index in range(start, len(cap_insns)):
         history.append(dict(constants))
-        _applyConstantWrite(cap_ins, constants, disassembler)
-    return history
+        _applyConstantWrite(cap_insns[index], constants, disassembler)
+    return history, constants
 
 
 def gatherContextInstructions(disassembler, state, seed_addr, depth, block_index=None, window=200):
@@ -274,11 +297,16 @@ def gatherContextInstructions(disassembler, state, seed_addr, depth, block_index
 
     ordered_ins.sort(key=lambda ins: ins[0])
     detailed = []
+    known = getattr(state, "detailed_instructions", None)
     for ins in ordered_ins:
-        raw = d.disassembly.getBytes(ins[0], ins[1])
-        if not raw:
-            continue
-        cap_ins = next(d.capstone.disasm(raw, ins[0]), None)
+        cap_ins = known.get(ins[0]) if known is not None else None
+        if cap_ins is None:
+            raw = d.disassembly.getBytes(ins[0], ins[1])
+            if not raw:
+                continue
+            cap_ins = next(d.capstone.disasm(raw, ins[0]), None)
+            if cap_ins and known is not None:
+                known[ins[0]] = cap_ins
         if cap_ins:
             detailed.append(cap_ins)
     return detailed

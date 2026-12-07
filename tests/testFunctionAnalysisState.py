@@ -6,7 +6,7 @@ from smda.common.BinaryInfo import BinaryInfo
 from smda.common.FunctionAnalysisState import FunctionAnalysisState
 from smda.common.FunctionCandidateManager import FunctionCandidateManager
 from smda.dalvik.DalvikFunctionAnalysisState import DalvikFunctionAnalysisState
-from smda.DisassemblyResult import AddressRefs, DisassemblyResult
+from smda.DisassemblyResult import AddressRefs, CodeOwners, DisassemblyResult
 from smda.SmdaConfig import SmdaConfig
 
 
@@ -303,6 +303,36 @@ class FunctionBorderTestSuite(unittest.TestCase):
 
         self.assertEqual((0x100, 0x302), disassembly.function_borders[0x200])
 
+    # instructions that follow each other are booked as one run; what ends up owned must still
+    # be every byte of every instruction and nothing between two runs
+    _SCATTERED = ((0x200, 2), (0x202, 4), (0x206, 2), (0x100, 2), (0x102, 2), (0x300, 2), (0x1FE, 2))
+
+    def _ownedBytes(self):
+        return {addr for start, size in self._SCATTERED for addr in range(start, start + size)}
+
+    def test_cil_books_every_instruction_byte_and_nothing_else(self):
+        disassembly = _RecordingDisassembly()
+        state = CilFunctionAnalysisState(0x200, 0x200, disassembly)
+        for start, size in self._SCATTERED:
+            state.addInstruction(start, size, "nop", "", b"\x00" * size)
+
+        state.finalizeAnalysis()
+
+        self.assertEqual(dict.fromkeys(self._ownedBytes(), 0x200), dict(disassembly.ins2fn))
+
+    def test_dalvik_books_every_instruction_byte_and_nothing_else(self):
+        disassembly = _RecordingDisassembly()
+        disassembly.function_metadata = {}
+        state = DalvikFunctionAnalysisState(0x200, disassembly)
+        state.label = "Lfoo;->bar()V"
+        for start, size in self._SCATTERED:
+            state.addInstruction(start, size, "nop", "", b"\x00" * size)
+        state.endBlock()
+
+        state._finalizeRegularAnalysis()
+
+        self.assertEqual(dict.fromkeys(self._ownedBytes(), 0x200), dict(disassembly.ins2fn))
+
 
 class CilBlockCollisionTestSuite(unittest.TestCase):
     def test_fall_through_into_a_colliding_address_drops_the_code_ref(self):
@@ -410,7 +440,7 @@ class GapConstructionTestSuite(unittest.TestCase):
         the assertion to be about which of them the gap scan reads.
         """
         manager = self._gapManager(
-            code_map=dict.fromkeys(list(range(0x1000, 0x1004)) + [0x1010, 0x1011], 1),
+            code_map=CodeOwners(dict.fromkeys(list(range(0x1000, 0x1004)) + [0x1010, 0x1011], 1)),
             functions={},
         )
         interior = [gap for gap in manager.function_gaps if gap[0] == 0x1004]
@@ -421,11 +451,47 @@ class GapConstructionTestSuite(unittest.TestCase):
         functions. Deriving gaps from the latter drops the decoded-but-unattributed region
         from the scan, which silently costs function discovery on gap-dominated binaries."""
         manager = self._gapManager(
-            code_map=dict.fromkeys(list(range(0x1000, 0x1004)) + [0x1010, 0x1011], 1),
+            code_map=CodeOwners(dict.fromkeys(list(range(0x1000, 0x1004)) + [0x1010, 0x1011], 1)),
             functions={0x1000: [[(0x1000, 4, "nop", "", b"\x90" * 4)]]},
         )
         self.assertIn([0x1004, 0x1010, 13], manager.function_gaps)
         self.assertEqual([gap for gap in manager.function_gaps if gap[0] == 0x1003], [])
+
+    def test_gaps_from_covered_stretches_match_the_walk_over_single_addresses(self):
+        """The gap list used to come from a walk over every covered address in order. It is
+        now read off the covered stretches, and has to list the same holes, the unlisted one
+        behind a lone code byte at address 0 included."""
+
+        def walked(covered):
+            gaps = []
+            prev_ins = 0
+            for ins in sorted(covered):
+                if prev_ins != 0 and ins - prev_ins > 1:
+                    gaps.append([prev_ins + 1, ins, ins - prev_ins])
+                prev_ins = ins
+            return gaps
+
+        shapes = [
+            [],
+            [0x1800],
+            [0, 9, 10],
+            [0, 1, 9],
+            [1, 9],
+            list(range(0x1000, 0x1004)) + [0x1005] + list(range(0x1FFE, 0x2003)) + [0x4000],
+            list(range(0xFF0, 0x1000)) + list(range(0x2000, 0x2010)),
+        ]
+        for covered in shapes:
+            with self.subTest(covered=covered[:4]):
+                manager = self._gapManager(code_map=CodeOwners(dict.fromkeys(covered, 1)), functions={})
+                # the code area contributes the stretch before the first and behind the last address
+                area_gaps = (
+                    [[0x1000, min(covered), min(covered) - 0x1000]]
+                    if covered and 0x1000 < min(covered) < 0x2000
+                    else []
+                )
+                if covered and 0x1000 < max(covered) < 0x2000:
+                    area_gaps.append([max(covered), 0x2000, 0x2000 - max(covered)])
+                self.assertEqual(manager.function_gaps, sorted(area_gaps + walked(covered)))
 
     def test_overlapping_code_areas_extend_the_merged_end(self):
         class _Manager(FunctionCandidateManager):

@@ -133,6 +133,7 @@ class AArch64Backend(ArchBackend):
     name = "aarch64"
     # AArch64 is fixed-width: a 4-byte look-ahead window decodes exactly one instruction.
     max_instruction_size = INSTRUCTION_SIZE
+    resumes_decode_windows = True
 
     # --- collaborator factories ------------------------------------------
     def createCapstone(self, bitness):
@@ -140,6 +141,10 @@ class AArch64Backend(ArchBackend):
         capstone = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
         capstone.detail = True
         return capstone
+
+    def createLiteCapstone(self, bitness):
+        del bitness
+        return Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
 
     def createTfIdf(self, bitness):
         return AArch64TfIdf(bitness=bitness)

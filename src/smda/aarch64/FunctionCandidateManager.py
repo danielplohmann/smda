@@ -1194,6 +1194,16 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         """The flag this backend's gap scan already answers to, for the analysis-time rule."""
         return self.config.USE_PE_ARM64_PDATA_INTERIOR_GAPS
 
+    def _lastCodeAreaEnd(self):
+        """The address the gap sweep may stop at, or None to run to the end of the image.
+
+        Nothing at or past the last code area passes the code filter and the pointer only
+        ever moves forward, so the scan is over once it gets there. A PE or Mach-O has no
+        executable section list to bound it above, and without this the sweep walks every
+        word of the data sections behind the code to find that out.
+        """
+        return max(end for _start, end in self._code_areas) if self._code_areas else None
+
     def nextGapCandidate(self, start_gap_pointer=None):
         # AArch64 gap scan: a fixed-stride linear sweep of unanalyzed executable bytes
         # for functions that no prologue, call reference or stored pointer reached
@@ -1215,6 +1225,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         exec_ranges = self._mergedRanges(self._cachedExecutableSectionRanges())
         exec_starts = [start for start, _ in exec_ranges]
         words = self._wordsView()
+        code_end = self._lastCodeAreaEnd()
 
         def in_exec(addr):
             index = bisect.bisect_right(exec_starts, addr) - 1
@@ -1232,6 +1243,8 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             self.gap_pointer = (self.gap_pointer + (INSTRUCTION_SIZE - 1)) & ~(INSTRUCTION_SIZE - 1)
             offset = self.gap_pointer - base
             if offset < 0 or offset + INSTRUCTION_SIZE > size:
+                return None
+            if code_end is not None and self.gap_pointer >= code_end:
                 return None
             if self.gap_pointer in self.disassembly.code_map:
                 LOGGER.debug(

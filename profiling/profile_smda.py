@@ -55,7 +55,7 @@ def _hot_functions():
     try:
         from smda.intel.IntelDisassembler import IntelDisassembler
 
-        funcs += [IntelDisassembler.analyzeFunction, IntelDisassembler.analyzeBuffer]
+        funcs += [IntelDisassembler.analyzeFunction, IntelDisassembler._analyzeBuffer]
     except (ImportError, AttributeError) as exc:
         print(f"  [line] skipped IntelDisassembler hot functions: {exc}", file=sys.stderr)
     try:

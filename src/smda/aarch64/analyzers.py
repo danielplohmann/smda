@@ -24,8 +24,8 @@ from .dataflow import (
     _applyConstantWrite,
     gatherContextInstructions,
     norm_reg,
-    propagateConstants,
     propagateConstantsHistory,
+    propagateConstantsTrace,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -415,16 +415,25 @@ class AArch64IndirectCallAnalyzer:
             block_depth,
             block_index=block_index,
         )
-        constants = propagateConstants(cap_insns, self.disassembler)
-        return constants.get(norm_reg(reg_name)), self._loadSlotFor(cap_insns, norm_reg(reg_name))
+        history, constants = propagateConstantsTrace(
+            cap_insns, self.disassembler, getattr(analysis_state, "constants_trace", None)
+        )
+        with contextlib.suppress(AttributeError):
+            analysis_state.constants_trace = (cap_insns, history, constants)
+        reg_name = norm_reg(reg_name)
+        return constants.get(reg_name), self._loadSlotFor(cap_insns, reg_name, history)
 
-    def _loadSlotFor(self, cap_insns, reg_name):
+    def _loadSlotFor(self, cap_insns, reg_name, history=None):
         """The image slot the register was last loaded from, when a load is what defined it.
 
         aarch64 has no absolute "call [addr]" form, so an import reached as
         "ldr x8, [slot]; blr x8" is the only place its slot address appears.
+
+        `history` is :func:`propagateConstantsHistory` of `cap_insns`, for a caller that
+        already ran it.
         """
-        history = propagateConstantsHistory(cap_insns, self.disassembler)
+        if history is None:
+            history = propagateConstantsHistory(cap_insns, self.disassembler)
         for cap_ins, constants_before in zip(reversed(cap_insns), reversed(history), strict=True):
             operands = cap_ins.operands
             if not operands or operands[0].type != 1 or norm_reg(cap_ins.reg_name(operands[0].reg)) != reg_name:
