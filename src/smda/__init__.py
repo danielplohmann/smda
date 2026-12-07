@@ -1,5 +1,5 @@
 import logging
 
-__version__ = "5.0.2"
+__version__ = "5.1.0"
 
 logging.getLogger(__name__).addHandler(logging.NullHandler())
