@@ -96,7 +96,8 @@ past roughly six lines it belongs in the PR the entry links.
   analyse, `toDict()` and `json.dumps` ten times in one process 632 to 434 MB; `analyze.py -o` on the larger one
   1,006 to 658 MB. Cost: none in the output. `ins2fn` iterates in address order, `Disassembler.disassembly` is
   `None` after an analysis that fails in `analyzeBuffer()` or while its report is built, and `analyzeFunction()`
-  called on its own after `analyzeBuffer()` has no deadline, where it used to inherit the finished analysis' one.
+  called on its own after `analyzeBuffer()` has no deadline, where it used to inherit the finished analysis' one,
+  and gets new indirect-call and jump-table analyzers, so nothing they held from that analysis carries over.
 - **(labels)** Load less at start-up. ApiScout collections are parsed only for buffer analyses, since a file
   answers from its import table, and `purepdb` and `demangle` are imported on first use. *Measured on `2e9e844`
   under callgrind:* the import 2,607 to 2,500 million instructions, and 0.6 billion fewer for a PE file analysed
