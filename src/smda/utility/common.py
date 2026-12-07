@@ -29,3 +29,10 @@ def mergeCodeAreas(code_areas):
         else:
             result.append(current_area)
     return result
+
+
+def pe_section_alignment(value):
+    """A PE header's SectionAlignment if it is plausible (a power of two up to 64 KiB), else the page size."""
+    if value and value & (value - 1) == 0 and value <= 0x10000:
+        return value
+    return 0x1000
