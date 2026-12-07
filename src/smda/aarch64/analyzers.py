@@ -717,7 +717,7 @@ class AArch64JumpTableAnalyzer:
                     table_size = cmp_imm_op.imm + 1
                     break
 
-        if not table_base:
+        if not table_base or (not is_relative and not index_reg):
             return []
 
         if not table_size:
