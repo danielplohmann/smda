@@ -113,6 +113,13 @@ past roughly six lines it belongs in the PR the entry links.
   caller. A mid-walk stop needs a symbol or a finished function, not a data-pointer candidate, which Go images
   hold at `nop`s inside functions. *Measured on `2e9e844`:* `go_windows_arm64` +1 function at a `pclntab` symbol;
   no other file of the corpus moves. *Covered by `testAArch64IndirectBranchFixes`.*
+- **(arm)** Follow Thumb-1's inline switch, `add rt, pc; ldrb rt, [rt, #disp]; lsls rt, rt, #1; add pc, rt`. The
+  dispatch was resolved only when a load wrote the branch register directly, so the `lsls` between them left the
+  table unread: its bytes decoded as code and every case became a function of its own. This is what clang 18 emits
+  for a dense switch at `-mcpu=cortex-m0`/`m0plus`, `-O2` and `-Os`. *Measured on a ten-case switch built that way:*
+  10 false functions removed at `-O2`, 5 at `-Os`, the switch function gets all its cases. Cost: none on the four
+  armhf files of the local corpus (Thumb-2 and A32 only, bit-identical) or on the `tbb` form cortex-m3 gets.
+  *Covered by `ArmThumbOneInlineSwitchTest`.*
 
 ### Security
 
@@ -120,6 +127,8 @@ past roughly six lines it belongs in the PR the entry links.
 - **(aarch64)** Function sets move on images with PLT stubs, Mach-O stubs, slot calls through a fixed pointer, or
   `nop`-led functions after a call: the branching function loses the blocks it absorbed and its `pic_hash` moves,
   the absorbed functions are reported on their own.
+- **(arm)** Function sets move on Thumb-1 images with inline byte or halfword switches: the switch function takes
+  its case blocks back and its `pic_hash` moves.
 
 ## [v5.0.2] - 2026-10-29
 

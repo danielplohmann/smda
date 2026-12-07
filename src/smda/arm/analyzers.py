@@ -41,6 +41,14 @@ _CASE_HELPERS = {
 _CASE_HELPER_LENGTH = max(len(sequence) for sequence in _CASE_HELPERS)
 #: entry size of the signed offset loads feeding MSVC's ``add pc, rt`` switch
 _SIGNED_OFFSET_LOADS = {"ldrsb": 1, "ldrsh": 2}
+# Thumb-1 ``ldr*`` of a scaled table entry: size in bytes, and whether the entry is signed
+_SHIFTED_TABLE_LOADS = {
+    "ldrb": (1, False),
+    "ldrsb": (1, True),
+    "ldrh": (2, False),
+    "ldrsh": (2, True),
+    "ldr": (4, False),
+}
 
 
 class ArmTfIdf:
@@ -550,6 +558,8 @@ class ArmJumpTableAnalyzer:
         detailed = writer[1]
         if writer_base in _SIGNED_OFFSET_LOADS and len(operands) == 2:
             return self._offsetTable(state, ins, context, writer)
+        if writer_base in ("lsl", "lsls") and len(operands) == 2:
+            return self._shiftedOffsetTable(state, ins, context, writer)
         if writer_base == "ldr" and len(detailed.operands) == 2 and detailed.operands[1].type == ARM_OP_MEM:
             memory = detailed.operands[1]
             if not memory.mem.index:
@@ -604,6 +614,56 @@ class ArmJumpTableAnalyzer:
             self._bound(prefix, index),
             lambda entry: (origin + entry) & 0xFFFFFFFE,
             signed=True,
+        )
+
+    def _shiftedOffsetTable(self, state, ins, context, writer):
+        # Thumb-1: add rt, pc ; ldrb rt, [rt, #disp] ; lsls rt, rt, #1 ; add pc, rt
+        # (the table of byte entries follows the dispatch, the entries count in halfwords)
+        d = self.disassembler
+        thumb = _thumbOf(d)
+        if not thumb or norm_reg(ins.reg_name(ins.operands[0].reg)) != "pc":
+            return []
+        shifted = writer[1]
+        if len(shifted.operands) != 3 or shifted.operands[2].type != ARM_OP_IMM:
+            return []
+        shift = shifted.operands[2].imm
+        source = norm_reg(shifted.reg_name(shifted.operands[1].reg))
+        prefix = context[: context.index(writer)]
+        load = self._lastWriter(prefix, source)
+        if load is None or split_mnemonic(load[0][2])[0] not in _SHIFTED_TABLE_LOADS:
+            return []
+        entry_size, signed = _SHIFTED_TABLE_LOADS[split_mnemonic(load[0][2])[0]]
+        detailed = load[1]
+        if len(detailed.operands) != 2 or detailed.operands[1].type != ARM_OP_MEM:
+            return []
+        memory = detailed.operands[1]
+        if memory.mem.index or memory.mem.disp < 0:
+            return []
+        base_reg = norm_reg(detailed.reg_name(memory.mem.base))
+        prefix = prefix[: prefix.index(load)]
+        anchor = self._lastWriter(prefix, base_reg)
+        if anchor is None or split_mnemonic(anchor[0][2])[0] != "add":
+            return []
+        added = anchor[1].operands
+        if (
+            len(added) != 2
+            or any(operand.type != ARM_OP_REG for operand in added)
+            or norm_reg(anchor[1].reg_name(added[0].reg)) != base_reg
+            or norm_reg(anchor[1].reg_name(added[1].reg)) != "pc"
+        ):
+            return []
+        # base = index + pc(add), so the entry of index 0 is at pc(add) + disp
+        table = pc_value(anchor[1].address, thumb) + memory.mem.disp
+        prefix = prefix[: prefix.index(anchor)]
+        origin = pc_value(ins.address, thumb)
+        return self._readTable(
+            state,
+            ins.address,
+            table,
+            entry_size,
+            self._bound(prefix, base_reg),
+            lambda entry: (origin + (entry << shift)) & 0xFFFFFFFE,
+            signed=signed,
         )
 
     @staticmethod
