@@ -29,7 +29,7 @@ from smda.SmdaConfig import SmdaConfig
 
 from .BinaryInfo import BinaryInfo
 from .SmdaBasicBlock import SmdaBasicBlock
-from .SmdaFunction import MAX_ADDRESS_VALUE, SmdaFunction, SmdaReportReleasedError, _ReleasedSmdaFunction
+from .SmdaFunction import MAX_ADDRESS_VALUE, SmdaFunction, SmdaReportReleasedError, _releasedClassOf, _releaseFunction
 
 LOGGER = logging.getLogger(__name__)
 
@@ -278,14 +278,19 @@ class SmdaReport:
 
         Afterwards `is_released` is True and the metadata is still readable. Everything that
         needs the functions raises SmdaReportReleasedError: `xcfg` and the accessors on top of
-        it, toDict() included, and every attribute of a function taken from the report before.
-        A block or instruction taken before keeps its own fields and raises the same error
-        where it would go through its function. A function of a subclass of SmdaFunction is
-        emptied but keeps its class, so it reads as a function without blocks.
+        it, toDict() included, and every attribute of a function taken from the report before,
+        also of a function of a subclass of SmdaFunction, which stays an instance of that
+        subclass. A block or instruction answers only what it already holds: its own fields,
+        and whatever it worked out and kept before release(). The rest goes through its
+        function and raises, so getDataRefs() for one answers or raises depending on whether
+        it was called before.
         """
         if self.is_released:
             return
         functions = self.xcfg
+        # build the released classes first: if one cannot be made, nothing has changed yet
+        for cls in {type(function) for function in functions.values()}:
+            _releasedClassOf(cls)
         self.xcfg = _ReleasedFunctions()
         self.is_released = True
         self._sorted_functions = None
@@ -298,9 +303,7 @@ class SmdaReport:
         for function in functions.values():
             # everything a function holds goes at once, cross references into other functions
             # included; what it held points back at it and at nothing else
-            function.__dict__.clear()
-            if type(function) is SmdaFunction:
-                function.__class__ = _ReleasedSmdaFunction
+            _releaseFunction(function)
 
     def getBuffer(self) -> Optional[bytes]:
         return self.buffer

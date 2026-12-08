@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import bisect
+import contextlib
 import hashlib
 import logging
 import re
@@ -985,3 +986,47 @@ class _ReleasedSmdaFunction(SmdaFunction):
 
     def __repr__(self):
         return "<SmdaFunction of a released report>"
+
+
+# a released class per class of function, built on first use: a subclass of the function's own
+# class, so isinstance() keeps holding, that adds no slots, so that __class__ can be switched
+_RELEASED_CLASSES: Dict[type, type] = {SmdaFunction: _ReleasedSmdaFunction}
+
+
+def _releasedClassOf(cls: type) -> type:
+    if cls not in _RELEASED_CLASSES:
+        namespace = {
+            "__slots__": (),
+            "__module__": cls.__module__,
+            "__getattribute__": _ReleasedSmdaFunction.__getattribute__,
+            "__repr__": _ReleasedSmdaFunction.__repr__,
+        }
+        base: Any = cls
+        _RELEASED_CLASSES[cls] = type(f"Released{cls.__name__}", (base,), namespace)
+    return _RELEASED_CLASSES[cls]
+
+
+def _slotNamesOf(cls: type) -> List[str]:
+    names: List[str] = []
+    for klass in cls.__mro__:
+        slots = klass.__dict__.get("__slots__", ())
+        for slot in (slots,) if isinstance(slots, str) else slots:
+            name = str(slot)
+            if name in ("__dict__", "__weakref__"):
+                continue
+            owner = klass.__name__.lstrip("_")
+            # private names are mangled, except in a class whose name is all underscores
+            if owner and name.startswith("__") and not name.endswith("__"):
+                name = f"_{owner}{name}"
+            names.append(name)
+    return names
+
+
+def _releaseFunction(function: SmdaFunction) -> None:
+    """Empty a function, slot values included, and switch it to its released class."""
+    cls = type(function)
+    for name in _slotNamesOf(cls):
+        with contextlib.suppress(AttributeError):
+            object.__delattr__(function, name)
+    function.__dict__.clear()
+    function.__class__ = _releasedClassOf(cls)

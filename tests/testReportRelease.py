@@ -199,23 +199,40 @@ class ReleasedReportSaysSoTest(unittest.TestCase):
             with open(path, "rb") as written:
                 self.assertEqual(written.read(), before)
 
-    def test_a_function_of_a_subclass_is_emptied_and_keeps_its_class(self):
+    def test_a_function_of_a_subclass_raises_and_stays_an_instance_of_it(self):
         class Tagged(SmdaFunction):
-            __slots__ = ("tag",)
+            __slots__ = ("tag", "__private")
 
         report = _report()
         tagged = Tagged(smda_report=report)
         tagged.offset = BASE + 0x100
+        tagged.tag = "kept"
+        tagged._Tagged__private = "kept too"
         report.xcfg[tagged.offset] = tagged
+        other = Tagged(smda_report=report)
+        other.offset = BASE + 0x200
+        report.xcfg[other.offset] = other
         plain = report.getFunction(BASE)
 
         report.release()
 
-        self.assertIs(type(tagged), Tagged)
-        self.assertEqual(vars(tagged), {})
-        self.assertIsNone(tagged.smda_report)
-        with self.assertRaises(SmdaReportReleasedError):
-            plain.offset  # noqa: B018
+        self.assertIsInstance(tagged, Tagged)
+        self.assertIs(type(tagged), type(other))
+        self.assertIn("released", repr(tagged))
+        self.assertEqual(object.__getattribute__(tagged, "__dict__"), {})
+        for name in ("tag", "_Tagged__private"):
+            with self.subTest(slot=name), self.assertRaises(AttributeError):
+                object.__getattribute__(tagged, name)
+        uses = {
+            "offset": lambda: tagged.offset,
+            "tag": lambda: tagged.tag,
+            "getBlocks": lambda: tagged.getBlocks(),
+            "num_blocks": lambda: tagged.num_blocks,
+            "plain.offset": lambda: plain.offset,
+        }
+        for name, use in uses.items():
+            with self.subTest(use=name), self.assertRaises(SmdaReportReleasedError):
+                use()
 
     def test_other_reports_are_left_alone(self):
         kept, released = _report(), _report()
