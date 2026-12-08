@@ -71,13 +71,6 @@ past roughly six lines it belongs in the PR the entry links.
 ## [Unreleased]
 
 ### Added
-- **(report)** `SmdaReport.release()` gives a report's functions back at once. Functions, blocks and instructions
-  point back at their owner, so a dropped report is reference loops and waits for a full collector pass, while a
-  caller that analyses many files in one process still holds the old ones. `release()` empties the report so reference
-  counting frees it. The metadata stays and `is_released` is True; `xcfg`, the accessors on top of it and any function
-  taken from the report before raise `SmdaReportReleasedError` instead of reading as empty. *Measured on `5ed7790`, 78
-  Malpedia samples (not bundled) analysed, `toDict()` and `json.dumps` in one process, one run each:* collector time
-  29.1 to 17.2 s, peak RSS 783 to 667 MB. Cost: none unless called. *Covered by `testReportRelease`.*
 
 ### Changed
 
@@ -86,12 +79,25 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
-- **(report)** `toFile()` encodes the report before it opens the file, so a report that cannot be written no longer
-  leaves an existing file empty.
 
 ### Security
 
 ### Compatibility
+
+## [v5.1.1] - 2026-12-08
+
+### Added
+- **(report)** `SmdaReport.release()` gives a report's functions back at once. Functions, blocks and instructions
+  point back at their owner, so a dropped report is reference loops and waits for a full collector pass, while a
+  caller that analyses many files in one process still holds the old ones. `release()` empties the report so reference
+  counting frees it. The metadata stays and `is_released` is True; `xcfg`, the accessors on top of it and any function
+  taken from the report before raise `SmdaReportReleasedError` instead of reading as empty. *Measured on `5ed7790`, 78
+  Malpedia samples (not bundled) analysed, `toDict()` and `json.dumps` in one process, one run each:* collector time
+  29.1 to 17.2 s, peak RSS 783 to 667 MB. Cost: none unless called. *Covered by `testReportRelease`.*
+
+### Fixed
+- **(report)** `toFile()` encodes the report before it opens the file, so a report that cannot be written no longer
+  leaves an existing file empty.
 
 ## [v5.1.0] - 2026-12-07
 
@@ -1243,7 +1249,8 @@ the very bottom predate versioned releases entirely.
  * 2018-11-26: Better handling of multibyte NOPs, ELF loader now provides base addr.
  * 2018-09-28: We now have functional PE/ELF loaders.
 
-[Unreleased]: https://github.com/danielplohmann/smda/compare/v5.1.0...HEAD
+[Unreleased]: https://github.com/danielplohmann/smda/compare/v5.1.1...HEAD
+[v5.1.1]: https://github.com/danielplohmann/smda/compare/v5.1.0...v5.1.1
 [v5.1.0]: https://github.com/danielplohmann/smda/compare/v5.0.2...v5.1.0
 [v5.0.2]: https://github.com/danielplohmann/smda/compare/v5.0.1...v5.0.2
 [v5.0.1]: https://github.com/danielplohmann/smda/compare/v5.0.0...v5.0.1
