@@ -80,6 +80,30 @@ The three entry points on `Disassembler`:
 `SmdaReport.toFile(path)` / `SmdaReport.fromFile(path)` write and read the JSON report,
 `SmdaReport.toDict()` / `fromDict()` the same thing in memory.
 
+Functions, blocks and instructions point back at their report, so a dropped report stays in
+memory until the garbage collector has walked it. When many files go through one process,
+call `report.release()` once a report is done with: its functions are freed right away and the
+metadata stays. `report.is_released` is then True, and using the functions afterwards, also
+ones taken from the report before, raises `SmdaReportReleasedError`
+(`from smda.common.SmdaReport import SmdaReportReleasedError`). A block or instruction kept
+from before answers only what it already holds.
+
+With `release()` the collector has little left to do, so a batch run can also switch it off
+for the loop, which is where most of the time goes back:
+
+```python
+import gc
+
+gc.disable()
+try:
+    for path in paths:
+        report = disassembler.disassembleFile(path)
+        ...  # use the report
+        report.release()
+finally:
+    gc.enable()
+```
+
 ### Raw buffers and the instruction set
 
 `disassembleFile` reads the instruction set from the container header. `disassembleBuffer` has no

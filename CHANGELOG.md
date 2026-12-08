@@ -71,6 +71,13 @@ past roughly six lines it belongs in the PR the entry links.
 ## [Unreleased]
 
 ### Added
+- **(report)** `SmdaReport.release()` gives a report's functions back at once. Functions, blocks and instructions
+  point back at their owner, so a dropped report is reference loops and waits for a full collector pass, while a
+  caller that analyses many files in one process still holds the old ones. `release()` empties the report so reference
+  counting frees it. The metadata stays and `is_released` is True; `xcfg`, the accessors on top of it and any function
+  taken from the report before raise `SmdaReportReleasedError` instead of reading as empty. *Measured on `5ed7790`, 78
+  Malpedia samples (not bundled) analysed, `toDict()` and `json.dumps` in one process, one run each:* collector time
+  29.1 to 17.2 s, peak RSS 783 to 667 MB. Cost: none unless called. *Covered by `testReportRelease`.*
 
 ### Changed
 
@@ -79,6 +86,8 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+- **(report)** `toFile()` encodes the report before it opens the file, so a report that cannot be written no longer
+  leaves an existing file empty.
 
 ### Security
 
