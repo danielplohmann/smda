@@ -67,6 +67,9 @@ class FunctionAnalysisState:
         self.data_refs = set()
         self.code_refs_from = {}
         self.code_refs_to = {}
+        # every address code_refs_to has held more than one source for, so getBlocks() need not
+        # scan the whole map for them
+        self._multi_sourced = set()
         self.suspicious_ins_count = 0
         self.is_jmp = False
         self.is_next_instruction_reachable = True
@@ -143,6 +146,8 @@ class FunctionAnalysisState:
                 code_refs_to[i_end] = {i_address}
             else:
                 srcs.add(i_address)
+                if len(srcs) > 1:
+                    self._multi_sourced.add(i_end)
             if self.is_jmp:
                 self.jump_refs.add((i_address, i_end))
                 self.jump_targets.add(i_end)
@@ -161,6 +166,7 @@ class FunctionAnalysisState:
         for addr_from, addr_to in value:
             self.code_refs_from.setdefault(addr_from, set()).add(addr_to)
             self.code_refs_to.setdefault(addr_to, set()).add(addr_from)
+        self._multi_sourced = {addr for addr, sources in self.code_refs_to.items() if len(sources) > 1}
 
     def addCodeRef(self, addr_from, addr_to, by_jump=False):
         # addInstruction() carries its own copy of this for the fall-through ref; keep the two alike
@@ -176,6 +182,8 @@ class FunctionAnalysisState:
             code_refs_to[addr_to] = {addr_from}
         else:
             srcs.add(addr_from)
+            if len(srcs) > 1:
+                self._multi_sourced.add(addr_to)
         if by_jump:
             self.is_jmp = True
             self.jump_refs.add((addr_from, addr_to))
@@ -262,7 +270,7 @@ class FunctionAnalysisState:
         self.disassembly.data_map.update(self.data_bytes)
         blocks = self.getBlocks()
         self.disassembly.functions[self.start_addr] = blocks
-        if sum(len(block) for block in blocks) != len(instructions):
+        if sum(map(len, blocks)) != len(instructions):
             self._releaseUnblockedInstructions(blocks)
         self.disassembly.mergeCodeRefs(self.code_refs_from)
         for dref in self.data_refs:
@@ -382,7 +390,9 @@ class FunctionAnalysisState:
         # the walk below breaks a block in front of an instruction with more than one inbound
         # ref; one that no jump targets (fall-through plus a call into the function's own code)
         # still opens the block after the break, or the rest of the run is lost
-        potential_starts.update(addr for addr, sources in code_refs_to.items() if len(sources) > 1 and addr in ins)
+        potential_starts.update(
+            [addr for addr in self._multi_sourced if addr in ins and len(code_refs_to.get(addr, ())) > 1]
+        )
         blocks = []
         for start in sorted(potential_starts):
             if start not in ins:

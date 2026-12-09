@@ -51,6 +51,12 @@ class ArchBackend:
         del disassembler
         return None
 
+    def decodedRun(self, disassembler, address):
+        """An iterator over instructions already decoded from `address` on, in the form
+        disasm_lite yields them, or None. The traversal takes it in place of a fresh window."""
+        del disassembler, address
+        return None
+
     def createLiteCapstone(self, bitness):
         """An engine for the traversal's ``disasm_lite`` calls, or None to use createCapstone's.
 

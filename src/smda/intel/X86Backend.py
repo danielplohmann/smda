@@ -436,6 +436,14 @@ class X86Backend(ArchBackend):
             analyzer = owner._x86_noreturn_analyzer = NoreturnAnalyzer(d, X86Backend)
         return analyzer
 
+    def decodedRun(self, disassembler, address):
+        # what the noreturn walk decoded ahead of the analysis, which reaches the same code later
+        fc_manager = getattr(disassembler, "fc_manager", None)
+        analyzer = fc_manager.__dict__.get("_x86_noreturn_analyzer") if fc_manager is not None else None
+        if analyzer is None or analyzer._d is not disassembler:
+            return None
+        return analyzer.decodedRun(address)
+
     # --- per-kind instruction analysis -----------------------------------
     def _analyzeCallInstruction(self, d, i, state):
         i_address, i_size, i_mnemonic, i_op_str = i

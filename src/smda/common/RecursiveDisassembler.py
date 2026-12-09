@@ -22,7 +22,7 @@ from smda.common.labelprovider.PeSymbolProvider import PeSymbolProvider
 from smda.common.labelprovider.RustSymbolProvider import RustSymbolProvider
 from smda.common.labelprovider.WinApiResolver import WinApiResolver
 from smda.common.TailcallAnalyzer import TailcallAnalyzer
-from smda.DisassemblyResult import DisassemblyResult, rangeBooker
+from smda.DisassemblyResult import _MISSING, _PAGE_BITS, _PAGE_MASK, CodeOwners, DisassemblyResult, rangeBooker
 
 LOGGER = logging.getLogger(__name__)
 
@@ -405,6 +405,7 @@ class RecursiveDisassembler:
         open_windows = {} if self.backend.resumes_decode_windows else None
         window_guard = self.backend.decodeWindowGuard(self)
         lite_capstone = self._lite_capstone if self._lite_capstone is not None else self.capstone
+        decoded_run = self.backend.decodedRun
         while state.hasUnprocessedBlocks():
             blocks_processed += 1
             if blocks_processed % _TIMEOUT_POLL_BLOCKS == 0 and self._analysisTimeoutTripped():
@@ -424,6 +425,8 @@ class RecursiveDisassembler:
             # a guarded decoder is told when a block outruns the window it took over
             continues_guarded = cache is not None and window_guard is not None
             if cache is None:
+                cache = decoded_run(self, state.block_start)
+            if cache is None:
                 cache = iter(
                     lite_capstone.disasm_lite(
                         self._getDisasmWindowBuffer(state.block_start, size=decode_window_size),
@@ -436,6 +439,9 @@ class RecursiveDisassembler:
             # per-instruction locals: the maps are only ever mutated in place during
             # analysis, so aliasing them here stays identity-safe through the whole loop
             code_map = self.disassembly.code_map
+            # CodeOwners membership read off its pages right here: a method call per
+            # instruction costs more than the lookup
+            code_pages = code_map._pages if code_map.__class__ is CodeOwners else None
             data_map = self.disassembly.data_map
             ins2fn = self.disassembly.ins2fn
             operand_strings = self.disassembly.operand_strings
@@ -496,7 +502,12 @@ class RecursiveDisassembler:
                     if analyze_instruction(self, i, state, previous_i, start_addr):
                         break
                     previous_i = i
-                    if i_address not in code_map and i_address not in data_map and i_address not in processed_bytes:
+                    if code_pages is not None:
+                        code_page = code_pages.get(i_address >> _PAGE_BITS)
+                        in_code = code_page is not None and code_page[i_address & _PAGE_MASK] is not _MISSING
+                    else:
+                        in_code = i_address in code_map
+                    if not in_code and i_address not in data_map and i_address not in processed_bytes:
                         if debug_logging:
                             LOGGER.debug(
                                 "  analyzeFunction() booked instruction @0x%08x: %s for processed state",
@@ -504,7 +515,7 @@ class RecursiveDisassembler:
                                 i_mnemonic + " " + i_op_str,
                             )
                         add_instruction(i_address, i_size, i_mnemonic, i_op_str, i_bytes)
-                    elif i_address in code_map:
+                    elif in_code:
                         if debug_logging:
                             LOGGER.debug(
                                 "  analyzeFunction() was already present?! instruction @0x%08x: %s (function: 0x%08x)",
