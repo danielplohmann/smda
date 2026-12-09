@@ -309,6 +309,9 @@ def _gapSequencesByFirstByte():
 
 
 _GAP_SEQUENCES_BY_FIRST_BYTE = _gapSequencesByFirstByte()
+# the first two bytes of each filler encoding (one for the single-byte fillers): `mov ecx, [ebp-8]`
+# shares its first byte with `mov edi, edi` but not its second
+_GAP_SEQUENCE_OPENINGS = frozenset(s[:2] for sequences in GAP_SEQUENCES.values() for s in sequences)
 
 
 def _gapSequenceAt(window, offset, end):
@@ -583,7 +586,14 @@ class X86Backend(ArchBackend):
             return False
         offset = addr - binary_info.base_addr
         binary = binary_info.binary
-        return 0 <= offset < len(binary) and binary[offset] in _GAP_SEQUENCE_FIRST_BYTE_VALUES
+        return (
+            0 <= offset < len(binary)
+            and binary[offset] in _GAP_SEQUENCE_FIRST_BYTE_VALUES
+            and (
+                binary[offset : offset + 1] in _GAP_SEQUENCE_OPENINGS
+                or binary[offset : offset + 2] in _GAP_SEQUENCE_OPENINGS
+            )
+        )
 
     def _keepsCodeAfterNoreturnCall(self, d, state, addr, noreturn_kind):
         """Whether the code after a call that never returns still belongs to the function.
@@ -1611,10 +1621,10 @@ class X86Backend(ArchBackend):
             state.endBlock()
             state.setSanelyEnding(True)
             return True
-        watch = state.declared_watch
-        if watch is None:
-            watch = state.declared_watch = self._declaredWatch(d.fc_manager, start_addr)
-        if watch is not _UNWATCHED and i_address != start_addr:
+        if state.declared_watch is not _UNWATCHED and i_address != start_addr:
+            watch = state.declared_watch
+            if watch is None:
+                watch = state.declared_watch = self._declaredWatch(d.fc_manager, start_addr)
             own_end, declared = watch
             if (
                 (own_end is not None and previous_address is not None and i_address <= own_end < i_address + i_size)

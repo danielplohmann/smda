@@ -150,6 +150,17 @@ def _endsEpilogue(body, position):
     return position >= 7 and body[position - 7 : position - 4] == b"\x48\x81\xc4"
 
 
+def _lastAlignedWord(raw, word, size):
+    """Offset of the last `size`-aligned occurrence of `word` in `raw`, or -1."""
+    end = len(raw)
+    while True:
+        found = raw.rfind(word, 0, end)
+        if found < 0 or not found % size:
+            return found
+        # a match that starts off the word grid can hide an aligned one that overlaps it
+        end = found + size - 1
+
+
 class FunctionCandidateManager(_CommonFunctionCandidateManager):
     RESUME_AFTER_LEADING_RUN = True
 
@@ -1083,19 +1094,21 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             relocations = list(lief_binary.relocations)
         except Exception:  # a damaged directory yields nothing to seed
             return
-        for block in relocations:
-            for entry in block.entries:
-                if _relocationTypeName(entry) not in wanted:
-                    continue
-                slot = image_base + entry.address
-                if binary_info.isInCodeAreas(slot) and not self._inMingwConstructorList(slot, pointer_size):
-                    continue
-                raw = self.disassembly.getBytes(slot, pointer_size)
-                if raw is None or len(raw) != pointer_size:
-                    continue
-                target = int.from_bytes(raw, "little") - lief_binary.optional_header.imagebase + image_base
-                if self._passesCodeFilter(target) and binary_info.isInCodeAreas(target):
-                    slot_targets[slot] = target & self.getBitMask()
+        slots = [
+            image_base + entry.address
+            for block in relocations
+            for entry in block.entries
+            if _relocationTypeName(entry) in wanted
+        ]
+        for slot in slots:
+            if binary_info.isInCodeAreas(slot) and not self._inMingwConstructorList(slot, pointer_size):
+                continue
+            raw = self.disassembly.getBytes(slot, pointer_size)
+            if raw is None or len(raw) != pointer_size:
+                continue
+            target = int.from_bytes(raw, "little") - lief_binary.optional_header.imagebase + image_base
+            if self._passesCodeFilter(target) and binary_info.isInCodeAreas(target):
+                slot_targets[slot] = target & self.getBitMask()
         targets = set(slot_targets.values()) - self._switchTableTargets(slot_targets, pointer_size)
         for target in sorted(targets):
             if not self._opensLikeFunction(target):
@@ -1209,17 +1222,14 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         """Whether a relocated slot in code is an entry of a mingw `__CTOR_LIST__`, which the
         linker places in .text as -1, the constructor pointers, 0."""
         sentinel = (1 << (8 * pointer_size)) - 1
-        # Delphi keeps its tables in .text, so this is asked for tens of thousands of slots:
-        # the 64 words ahead are read at once where the image holds all of them
+        # Delphi keeps its tables in .text and 32-bit code relocates its absolute operands, so
+        # this is asked for tens of thousands of slots: the 64 words ahead are read at once and
+        # the nearest -1 and 0 among them found by the byte search
         span = 64 * pointer_size
         raw = self.disassembly.getBytes(slot - span, span)
         if raw is not None and len(raw) == span:
-            for value in reversed(struct.unpack(("<64Q" if pointer_size == 8 else "<64I"), raw)):
-                if value == sentinel:
-                    return True
-                if not value:
-                    return False
-            return False
+            ones = _lastAlignedWord(raw, b"\xff" * pointer_size, pointer_size)
+            return ones >= 0 and ones > _lastAlignedWord(raw, b"\x00" * pointer_size, pointer_size)
         position = slot - pointer_size
         for _ in range(64):
             raw = self.disassembly.getBytes(position, pointer_size)
