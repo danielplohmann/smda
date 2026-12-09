@@ -611,6 +611,27 @@ class X86Backend(ArchBackend):
         return None
 
     @staticmethod
+    def _straightRunReturns(d, address):
+        """Whether the code at `address`, decoded straight on, returns before it jumps."""
+        window = d._getDisasmWindowBuffer(address, 0x200)
+        for _i_address, _i_size, mnemonic, _op_str in d.capstone.disasm_lite(window, address):
+            mnemonic = mnemonic.split(" ")[-1]
+            if mnemonic in ("ret", "retn"):
+                return True
+            if mnemonic in ("jmp", "int3", "hlt", "ud2"):
+                return False
+        return False
+
+    @staticmethod
+    def _callReachesReturn(d, call_instruction):
+        """Whether a direct call's target is an analyzed function that reaches a return."""
+        operand = call_instruction[3]
+        if not operand.startswith("0x"):
+            # only a direct call names its callee
+            return False
+        return X86Backend._noreturnAnalyzer(d)._analyzedWithReturn(int(operand, 16))
+
+    @staticmethod
     def _returnHandledAfterCall(d, following):
         """Whether the code right behind a call takes the callee's result or its arguments back.
 
@@ -1091,6 +1112,10 @@ class X86Backend(ArchBackend):
                     # unless it skips fill to reach the code
                     (
                         state.isFirstInstruction()
+                        # a jump to the next byte only reaches the code behind it (clang-cl -Od),
+                        # unless that code returns on its own: a function laid out right in front
+                        # of the one it tail-calls
+                        and (jump_destination != i_address + i[1] or self._straightRunReturns(d, jump_destination))
                         and (
                             d.disassembly.getByte(i_address) != 0xEB
                             or jump_destination < i_address
@@ -1105,7 +1130,11 @@ class X86Backend(ArchBackend):
                     if (
                         state.isFirstInstruction()
                         and d.disassembly.isAddrWithinMemoryImage(jump_destination)
-                        and (jump_destination < i_address or _behindFill(d, jump_destination))
+                        and (
+                            jump_destination < i_address
+                            or _behindFill(d, jump_destination)
+                            or jump_destination == i_address + i[1]
+                        )
                     ):
                         # only where the target looks like an entry: a rotated loop's long jump
                         # to its test is no function of its own
@@ -1118,9 +1147,18 @@ class X86Backend(ArchBackend):
                     # case = "TAILCALL-UNRELAXED!"
                     d.fc_manager.addCandidate(jump_destination)
                     state.setSanelyEnding(True)
+                elif jump_destination != state.start_addr and self._isInt3LedTailJump(d, i, jump_destination):
+                    # case = "TAILCALL-INT3-LED!"
+                    d.fc_manager.addCandidate(jump_destination)
+                    state.setSanelyEnding(True)
                 elif jump_destination != state.start_addr and (
                     self._isEpilogueTailJump(d, i, state, jump_destination)
                     or self._leavesForPaddedEntry(d, state, i_address, jump_destination)
+                    or (
+                        jump_destination < state.start_addr
+                        and d.disassembly.getBytes(jump_destination - 5, 5) == b"\xe9\x00\x00\x00\x00"
+                        and d.fc_manager.isFunctionCandidate(jump_destination - 5)
+                    )
                 ):
                     # case = "TAILCALL-EPILOGUE!": the frame is torn down and the jump lands on
                     # an aligned entry that saves registers of its own
@@ -1341,6 +1379,16 @@ class X86Backend(ArchBackend):
         if d.disassembly.getByte(address) != 0xE9 or jump_destination % _ENTRY_ALIGNMENT:
             return False
         return d.disassembly.getByte(jump_destination - 1) in _ALIGNMENT_PADDING
+
+    @staticmethod
+    def _isInt3LedTailJump(d, instruction, jump_destination):
+        """Whether an i386 `jmp rel32` lands behind int3 fill. MSVC fills between functions
+        with int3, and a block of the own function never opens behind it, so the target is
+        the entry of a function this one tail-calls (one that is only ever jumped to)."""
+        address, size, _, _ = instruction
+        if size != 5 or d.disassembly.binary_info.bitness != 32 or d.disassembly.getByte(address) != 0xE9:
+            return False
+        return d.disassembly.getBytes(jump_destination - 2, 2) == b"\xcc\xcc"
 
     @staticmethod
     def _isEpilogueTailJump(d, instruction, state, jump_destination):
@@ -1829,6 +1877,22 @@ class X86Backend(ArchBackend):
             if fcm.primaryExceptionExtent(i_address) is not None:
                 fcm.addCandidate(i_address)
             return True
+        if (
+            previous_mnemonic == "nop"
+            and i_address - previous_address == 1
+            and d.disassembly.getBytes(previous_address - 5, 1) == b"\xe8"
+            and fcm.primaryExceptionExtent(i_address) is not None
+        ):
+            fragment = fcm.declaredExceptionRangeContaining(previous_address)
+            if fragment is not None and fragment[2] and fragment[1] == i_address:
+                # MSVC's `call; nop` closing a chained part of the function, with the next
+                # primary record right behind: the callee throws, and what follows is a funclet
+                state.removeCodeRef(previous_address, i_address)
+                state.setBlockEndingInstruction(True)
+                state.endBlock()
+                state.setSanelyEnding(True)
+                fcm.addCandidate(i_address)
+                return True
         return False
 
     def _analyzeInterrupt(self, d, state, i_address, i_size, i_op_str):
@@ -1899,6 +1963,8 @@ class X86Backend(ArchBackend):
             own_end, declared = watch
             if (
                 (own_end is not None and previous_address is not None and i_address <= own_end < i_address + i_size)
+                # a one-byte `nop` behind a call may close a chained part of the function
+                or (own_end is not None and previous_mnemonic == "nop" and i_address - previous_address == 1)
                 or (
                     declared
                     and (
@@ -2053,6 +2119,15 @@ class X86Backend(ArchBackend):
                     and not is_candidate_evidence
                     and self._insideOwnDeclaredRange(d, start_addr, seed_address)
                 ):
+                    return False
+                if (
+                    is_alignment_evidence
+                    and not is_candidate_evidence
+                    and reached_by_call
+                    and self._callReachesReturn(d, previous_instruction)
+                ):
+                    # a callee whose own code returns gives control back here: the padding
+                    # aligns a label of this function (Free Pascal aligns those behind calls)
                     return False
                 if is_alignment_evidence or is_candidate_evidence:
                     # LLVM and GCC sometimes tends to produce lots of tailcalls that basically mess with function end detection, we cut whenever we find effective nops after calls

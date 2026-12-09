@@ -190,16 +190,18 @@ class FunctionCandidateManager:
             self.candidates[addr].setAnalysisCompleted()
 
     def updateCandidates(self, state):
+        """Drop the call refs the analysed code refutes; returns the candidates that lost refs."""
+        dirty_candidates = []
         if self.config.HIGH_ACCURACY:
             conflicts = state.identifyCallConflicts(self._all_call_refs)
             if conflicts:
-                dirty_candidates = []
                 for candidate_addr, conflict in conflicts.items():
                     candidate = self.candidates[candidate_addr]
                     if candidate.removeCallRefs(conflict):
                         dirty_candidates.append(candidate)
                 for candidate in dirty_candidates:
                     self.candidate_queue.update(candidate)
+        return dirty_candidates
 
     def _addCappedCallRef(self, candidate, source_ref):
         """add an inbound call reference, honoring MAX_CALL_REFS_PER_CANDIDATE to bound set growth and rescoring."""

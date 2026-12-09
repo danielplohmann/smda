@@ -442,6 +442,29 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             except Exception as exc:
                 reraise_non_operational_exception(exc)
                 LOGGER.warning("could not fetch raw byte for gap pointer.")
+            if (
+                self.bitness == 64
+                and self.gap_pointer % 16 == 8
+                and byte
+                and byte[0] & 1
+                and self._isPe()
+                and gap_offset
+                and (
+                    get_window_slice(gap_offset - 1, 1) in (b"\xcc", b"\xc3")
+                    or (self.gap_pointer - 1) in self.disassembly.code_map
+                )
+                and self.gap_pointer + 8 not in self.disassembly.code_map
+                # an import thunk at the 8-byte slot of the fill is code, not a hash
+                and not get_window_slice(gap_offset, 4).startswith(
+                    (b"\xff\x25", b"\x48\xff\x25", b"\xe9", b"\xf3\x0f\x1e\xfa")
+                )
+                and get_window_slice(gap_offset + 8, 1) not in (b"\xcc", b"")
+                # the hash sits between functions, never inside an unwind record's extent
+                and self.declaredExceptionRangeContaining(self.gap_pointer) is None
+            ):
+                # MSVC /guard:xfg: the 8-byte type hash (low bit set) in front of an entry
+                self.gap_pointer += 8
+                continue
             # try to find padding symbols and skip them
             if byte in GAP_SEQUENCES[1]:
                 window = get_window_slice(gap_offset, 256)
@@ -460,7 +483,16 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                 self.gap_pointer += _UBSAN_FUNCTION_PREFIX_SIZE
                 continue
             # try to find instructions that directly encode as NOP and skip them
-            if byte == b"\x66" and self._isAlignedHotpatchPad(gap_offset, get_window_slice):
+            if byte == b"\x66" and (
+                self._isAlignedHotpatchPad(gap_offset, get_window_slice)
+                # MSVC's TraceLogging annotation functions are `xchg ax, ax; ret`: no fill
+                # ends in a return
+                or (
+                    get_window_slice(gap_offset, 3) == b"\x66\x90\xc3"
+                    and gap_offset
+                    and get_window_slice(gap_offset - 1, 1) == b"\xcc"
+                )
+            ):
                 unskipped_pad = True
             elif byte and byte[0] in nop_start_bytes:
                 ins_buf = list(self.capstone.disasm_lite(get_window_slice(gap_offset, 15), gap_offset))
@@ -674,6 +706,40 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
 
     def locateLateCandidates(self):
         yield from self.locatePointerTableCandidates()
+        yield from self.locateCodeAreaSlotCandidates()
+
+    def locateCodeAreaSlotCandidates(self):
+        """Targets of relocated slots inside code areas that no decoded instruction covers.
+
+        Microsoft's i386 system DLLs merge their read-only data into .text, so the tables of
+        pointers to the floating-point helpers sit there. Before analysis such a slot cannot be
+        told from an instruction's immediate; after it, one that no instruction covers is data."""
+        slots = getattr(self, "_code_area_slots", None)
+        if not slots or self.bitness != 32:
+            return
+        is_code = self.disassembly.isCode
+        base_addr = self.disassembly.binary_info.base_addr
+        lief_base = None
+        found = set()
+        data_map = self.disassembly.data_map
+        for slot in slots:
+            if is_code(slot) or is_code(slot + 3) or slot in data_map:
+                # a slot a resolved switch claimed holds case labels, not entries
+                continue
+            raw = self.disassembly.getBytes(slot, 4)
+            if raw is None or len(raw) != 4:
+                continue
+            if lief_base is None:
+                lief_base = self.disassembly.binary_info.getLiefBinary().optional_header.imagebase
+            target = int.from_bytes(raw, "little") - lief_base + base_addr
+            if target in found or is_code(target) or not self._passesCodeFilter(target):
+                continue
+            if not self.disassembly.binary_info.isInCodeAreas(target) or not self._opensLikeFunction(target):
+                continue
+            found.add(target)
+            if self.ensureCandidate(target) or target in self.candidates:
+                self.setInitialCandidate(target)
+                yield target
 
     def locatePointerTableCandidates(self):
         """Entries of a function-pointer table that the primary pass did not recover.
@@ -897,7 +963,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
 
     @staticmethod
     def _followsShortConditionalJump(binary, offset):
-        """Whether the match is the fall-through of a `jcc rel8` right in front of it.
+        """Whether the match is the fall-through of a `jcc` right in front of it.
 
         No function ends in a conditional jump, since its fall-through would run on into the
         next one, so a frame opened right behind one is opened on that path of the function
@@ -906,6 +972,9 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         """
         if offset < 2 or binary[offset - 1] in _FUNCTION_END_BYTES:
             return False
+        if offset >= 6 and binary[offset - 6] == 0x0F and 0x80 <= binary[offset - 5] <= 0x8F:
+            # `jcc rel32` (Zig/LLVM shrink-wrap: "test edx, edx; je far; push ebp")
+            return True
         return 0x70 <= binary[offset - 2] <= 0x7F
 
     def _seedPrologueMatches(self, pattern):
@@ -972,7 +1041,11 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             # body seed whenever the pad was rejected (outside a code area, candidate cap).
             if (
                 offset >= 2
-                and self.isHotpatchPrologue(binary[offset - 2 : offset + 3])
+                and (
+                    self.isHotpatchPrologue(binary[offset - 2 : offset + 3])
+                    # clang's -fms-hotpatch pads with `xchg ax, ax` at the aligned entry instead
+                    or (binary[offset - 2 : offset] == b"\x66\x90" and not (candidate_addr - 2) % _CODE_ALIGNMENT)
+                )
                 and (candidate_addr - 2) & self.getBitMask() in self.candidates
             ):
                 continue
@@ -1100,8 +1173,10 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             for entry in block.entries
             if _relocationTypeName(entry) in wanted
         ]
+        code_slots = self._code_area_slots = []
         for slot in slots:
             if binary_info.isInCodeAreas(slot) and not self._inMingwConstructorList(slot, pointer_size):
+                code_slots.append(slot)
                 continue
             raw = self.disassembly.getBytes(slot, pointer_size)
             if raw is None or len(raw) != pointer_size:
@@ -1278,7 +1353,29 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             # a thunk: mingw's `__register_frame_ctor` is a lone jmp the constructor list names
             return True
         before = self.disassembly.getBytes(target - 1, 1)
-        return target % 16 == 0 and bool(before) and before[0] in (0xC3, 0xCC, 0x90)
+        if target % 16 == 0 and bool(before) and before[0] in (0xC3, 0xCC, 0x90):
+            return True
+        if target % 16 == 0:
+            # MASM aligns with `lea esp, [esp]`-style fillers
+            tail = self.disassembly.getBytes(target - 7, 7) or b""
+            if any(tail.endswith(sequence) for size in (3, 4, 6, 7) for sequence in GAP_SEQUENCES.get(size, ())):
+                return True
+        # MSVC /guard:xfg puts the function's 8-byte type hash, low bit set, right in front of it
+        if target % 16 or not self._isPe():
+            return False
+        xfg = self.disassembly.getBytes(target - 9, 2)
+        return bool(xfg) and len(xfg) == 2 and xfg[0] in (0xC3, 0xCC, 0x90) and xfg[1] & 1 == 1
+
+    def _isPe(self):
+        is_pe = getattr(self, "_is_pe", None)
+        if is_pe is None:
+            try:
+                is_pe = self.disassembly.binary_info._getLiefType() == "PE"
+            except Exception as exc:
+                reraise_non_operational_exception(exc)
+                is_pe = False
+            self._is_pe = is_pe
+        return is_pe
 
     def entryBehindSanitizerPrefix(self, addr):
         """`addr`, or the entry behind it when a -fsanitize=function prefix opens there."""
@@ -1403,6 +1500,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         rva_start = va_start - base_addr
         rva_end = va_end - base_addr
         # entries are 12 bytes (3 DWORDs): BeginAddress, EndAddress, UnwindInfoAddress
+        admitted = False
         for index, offset in enumerate(range(rva_start, rva_end - 11, 12)):
             if index and index % _TIMEOUT_POLL_INTERVAL == 0 and self._candidateTimeoutTripped():
                 return
@@ -1412,6 +1510,10 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             rva_function_candidate, rva_function_end, rva_unwind_info = struct.unpack("<III", packed_entry)
             if rva_function_candidate == 0:
                 if rva_function_end == 0 and rva_unwind_info == 0:
+                    if not admitted:
+                        # zeroed records in front of the real ones (seen in a ransomware build
+                        # whose first 512 records are blank): the table has not started yet
+                        continue
                     break
                 # a record with no begin address but unwind data (some mingw links open the
                 # table with one): skip it, not the whole table behind it
@@ -1423,6 +1525,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                 rva_unwind_info,
                 record_pdata_ends,
             )
+            admitted = True
 
     def _admitExceptionRecord(
         self, base_addr, rva_function_candidate, rva_function_end, rva_unwind_info, ends, declared=True

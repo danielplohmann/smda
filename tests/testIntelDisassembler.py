@@ -1361,7 +1361,8 @@ class TestIntelDisassembler(unittest.TestCase):
 
         d = SimpleNamespace(
             capstone=capstone,
-            disassembly=SimpleNamespace(binary_info=binary_info, language_guess="msvc"),
+            # no function analyzed yet, so nothing says the callee returns
+            disassembly=SimpleNamespace(binary_info=binary_info, language_guess="msvc", functions={}),
             fc_manager=fc_manager,
             _getDisasmWindowBuffer=_get_window,
         )

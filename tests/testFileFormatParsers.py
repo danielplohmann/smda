@@ -655,7 +655,10 @@ class SmdaIntegrationTestSuite(unittest.TestCase):
                 # reached now that the tail gap opens behind the last code byte.
                 # 151 for i386 as well: 0x8054665, behind a `ret`, is reached only by the
                 # `add esp, 0xc; jmp` that ends one switch case, a tail call.
-                self.assertEqual(report.num_functions, 151)
+                # x64 back to 150: 0x402470 sits behind `call 0x40a894; nop`, and that callee
+                # returns, so the 16-byte boundary there is the next block, not a new function.
+                expected = 150 if fixture_name == "mirai_x64_xored" else 151
+                self.assertEqual(report.num_functions, expected)
 
 
 if __name__ == "__main__":
