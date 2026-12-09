@@ -538,6 +538,26 @@ class FunctionCandidateManager:
         analyzes between the primary pass and gap analysis. No sources here."""
         return ()
 
+    def sharesSection(self, first, second):
+        """Whether two addresses lie in the same section; True when the image names none."""
+        sections = getattr(self, "_section_bounds", None)
+        if sections is None:
+            bounds = []
+            binary_info = self.disassembly.binary_info
+            if binary_info is not None:
+                try:
+                    bounds = sorted(
+                        {(start, end) for _name, start, end in binary_info.getSections() if start < end and start}
+                    )
+                except Exception:
+                    bounds = []
+            sections = self._section_bounds = ([start for start, _end in bounds], bounds)
+        starts, bounds = sections
+        if not starts:
+            return True
+        index = bisect.bisect_right(starts, first) - 1
+        return index >= 0 and bounds[index][0] <= second < bounds[index][1] and first < bounds[index][1]
+
     def _executableRanges(self):
         """Ranges an FDE start has to fall inside to be a function start."""
         return self._code_areas

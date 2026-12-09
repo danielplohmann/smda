@@ -706,14 +706,18 @@ class X86Backend(ArchBackend):
 
         Without it, a function that also tail-jumps there absorbs the target when no other
         reference has made it a candidate yet. A target inside the function being decoded, or
-        inside a routine the image's unwind records declare, is a label, not an entry."""
+        inside a routine the image's unwind records declare, is a label, not an entry. Code
+        passed on this way is an aligned entry in the code it was taken from; Go marks its
+        read-only data executable, and the type descriptors there are taken the same way."""
         fc_manager = d.fc_manager
         if (
-            target in d.disassembly.ins2fn
+            target % 16
+            or target in d.disassembly.ins2fn
             or target in state.instruction_start_bytes
             or fc_manager.isFunctionCandidate(target)
             or fc_manager.declaredFdeRangeContaining(target)
             or X86Backend._looksLikeRelativeTable(d, target, state.start_addr)
+            or not fc_manager.sharesSection(state.start_addr, target)
         ):
             return
         fc_manager.addCandidate(target)

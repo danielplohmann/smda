@@ -1235,6 +1235,18 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
 
     def calledEntryBetween(self, low, high):
         """Whether a recovered function or a called candidate starts in (low, high)."""
+        if high - low <= 4096:
+            # a sorted index costs a pass over every candidate each time one is added, and it is
+            # asked across the span of one function: looking at each address is cheaper there
+            functions = self.disassembly.functions
+            candidates = self.candidates
+            for addr in range(low + 1, high):
+                if addr in functions:
+                    return True
+                candidate = candidates.get(addr)
+                if candidate is not None and candidate.call_ref_sources:
+                    return True
+            return False
         key = (len(self.candidates), len(self.disassembly.functions))
         cached = getattr(self, "_called_entries", None)
         if cached is None or cached[0] != key:
