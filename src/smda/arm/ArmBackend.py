@@ -957,6 +957,11 @@ class ArmBackend(ArchBackend):
             if conditional:
                 self._endBlockKeepingFallthrough(state, i_address, i_size)
             else:
+                if base == "bkpt" and d.capstone.is_thumb and i_size == 2:
+                    following = self._bytesAt(d, i_address + 2, 2)
+                    if following and len(following) == 2 and int.from_bytes(following, "little") == 0xE7FD:
+                        # clang's abort() is `bkpt #0; b .-2`: the branch back is part of it
+                        state.addUnreferencedBlock(i_address + 2)
                 self._endFunction(state)
         return False
 

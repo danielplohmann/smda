@@ -1,3 +1,4 @@
+import bisect
 import logging
 import re
 import struct
@@ -25,6 +26,8 @@ _DIRECT_TABLE_QWORD_RE = re.compile(r"[a-z0-9]{2,3}, qword ptr \[[a-z][a-z0-9]{1
 # code reading it - and the walk that consults this stops at an unmatched `lea` rather than
 # resolving one, so the residue is a table not found and never a wrong one.
 _X64_LEA_TABLE_RE = re.compile(r"[a-z0-9]{2,3}, \[rip (\+|\-) 0x[0-9a-f]+\]")
+# the table register of `movsxd rax, dword ptr [rsi + rax*4]`
+_MOVSXD_BASE_RE = re.compile(r"\[([a-z][a-z0-9]{1,3}) \+ [a-z][a-z0-9]{1,3}\*4\]")
 # The other 64-bit absolute form keeps the table base in a register, so the operand carries no
 # displacement to recognize it by and the base is what has to be resolved. It is written either
 # into the branch register ("rax, qword ptr [rsi + rax*8]") or read by the branch itself
@@ -32,7 +35,7 @@ _X64_LEA_TABLE_RE = re.compile(r"[a-z0-9]{2,3}, \[rip (\+|\-) 0x[0-9a-f]+\]")
 _BASEREG_TABLE_RE = re.compile(
     r"(?:[a-z][a-z0-9]{1,3}, )?qword ptr \[(?P<base>[a-z][a-z0-9]{1,3}) \+ [a-z][a-z0-9]{1,3}\*8\]$"
 )
-_X64_BONUS_OFFSET_RE = re.compile(r"[a-z0-9]{2,3},.*0x[0-9a-f]+\]")
+_X64_BONUS_OFFSET_RE = re.compile(r"[a-z0-9]{2,4},.*0x[0-9a-f]+\]")
 # A table read through an address the code computed itself, "mov eax, dword ptr [eax]", which
 # gcc -O0 emits for 32-bit switches as "shl eax, 2; add eax, <table>; mov eax, [eax]; jmp eax".
 _COMPUTED_TABLE_READ_RE = re.compile(r"^(?:dword|qword) ptr \[(?P<address>[a-z][a-z0-9]{1,3})\]$")
@@ -375,6 +378,25 @@ class JumpTableAnalyzer:
                 return width
         return 0
 
+    def _spilledSubBound(self, reversed_window, position, tracked):
+        """The bound of clang -O0's `mov [cell], reg; sub reg, imm; ja default` when the
+        dispatch reloads its index from that cell, or 0."""
+        destination, _, source = reversed_window[position][3].partition(",")
+        source = source.strip()
+        if not _IMMEDIATE_RE.match(source):
+            return 0
+        branch = reversed_window[position - 1][2].split(" ")[-1]
+        if branch not in ("ja", "jae"):
+            return 0
+        spill = reversed_window[position + 1]
+        if spill[2].split(" ")[-1] != "mov":
+            return 0
+        cell, _, spilled = spill[3].partition(",")
+        if self._operandKey(spilled) != self._operandKey(destination) or self._operandKey(cell) not in tracked:
+            return 0
+        limit = int(source, 16 if source.startswith("0x") else 10)
+        return limit + 1 if branch == "ja" else limit
+
     def _findJumpTableSize(self, backtracked, index_keys=None):
         """Recover the switch bound, preferring a compare against the dispatch's own index.
 
@@ -397,11 +419,16 @@ class JumpTableAnalyzer:
         mask_bound = 0
         # set between a computed-address table read and the instruction that loaded the index
         in_table_address = False
-        for position, instr in enumerate(backtracked[::-1]):
+        reversed_window = backtracked[::-1]
+        for position, instr in enumerate(reversed_window):
             mnemonic = instr[2].split(" ")[-1]
             if mnemonic in RET_INS:
                 break
             operands = instr[3]
+            if mnemonic == "sub" and tracked and 0 < position < len(reversed_window) - 1:
+                spilled_bound = self._spilledSubBound(reversed_window, position, tracked)
+                if spilled_bound:
+                    return spilled_bound
             if mnemonic == "cmp":
                 left, _, right = operands.partition(",")
                 right = right.strip()
@@ -414,6 +441,9 @@ class JumpTableAnalyzer:
                     continue
                 if _IMMEDIATE_RE.match(right):
                     bound = int(right, 16 if right.startswith("0x") else 10) + 1
+                    if position and reversed_window[position - 1][2].split(" ")[-1] in ("jae", "jnb"):
+                        # `cmp eax, 2; jae default` leaves 0 and 1
+                        bound -= 1
                     if tracked and self._operandKey(left) in tracked:
                         if not mask_bound:
                             return bound
@@ -956,7 +986,7 @@ class JumpTableAnalyzer:
         off_jumptable = None
         for instr in backtracked[::-1]:
             if instr[2] == "lea" and _X64_LEA_TABLE_RE.match(instr[3]):
-                if target_register and target_register not in instr[3]:
+                if target_register and instr[3].split(",")[0] != target_register:
                     continue
                 data_ref_instruction_addr = instr[0]
                 # getReferencedAddr() preserves the displacement sign
@@ -966,6 +996,15 @@ class JumpTableAnalyzer:
                 # print("  0x%x: _addHandler() found potential jump table offset (mov) with backtracking: 0x%x (%s %s)" % (instr[0], off_jumptable, instr[2], instr[3]))
                 break
         return off_jumptable
+
+    @staticmethod
+    def _movsxdBaseRegister(backtracked):
+        """The base register of the `movsxd reg, dword ptr [base + index*4]` feeding the dispatch."""
+        for instr in backtracked[::-1][:3]:
+            if instr[2] == "movsxd":
+                match = _MOVSXD_BASE_RE.search(instr[3])
+                return match.group(1) if match else None
+        return None
 
     def _getx64BonusOffset(self, backtracked):
         bonus_offset = 0
@@ -1039,8 +1078,8 @@ class JumpTableAnalyzer:
                 entry = struct.unpack("<i", raw_entry_bytes)[0]
                 # check if we are hitting a known jump table
                 if index and (
-                    (off_jumptable + index * 4) in self.table_offsets
-                    or (off_jumptable + index * 4) in self._functionRipTargets(function_start)
+                    (off_jumptable + bonus_offset + index * 4) in self.table_offsets
+                    or (off_jumptable + bonus_offset + index * 4) in self._functionRipTargets(function_start)
                 ):
                     # print("  Hit limit for jump table: 0x%x" % (off_jumptable + index * 4))
                     break
@@ -1118,8 +1157,12 @@ class JumpTableAnalyzer:
         # _findJumpTableSize reports an unrecovered bound as 0, not None, so testing against
         # None here read "zero entries" and abandoned the table -- mirror the truthiness test
         # _extractRelativeTableOffsets uses, and let the per-entry image bound stop the scan.
+        unbounded = not jumptable_size
         jumptable_size = jumptable_size if jumptable_size else 0xFF
         jumptable_addresses = []
+        next_entry = None
+        if unbounded and function_start is not None:
+            next_entry = self._nextCandidateAfter(jump_instruction_address)
         bitness = self.disassembly.binary_info.bitness
         if bitness == 32:
             entry_size = 4
@@ -1145,6 +1188,10 @@ class JumpTableAnalyzer:
                 ):
                     # an unbounded read runs on into the next function's table
                     break
+                if next_entry is not None and not function_start <= table_entry < next_entry:
+                    # or into data that happens to look like a code address: a case body lies
+                    # between the function's entry and the next function's
+                    break
                 state.addDataRef(
                     jump_instruction_address,
                     jumptable_address + i * entry_size,
@@ -1153,6 +1200,52 @@ class JumpTableAnalyzer:
                 )
                 jumptable_addresses.append(table_entry)
         return jumptable_addresses
+
+    def _nextCandidateAfter(self, address):
+        """The nearest called function candidate behind `address`, or None. Only a call
+        vouches for an entry here: pointers into code also name the case bodies themselves."""
+        candidates = self.disassembler.fc_manager.candidates
+        if getattr(self, "_candidate_count", None) != len(candidates):
+            # only unbounded tables ask, so the sort is rare; the call refs can still change
+            # after it and are read at lookup time
+            self._sorted_candidates = sorted(candidates)
+            self._candidate_count = len(candidates)
+        ordered = self._sorted_candidates
+        for index in range(bisect.bisect_right(ordered, address), len(ordered)):
+            candidate = candidates.get(ordered[index])
+            if candidate is not None and candidate.call_ref_sources:
+                return ordered[index]
+        return None
+
+    _FRAME_PROLOGUES = (b"\x55\x89\xe5", b"\x55\x8b\xec", b"\x55\x48\x89\xe5")
+    # or, behind a last call that does not return, the fill up to it
+    _FILL_OPENERS = (b"\xcc", b"\x90", b"\x66\x90", b"\x0f\x1f", b"\x66\x0f\x1f", b"\x66\x2e\x0f\x1f")
+
+    def _isCalledCandidate(self, address):
+        # a prologue alone also opens every case body a compiler gives a frame of its own
+        candidate = self.disassembler.fc_manager.candidates.get(address)
+        if candidate is None:
+            return False
+        # a call names an entry; so does a pointer to an aligned start (case labels are not aligned)
+        return bool(candidate.call_ref_sources) or (candidate.is_initial_candidate and address % 16 == 0)
+
+    def _withoutUnreachableDefault(self, targets, jump_instruction_address):
+        """Drop the entry LLVM gives an `unreachable` default: its empty block sits at the
+        very end of the function, so the entry names what follows it, behind every real case:
+        the fill in front of the next function, or that function's entry with its own frame."""
+        distinct = sorted(set(targets))
+        if len(distinct) < 2:
+            return targets
+        last = distinct[-1]
+        if last < jump_instruction_address:
+            return targets
+        head = self.disassembly.getBytes(last, 4) or b""
+        if not (
+            head.startswith(self._FILL_OPENERS)
+            or (head.startswith(self._FRAME_PROLOGUES) and self._isCalledCandidate(last))
+        ):
+            return targets
+        return [target for target in targets if target != last]
 
     def getJumpTargets(self, jump_instruction, state):
         (
@@ -1195,7 +1288,13 @@ class JumpTableAnalyzer:
             pending.refs.clear()
             self._bound_is_mask = bound_is_mask
             pic_offsets = self._picAnchorRelativeTable(
-                jump_instruction_address, jump_instruction_op_str, pending, backtracked, jumptable_size, state
+                jump_instruction_address,
+                jump_instruction_op_str,
+                pending,
+                backtracked,
+                # a compare on something other than the index (`cmp edx, 0xff; je`) is no floor
+                None if self._bound_is_untied else jumptable_size,
+                state,
             )
         if pic_offsets:
             pending.commit(state)
@@ -1227,7 +1326,12 @@ class JumpTableAnalyzer:
                     entry_size=entry_size,
                 )
             elif backtracked_sequence.startswith("add-movsxd"):
-                off_jumptable = self._x64Handler(pending, backtracked)
+                # read the table through the register the movsxd indexes: with two switches in
+                # one function the last rip-relative lea is just as likely the other table's
+                table_register = self._movsxdBaseRegister(backtracked)
+                off_jumptable = self._x64Handler(pending, backtracked, table_register)
+                if table_register and off_jumptable is None:
+                    off_jumptable = self._x64Handler(pending, backtracked)
                 alternative_base = 0
                 if "rsi" in backtracked[::-1][0][3]:
                     alternative_base = self._x64Handler(pending, backtracked, "rsi")
@@ -1268,6 +1372,7 @@ class JumpTableAnalyzer:
                 jump_instruction_address, jump_instruction_op_str, pending, backtracked, jumptable_size
             )
         if table_offsets:
+            table_offsets = self._withoutUnreachableDefault(table_offsets, jump_instruction_address)
             pending.commit(state)
             self._recordIndexTable(jump_instruction, state, backtracked)
         # if False and off_jumptable and table_offsets:
