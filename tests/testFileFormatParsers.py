@@ -116,9 +116,11 @@ class SmdaIntegrationTestSuite(unittest.TestCase):
         # run FileLoader and disassemble as file
         binary_info = self._create_binary_info(bashlite_binary)
         controlled_disassembly = disasm._disassemble(binary_info)
-        assert controlled_disassembly.num_functions == 177
+        # 176: `__GI_rawmemchr` opens with a short jump to its loop test, which no longer
+        # splits the loop body off as a function of its own
+        assert controlled_disassembly.num_functions == 176
         bashlite_unmapped_disassembly = disasm.disassembleUnmappedBuffer(bashlite_binary)
-        assert bashlite_unmapped_disassembly.num_functions == 177
+        assert bashlite_unmapped_disassembly.num_functions == 176
         assert len([f.function_name for f in bashlite_unmapped_disassembly.getFunctions() if f.function_name]) == 174
         assert binary_info.abi == "SYSTEMV"
         # test section extraction
@@ -651,7 +653,9 @@ class SmdaIntegrationTestSuite(unittest.TestCase):
                 # unreachable and got promoted to a function of its own. Nothing calls it.
                 # 151 for x64: `_fini` (0x40d5f6, all of .fini) behind the last .text code is
                 # reached now that the tail gap opens behind the last code byte.
-                self.assertEqual(report.num_functions, 151 if bitness == 64 else 150)
+                # 151 for i386 as well: 0x8054665, behind a `ret`, is reached only by the
+                # `add esp, 0xc; jmp` that ends one switch case, a tail call.
+                self.assertEqual(report.num_functions, 151)
 
 
 if __name__ == "__main__":

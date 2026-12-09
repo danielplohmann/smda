@@ -497,6 +497,20 @@ class RecursiveDisassembler:
                     # all-zero decoded instruction is architecture-independent; a
                     # fixed-width constant would never match wider fixed-width ISAs.
                     if i_bytes and not i_bytes[0] and not any(i_bytes):
+                        if (
+                            previous_i is not None
+                            and previous_i[2] == "call"
+                            and previous_i[0] + previous_i[1] == i_address
+                            # a call into the zeros themselves is a dword of data decoded as code
+                            and not (previous_i[3].startswith("0x") and 0 <= int(previous_i[3], 16) - i_address < 16)
+                        ):
+                            # zeros right behind a call: the callee does not return, and the
+                            # bytes are what follows the function (Zig debug builds)
+                            state.removeCodeRef(previous_i[0], i_address)
+                            state.setBlockEndingInstruction(True)
+                            state.endBlock()
+                            state.setSanelyEnding(True)
+                            break
                         state.suspicious_ins_count += 1
                         LOGGER.debug(
                             "    analyzeFunction() found suspicious function @0x%08x",

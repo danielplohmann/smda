@@ -68,6 +68,8 @@ class NoreturnAnalyzer:
         self._cuts = 0
         # call target -> what a PE import thunk there means for the caller (False: no thunk)
         self.thunk_verdicts = {}
+        # per question: target -> (depth, verdict) for walks a cut left undecided
+        self._open = {}
 
     def isSettledReturning(self, target):
         """Whether `target` already has a verdict other than noreturn."""
@@ -75,7 +77,11 @@ class NoreturnAnalyzer:
         return verdict is not True
 
     def isNoreturn(self, target):
-        return self._verdict(target, 0, set()) is True
+        self._open = {}
+        try:
+            return self._verdict(target, 0, set()) is True
+        finally:
+            self._open = {}
 
     def _verdict(self, target, depth, in_progress):
         if target in self._verdicts:
@@ -83,6 +89,13 @@ class NoreturnAnalyzer:
         if depth > MAX_CALL_DEPTH or target in in_progress:
             self._cuts += 1
             return None
+        # an answer left open by a cut is not kept across questions, but within one question a
+        # callee reached again no deeper than before gets the same walk: without this, call
+        # graphs that fan out and stay undecided (Zig's ReleaseSafe std) take exponential time
+        reused = self._open.get(target)
+        if reused is not None and reused[0] <= depth:
+            self._cuts += 1
+            return reused[1]
         if self._analyzedWithReturn(target):
             # the analysis already reached a return there, which the walk would find as well
             self._verdicts[target] = False
@@ -93,6 +106,8 @@ class NoreturnAnalyzer:
         in_progress.discard(target)
         if verdict is not None or cuts == self._cuts:
             self._verdicts[target] = verdict
+        else:
+            self._open[target] = (depth, verdict)
         return verdict
 
     def _analyzedWithReturn(self, target):

@@ -749,7 +749,8 @@ class FunctionCandidateManager:
                 (
                     section
                     for section in lief_binary.sections
-                    if section.name.startswith("/") and self._opensWithCie(bytes(section.content[:16]))
+                    # lief hands a name that is no valid UTF-8 over as bytes
+                    if section.name[:1] in ("/", b"/") and self._opensWithCie(bytes(section.content[:16]))
                 ),
                 None,
             )
@@ -1136,6 +1137,27 @@ class FunctionCandidateManager:
         starts = section_starts | decodeEhFrameHdrStarts(self.disassembly, pointer_size=pointer_size)
         return starts - self.ehFrameFragmentStarts()
 
+    #: what gcc puts ahead of a landing pad that opens a `.cold` part: one nop (x86, AArch64)
+    _PAD_LEAD_NOPS = (b"\x90", b"\x1f\x20\x03\xd5")
+
+    def _padLedFdeStarts(self):
+        """FDE starts whose nop is followed by a declared landing pad: gcc's `.cold` parts.
+
+        A part that opens with a landing pad gets a nop first, because a pad at offset 0 from
+        the LSDA's base reads as "no pad". Its FDE then opens with an advance over the nop
+        before restating the parent's frame, which the CFA-shape test reads as an entry."""
+        if not self.config.USE_LSDA_LANDING_PADS:
+            return set()
+        pads = self.declaredLandingPads()
+        if not pads:
+            return set()
+        found = set()
+        for start, _end in self.ehFrameFdeRanges():
+            for nop in self._PAD_LEAD_NOPS:
+                if start + len(nop) in pads and self.disassembly.getBytes(start, len(nop)) == nop:
+                    found.add(start)
+        return found
+
     def isDeclaredRoutineStart(self, addr):
         """Whether the image's unwind records open a whole routine at `addr` (not a cold part)."""
         starts = self._declared_routine_starts
@@ -1165,6 +1187,7 @@ class FunctionCandidateManager:
             if section_bytes:
                 pointer_size = 8 if self.disassembly.binary_info.bitness == 64 else 4
                 starts = decodeEhFrameFragmentStarts(bytes(section_bytes), eh_frame_va, pointer_size=pointer_size)
+        starts |= self._padLedFdeStarts()
         self._eh_frame_fragment_starts = starts
         return starts
 

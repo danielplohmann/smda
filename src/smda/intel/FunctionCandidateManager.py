@@ -1154,7 +1154,8 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             return True
         if not all(addr < source < addr + _SELF_CALL_WINDOW for source in sources):
             return False
-        window = self.disassembly.getBytes(addr, max(sources) - addr + 1)
+        # through the whole call at the last source, or its own decode never reaches it
+        window = self.disassembly.getBytes(addr, max(sources) - addr + 5)
         if not window:
             return False
         boundaries = set()

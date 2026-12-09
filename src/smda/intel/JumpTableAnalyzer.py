@@ -180,6 +180,8 @@ class _DeferredDataRefs:
 class JumpTableAnalyzer:
     #: whether the bound of the table being read came from an index mask, not a compare
     _bound_is_mask = False
+    #: whether that bound came from a compare not traced to the dispatch's index
+    _bound_is_untied = False
     #: the table starts the image's dispatches name, set per analysis in __init__
     table_offsets = frozenset()
 
@@ -390,6 +392,7 @@ class JumpTableAnalyzer:
         # index register -> constant the dispatch added to it (`lea eax, [rbx + 0x11]`)
         rebased = {}
         self._bound_is_mask = False
+        self._bound_is_untied = False
         untied_size = 0
         mask_bound = 0
         # set between a computed-address table read and the instruction that loaded the index
@@ -501,6 +504,8 @@ class JumpTableAnalyzer:
             # is dropped whole and the untied scan answers instead.
             tracked = set()
         self._bound_is_mask = bool(mask_bound)
+        # a compare the index was not traced to may bound something else entirely
+        self._bound_is_untied = not mask_bound and bool(untied_size)
         return mask_bound or untied_size
 
     def _globalOffsetTable(self):
@@ -1107,7 +1112,9 @@ class JumpTableAnalyzer:
         low, high = sorted((jump_instruction_address, target))
         return self.disassembler.fc_manager.declaredRoutineStartBetween(low, high, function_start)
 
-    def _resolveExplicitTable(self, jump_instruction_address, state, jumptable_address, jumptable_size=None):
+    def _resolveExplicitTable(
+        self, jump_instruction_address, state, jumptable_address, jumptable_size=None, function_start=None
+    ):
         # _findJumpTableSize reports an unrecovered bound as 0, not None, so testing against
         # None here read "zero entries" and abandoned the table -- mirror the truthiness test
         # _extractRelativeTableOffsets uses, and let the per-entry image bound stop the scan.
@@ -1132,6 +1139,11 @@ class JumpTableAnalyzer:
                     break
                 table_entry = struct.unpack(entry_format, raw_entry_bytes)[0]
                 if not table_entry or not self._isCodePointer(table_entry):
+                    break
+                if function_start is not None and self._crossesDeclaredRoutine(
+                    jump_instruction_address, table_entry, function_start
+                ):
+                    # an unbounded read runs on into the next function's table
                     break
                 state.addDataRef(
                     jump_instruction_address,
@@ -1172,6 +1184,7 @@ class JumpTableAnalyzer:
         if case_count != jumptable_size:
             jumptable_size = case_count
             self._bound_is_mask = False
+            self._bound_is_untied = False
         # if False and jump_instruction_address:
         #     print("0x%x %s %s -> %s" % (jump_instruction_address, jump_instruction_mnemonic, jump_instruction_op_str, backtracked_sequence))
         if _BASE_PLUS_DISPLACEMENT_RE.search(jump_instruction_op_str):
@@ -1192,7 +1205,16 @@ class JumpTableAnalyzer:
         self._bound_is_mask = bound_is_mask
         if jump_instruction_op_str.startswith(("dword ptr [", "qword ptr [")):
             off_jumptable = self.disassembler.getReferencedAddr(jump_instruction_op_str)
-            table_offsets = self._resolveExplicitTable(jump_instruction_address, pending, off_jumptable, jumptable_size)
+            table_offsets = self._resolveExplicitTable(
+                jump_instruction_address,
+                pending,
+                off_jumptable,
+                jumptable_size,
+                # a read without a compare on its own index runs on into the next table
+                function_start=getattr(state, "start_addr", None)
+                if not jumptable_size or self._bound_is_mask or self._bound_is_untied
+                else None,
+            )
         else:
             # 32bit cases typically load into target register directly
             if backtracked_sequence.startswith("mov"):

@@ -94,6 +94,20 @@ past roughly six lines it belongs in the PR the entry links.
   branch, 119,487 truth functions:* unexplained missed 1,340 to 0, extra 3,741 to 0, functions owning code outside
   their range 1,130 to 0, orphaned code 429 to 0. 26 Malpedia x64 PEs against their `.pdata`: recall 0.963 to
   0.9997, precision 0.956 to 0.986. *The corpus and the samples are not bundled; the mechanisms are in the PR.*
+- **(intel)** Boundaries on a wider corpus: MSVC-style x86 C++ EH funclets and frame handler stubs, unwind
+  actions that jump to a destructor, SEH scope tables in images that merge `.rdata` into `.text`, size-optimized
+  tail calls (zero-displacement jumps, constant getters behind a `ret`), gcc `.cold` parts that open on a nop
+  before a landing pad, unbounded absolute jump tables that run into the next routine's table, Zig's
+  unreachable switch prongs and debug-build panics, jumps into an incremental linking table, dead code behind a
+  noreturn call in the gap pass, and a refuted-call check that decoded one byte short of the call it looked
+  for. The noreturn walk keeps undecided callees per question, which ends an exponential walk on
+  Zig ReleaseSafe builds (300 s timeout to 6 s). *Measured on 275 binaries (the 185 above plus clang-cl PE at
+  Od/O1/O2/GS/hotpatch, Zig, Swift, D, Fortran, Free Pascal, UPX-unpacked images and Windows system DLLs
+  against public symbols), 164,811 truth functions, `9af62e4` vs this branch:* unexplained missed 2,263 to
+  194, extra 4,001 to 41, overreach 1,466 to 72, no mismatch master does not also have. 30 Malpedia x64 PEs
+  against `.pdata`: 126 to 20, 73 to 4, 190 to 10.
+- **(core)** A PE section name that is not valid UTF-8 no longer aborts the analysis: lief returns it as bytes,
+  which the `.eh_frame` lookup compared against a `str` prefix.
 
 ### Security
 
