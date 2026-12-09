@@ -73,11 +73,14 @@ past roughly six lines it belongs in the PR the entry links.
 ### Added
 
 ### Changed
-- **(core)** The new checks cost time. A call into a local function now walks the callee to decide whether it
-  returns, unless the code after the call uses the result; unwind-record checks run per branch where an image has
-  records; ARM reads literal pools and IT blocks around candidate entries. *Measured under callgrind on the gate
-  fixtures:* +2.6% instructions in total, +2.4 to +6.3% on seven fixtures, the other four within 0.6%. *Measured
-  by the Malpedia benchmark (155 files, Python 3.11, same runner):* median paired time per file +12.8%.
+- **(core)** The new checks cost analysis time. A call into a local function now walks the callee to decide
+  whether it returns, unless the code after the call uses the result; unwind-record checks run per branch where an
+  image has records; ARM reads literal pools and IT blocks around candidate entries. The analysis takes over the
+  instructions the walk decoded, and report building got cheaper (nesting depth from immediate dominators, the
+  moffs64 width read off the bytes), which pays for it outside the analysis. *Measured under callgrind on the gate
+  fixtures:* -1.0% instructions in total, all fixtures within +0.8% but pe_export (+6.3% on a tiny base).
+  *Measured by the Malpedia benchmark (155 files, Python 3.11, same runner), which times the analysis only:*
+  median paired time per file +6.7%.
 
 ### Deprecated
 

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from capstone import CS_ARCH_X86, CS_MODE_32, CS_MODE_64, Cs
 
+from smda.common.RecursiveDisassembler import _replayDecoded
 from smda.Disassembler import Disassembler
 from smda.intel.NoreturnAnalyzer import NoreturnAnalyzer
 from smda.intel.X86Backend import X86Backend
@@ -34,11 +35,12 @@ def test_replay_matches_a_fresh_decode():
             starts = [BASE + rng.randrange(len(code)) for _ in range(12)]
             for start in starts:
                 analyzer._decodeRun(capstone, start)
+            decoded = analyzer.decoded_instructions
             for start in starts:
-                replay = analyzer.decodedRun(start)
-                if replay is None:
+                first = decoded.get(start)
+                if first is None:
                     continue
-                replayed = list(replay)
+                replayed = list(_replayDecoded(decoded, first))
                 fresh = list(capstone.disasm_lite(code[start - BASE :], start))[: len(replayed)]
                 assert replayed == fresh
 
@@ -61,17 +63,17 @@ def _report():
 
 
 def test_report_is_the_same_without_the_replay(monkeypatch):
-    replayed = []
-    original = X86Backend.decodedRun
+    taken = []
+    original = X86Backend.decodedInstructions
 
-    def spy(backend, d, address):
-        run = original(backend, d, address)
-        if run is not None:
-            replayed.append(address)
-        return run
+    def spy(backend, d):
+        decoded = original(backend, d)
+        if decoded:
+            taken.append(len(decoded))
+        return decoded
 
-    monkeypatch.setattr(X86Backend, "decodedRun", spy)
+    monkeypatch.setattr(X86Backend, "decodedInstructions", spy)
     with_replay = _report()
-    assert replayed
-    monkeypatch.setattr(X86Backend, "decodedRun", lambda backend, d, address: None)
+    assert taken
+    monkeypatch.setattr(X86Backend, "decodedInstructions", lambda backend, d: None)
     assert _report() == with_replay

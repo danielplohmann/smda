@@ -42,12 +42,6 @@ _STACK_POINTERS = ("rsp, ", "esp, ")
 _FRAME_POINTERS = (", rbp", ", ebp")
 
 
-def _replay(raw, insn):
-    while insn is not None:
-        yield insn
-        insn = raw.get(insn[0] + insn[1])
-
-
 class NoreturnAnalyzer:
     """Decides whether a local function can return, by walking its code ahead of the analysis.
 
@@ -68,8 +62,9 @@ class NoreturnAnalyzer:
         # decode of each address is kept; and how many walks were cut short by the depth limit
         # or a cycle, whose undecided answer is then not final
         self._decoded = {}
-        # and each decode as capstone gave it, for the analysis to take over (decodedRun)
-        self._raw = {}
+        # and each decode as capstone gave it, for the analysis to take over: a decode of x86
+        # code depends only on the bytes and the address, so it is what a fresh window gives
+        self.decoded_instructions = {}
         self._cuts = 0
         # call target -> what a PE import thunk there means for the caller (False: no thunk)
         self.thunk_verdicts = {}
@@ -112,7 +107,7 @@ class NoreturnAnalyzer:
         Starting capstone costs more than an instruction does, and the walk mostly goes on to
         the next instruction anyway. Each is kept as (size, kind, operands)."""
         decoded = self._decoded
-        raw = self._raw
+        raw = self.decoded_instructions
         first = None
         for insn in capstone.disasm_lite(self._d._getDisasmWindowBuffer(addr, _RUN_WINDOW), addr, _RUN_COUNT):
             address, size, mnemonic, op_str = insn
@@ -134,15 +129,6 @@ class NoreturnAnalyzer:
         if first is None:
             decoded[addr] = None
         return first
-
-    def decodedRun(self, address):
-        """The instructions decoded from `address` on, as disasm_lite yields them, or None.
-
-        A decode of x86 code depends only on the bytes and the address, so what the walk took
-        apart is what a fresh window there gives, up to where the walk's decodes stop."""
-        raw = self._raw
-        insn = raw.get(address)
-        return None if insn is None else _replay(raw, insn)
 
     def _walk(self, start, depth, in_progress):
         d = self._d

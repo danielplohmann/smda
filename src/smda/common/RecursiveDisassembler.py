@@ -31,6 +31,13 @@ _REFERENCED_ADDR_RE = re.compile(r"(?P<sign>[+-])?\s*0x(?P<value>[a-fA-F0-9]+)")
 _TIMEOUT_POLL_BLOCKS = 256
 
 
+def _replayDecoded(decoded, instruction):
+    """The run of already decoded instructions from `instruction` on, as disasm_lite yields it."""
+    while instruction is not None:
+        yield instruction
+        instruction = decoded.get(instruction[0] + instruction[1])
+
+
 class RecursiveDisassembler:
     """Architecture-agnostic recursive CFG-recovery engine.
 
@@ -405,7 +412,8 @@ class RecursiveDisassembler:
         open_windows = {} if self.backend.resumes_decode_windows else None
         window_guard = self.backend.decodeWindowGuard(self)
         lite_capstone = self._lite_capstone if self._lite_capstone is not None else self.capstone
-        decoded_run = self.backend.decodedRun
+        decoded_instructions = self.backend.decodedInstructions
+        decoded = None
         while state.hasUnprocessedBlocks():
             blocks_processed += 1
             if blocks_processed % _TIMEOUT_POLL_BLOCKS == 0 and self._analysisTimeoutTripped():
@@ -425,7 +433,11 @@ class RecursiveDisassembler:
             # a guarded decoder is told when a block outruns the window it took over
             continues_guarded = cache is not None and window_guard is not None
             if cache is None:
-                cache = decoded_run(self, state.block_start)
+                if decoded is None:
+                    decoded = decoded_instructions(self)
+                first_decoded = decoded.get(state.block_start) if decoded is not None else None
+                if first_decoded is not None:
+                    cache = _replayDecoded(decoded, first_decoded)
             if cache is None:
                 cache = iter(
                     lite_capstone.disasm_lite(
