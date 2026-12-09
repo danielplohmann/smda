@@ -2,6 +2,7 @@ import types
 import unittest
 
 from smda.common.FunctionCandidateManager import FunctionCandidateManager
+from smda.Disassembler import Disassembler
 from smda.intel.FunctionCandidateManager import FunctionCandidateManager as IntelFunctionCandidateManager
 from smda.intel.X86Backend import X86Backend
 from smda.SmdaConfig import SmdaConfig
@@ -81,6 +82,17 @@ class SeedAddressTakenCodeTest(unittest.TestCase):
     def test_target_in_another_section_is_data(self):
         # Go marks .rdata executable; the type descriptors its code takes the address of live there
         self.assertEqual(self._seed(0x140012000), [])
+
+
+class AnalysisReleaseTest(unittest.TestCase):
+    def test_noreturn_walk_state_is_dropped_after_the_analysis(self):
+        # main calls a routine that loops forever, so the walk runs; its decode cache points
+        # back at the disassembler and would tie the finished analysis into a cycle
+        code = bytes.fromhex("e805000000c3cccccccc" + "ebfe")
+        disassembler = Disassembler(SmdaConfig())
+        report = disassembler.disassembleBuffer(code, 0x1000, 32)
+        self.assertGreaterEqual(report.num_functions, 1)
+        self.assertNotIn("_x86_noreturn_analyzer", vars(disassembler.disassembler.fc_manager))
 
 
 if __name__ == "__main__":

@@ -295,6 +295,8 @@ if len(_INS_KIND) != sum(len(table) for table, _ in _KIND_TABLES):
 
 
 _UNSETTLED = object()
+# a function no unwind record or declared routine start can end early
+_UNWATCHED = (None, frozenset())
 
 
 # the filler encodings by their first byte, longest first: the first one a window starts
@@ -1480,6 +1482,20 @@ class X86Backend(ArchBackend):
         return tuple(blocks)
 
     @staticmethod
+    def _declaredWatch(fcm, start_addr):
+        """What `_endsAtDeclaredBoundary` can act on for one function, so that the instructions
+        it cannot act on are passed over without a call: the end of the function's own primary
+        RUNTIME_FUNCTION and the declared routine starts."""
+        if not fcm.has_declared_layout:
+            return _UNWATCHED
+        own_extent = fcm.primaryExceptionExtent(start_addr) if fcm._pdata_ranges else None
+        own_end = own_extent[1] if own_extent is not None else None
+        declared = fcm.declaredRoutineStartSet()
+        if own_end is None and not declared:
+            return _UNWATCHED
+        return own_end, declared
+
+    @staticmethod
     def _endsAtDeclaredBoundary(
         d, state, i_address, i_size, i_mnemonic, previous_address, previous_mnemonic, start_addr
     ):
@@ -1595,14 +1611,18 @@ class X86Backend(ArchBackend):
             state.endBlock()
             state.setSanelyEnding(True)
             return True
-        if (
-            d.fc_manager.has_declared_layout
-            and i_address != start_addr
-            and self._endsAtDeclaredBoundary(
+        watch = state.declared_watch
+        if watch is None:
+            watch = state.declared_watch = self._declaredWatch(d.fc_manager, start_addr)
+        if watch is not _UNWATCHED and i_address != start_addr:
+            own_end, declared = watch
+            if (
+                (own_end is not None and previous_address is not None and i_address <= own_end < i_address + i_size)
+                or (declared and (i_address in declared or i_address + i_size in declared))
+            ) and self._endsAtDeclaredBoundary(
                 d, state, i_address, i_size, i_mnemonic, previous_address, previous_mnemonic, start_addr
-            )
-        ):
-            return True
+            ):
+                return True
         i_kind = _INS_KIND.get(i_mnemonic_noprefix)
         # the engine calls this for every decoded instruction, so the operand is screened for a
         # bracket here rather than paying a call to find out there is nothing to record

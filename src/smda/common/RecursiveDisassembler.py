@@ -700,6 +700,9 @@ class RecursiveDisassembler:
         self._cb_analysis_timeout = None
         if self.fc_manager is not None:
             self.fc_manager._cb_analysis_timeout = None
+            # the x86 noreturn analyzer points back here and keeps the decode of every address
+            # it walked, which the collector would otherwise walk after every file
+            self.fc_manager.__dict__.pop("_x86_noreturn_analyzer", None)
         self.indcall_analyzer = None
         self.jumptable_analyzer = None
 

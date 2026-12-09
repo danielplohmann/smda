@@ -43,6 +43,8 @@ class FunctionAnalysisState:
     def __init__(self, start_addr, disassembly):
         self.start_addr = start_addr
         self.disassembly = disassembly
+        # (declared routine starts, end of the own unwind record), set by the x86 backend
+        self.declared_watch = None
         self.block_queue = [start_addr]
         self._queued_blocks = {start_addr}
         self.current_block = []
