@@ -104,11 +104,13 @@ def _read_lsda_value(data, pos, end, encoding, pointer_size):
 
 
 class _CieInfo:
-    __slots__ = ("fde_encoding", "supported", "lsda_encoding")
+    __slots__ = ("fde_encoding", "supported", "lsda_encoding", "augmented")
 
-    def __init__(self, fde_encoding, supported, lsda_encoding=DW_EH_PE_omit):
+    def __init__(self, fde_encoding, supported, lsda_encoding=DW_EH_PE_omit, augmented=False):
         self.fde_encoding = fde_encoding
         self.supported = supported
+        #: whether every FDE using this CIE carries an augmentation data block ('z')
+        self.augmented = augmented
         #: DW_EH_PE_omit unless the augmentation carries 'L', in which case every FDE using
         #: this CIE opens its augmentation data with a pointer to its own LSDA
         self.lsda_encoding = lsda_encoding
@@ -177,7 +179,7 @@ def _parse_cie(data, pos, end, pointer_size):
     if (fde_encoding & 0x70) not in (0x00, DW_EH_PE_pcrel):
         # datarel/textrel/funcrel/aligned application modes are not supported
         return unsupported
-    return _CieInfo(fde_encoding, True, lsda_encoding)
+    return _CieInfo(fde_encoding, True, lsda_encoding, augmentation.startswith("z"))
 
 
 def _walkEhFrameFdes(data, pointer_size, max_records):
@@ -245,6 +247,46 @@ def decodeEhFrameFdeRanges(data, section_va, pointer_size=8, max_records=MAX_REC
         if initial_location >= 0 and address_range >= 0:
             ranges.append((initial_location, address_range))
     return ranges
+
+
+#: call frame instructions that end the first row of an FDE's table: every advance_loc form
+_CFA_ADVANCE_OPCODES = frozenset((0x02, 0x03, 0x04))
+#: DW_CFA_nop, the only instruction that leaves the row as the CIE set it up
+_CFA_NOP = 0x00
+
+
+def decodeEhFrameFragmentStarts(data, section_va, pointer_size=8, max_records=MAX_RECORDS):
+    """The FDE starts whose first row is not a function's entry state.
+
+    At a function's entry the CIE's initial instructions describe the frame completely, so an
+    FDE for a whole function opens with an advance_loc (or nothing at all) before its first
+    frame change. gcc gives each block it moves out of line (a `.cold` part) an FDE of its own,
+    and that one has to open by restating the frame its parent had built by then - a CFA
+    offset, saved registers - before any advance. Those starts are pieces of another routine.
+    """
+    starts = set()
+    for cie, pos, record_end in _walkEhFrameFdes(data, pointer_size, max_records):
+        field_pos = pos
+        initial_location, pos = _read_encoded_value(data, pos, record_end, cie.fde_encoding, pointer_size)
+        address_range, pos = _read_encoded_value(data, pos, record_end, cie.fde_encoding & 0x0F, pointer_size)
+        if initial_location is None or address_range is None:
+            continue
+        if (cie.fde_encoding & 0x70) == DW_EH_PE_pcrel:
+            initial_location += section_va + field_pos
+        if cie.augmented:
+            aug_length, pos = _read_uleb128(data, pos, record_end)
+            if aug_length is None:
+                continue
+            pos += aug_length
+        while pos < record_end and data[pos] == _CFA_NOP:
+            pos += 1
+        if pos >= record_end:
+            continue
+        opcode = data[pos]
+        if opcode & 0xC0 == 0x40 or opcode in _CFA_ADVANCE_OPCODES:
+            continue
+        starts.add(initial_location)
+    return starts
 
 
 #: an LSDA header plus its call-site table; larger than any single one gcc emits, and the
@@ -361,6 +403,15 @@ def _decodeLsdaLandingPads(data, lsda_va, function_start, pointer_size, budget=N
         if landing_pad:
             pads.add(landing_pad_start + landing_pad)
     return pads
+
+
+def decodeExtabLandingPads(data, lsda_va, function_start):
+    """Landing pads an EHABI .ARM.extab LSDA declares, as a set (empty when it doesn't decode).
+
+    The Thumb bit is cleared: a pad's address names the instruction, the bit only the mode.
+    """
+    pads = _decodeLsdaLandingPads(data, lsda_va, function_start, 4)
+    return {pad & ~1 for pad in pads} if pads else set()
 
 
 def decodeEhFrameLandingPads(
@@ -541,3 +592,85 @@ def decodeEhFrameHdrStarts(disassembly, pointer_size=8, max_entries=MAX_HDR_ENTR
             starts.add(hdr_address + location)
         return starts
     return set()
+
+
+#: entries one `__unwind_info` index, second-level page or LSDA array may hold before the
+#: decode gives up: a real table is far smaller, garbage reads as huge counts
+MAX_COMPACT_UNWIND_ENTRIES = 1 << 20
+
+
+def decodeCompactUnwind(data, text_base):
+    """(function starts, [(function start, LSDA address)]) from a Mach-O `__unwind_info` section.
+
+    `text_base` is the `__TEXT` segment's address, which every offset in the section is
+    relative to. Malformed input yields what decoded before the fault, never an exception.
+    """
+    starts = set()
+    lsdas = []
+    total = len(data)
+    if total < 28:
+        return starts, lsdas
+
+    def word(pos):
+        return int.from_bytes(data[pos : pos + 4], "little") if pos >= 0 and pos + 4 <= total else None
+
+    if word(0) != 1:
+        return starts, lsdas
+    index_offset, index_count = word(20), word(24)
+    if not index_count or index_count > MAX_COMPACT_UNWIND_ENTRIES or index_offset + 12 * index_count > total:
+        return starts, lsdas
+    index = [
+        (word(index_offset + 12 * i), word(index_offset + 12 * i + 4), word(index_offset + 12 * i + 8))
+        for i in range(index_count)
+    ]
+    seen_pages = set()
+    budget = MAX_COMPACT_UNWIND_ENTRIES
+    for position, (function_offset, page_offset, _lsda_offset) in enumerate(index):
+        if position == index_count - 1 or not page_offset or page_offset in seen_pages or budget <= 0:
+            # the last entry is a sentinel that only marks where the code ends; a page named
+            # twice, or more entries than any table holds, is a crafted table
+            continue
+        seen_pages.add(page_offset)
+        kind = word(page_offset)
+        if kind == 2:  # regular page: (function offset, encoding) pairs
+            entry_offset = int.from_bytes(data[page_offset + 4 : page_offset + 6], "little")
+            count = min(int.from_bytes(data[page_offset + 6 : page_offset + 8], "little"), budget)
+            budget -= count
+            for entry in range(count):
+                value = word(page_offset + entry_offset + 8 * entry)
+                if value is None:
+                    break
+                starts.add(text_base + value)
+        elif kind == 3:  # compressed page: 24-bit offsets from the index entry's function
+            entry_offset = int.from_bytes(data[page_offset + 4 : page_offset + 6], "little")
+            count = min(int.from_bytes(data[page_offset + 6 : page_offset + 8], "little"), budget)
+            budget -= count
+            for entry in range(count):
+                value = word(page_offset + entry_offset + 4 * entry)
+                if value is None:
+                    break
+                starts.add(text_base + function_offset + (value & 0xFFFFFF))
+    lsda_start, lsda_end = index[0][2], index[-1][2]
+    if lsda_start and lsda_start <= lsda_end <= total and (lsda_end - lsda_start) // 8 <= MAX_COMPACT_UNWIND_ENTRIES:
+        for pos in range(lsda_start, lsda_end - 7, 8):
+            lsdas.append((text_base + word(pos), text_base + word(pos + 4)))
+    return starts, lsdas
+
+
+def decodeCompactUnwindLandingPads(lsdas, read_va, pointer_size=8, max_lsda_size=0x10000, budget=None):
+    """Landing pads the LSDAs a compact unwind table names declare.
+
+    `budget` is a one-item list of work left; pass the same list to calls over one table."""
+    pads = set()
+    if budget is None:
+        budget = [max_lsda_size * 16]
+    for function_start, lsda_va in lsdas:
+        if budget[0] <= 0:
+            break
+        data = read_va(lsda_va, max_lsda_size)
+        if not data:
+            continue
+        declared = _decodeLsdaLandingPads(data, lsda_va, function_start, pointer_size, budget)
+        if declared:
+            pads.update(declared)
+    return pads

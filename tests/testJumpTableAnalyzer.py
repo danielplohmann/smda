@@ -1086,16 +1086,16 @@ class RegisterBaseTableRecoveryTest(unittest.TestCase):
 
     def test_the_harness_recovers_the_dispatching_function_with_no_table_at_all(self):
         """Positive control: the same image with the table left as zeros still recovers the
-        function the prologue seeds, on either side of the change - so a single recovered
-        function above is the dispatch being resolved and not the harness finding one
-        function whatever the image holds. It also shows what the unresolved dispatch costs:
-        the case bodies become functions of their own."""
-        offsets = [
-            function.offset for function in self._report(through_a_register=True, populated=False).getFunctions()
-        ]
+        function the prologue seeds, on either side of the change - so the case blocks found
+        above come from the dispatch being resolved and not from the harness. Unresolved, no
+        case body is a block of the function (the gap scan leaves them as unreferenced code
+        inside its extent)."""
+        report = self._report(through_a_register=True, populated=False)
+        offsets = [function.offset for function in report.getFunctions()]
 
         self.assertIn(self.FUNCTION, offsets)
-        self.assertEqual(sorted(offsets), [self.FUNCTION] + self._case_targets)
+        function = next(f for f in report.getFunctions() if f.offset == self.FUNCTION)
+        self.assertFalse(set(self._case_targets) & {block.offset for block in function.getBlocks()})
 
 
 class AdjacentTableBoundTest(unittest.TestCase):

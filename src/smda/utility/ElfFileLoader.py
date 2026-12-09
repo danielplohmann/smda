@@ -463,6 +463,42 @@ class ElfFileLoader:
         ]
 
     @staticmethod
+    def getRelativeRelocationTargets(parsed, base_addr):
+        """Map each pointer slot a RELATIVE relocation fills to the address it is filled with."""
+        if not isinstance(parsed, lief.ELF.Binary):
+            return {}
+        delta = base_addr - parsed.imagebase
+        targets = {}
+        try:
+            for relocation in parsed.dynamic_relocations:
+                if relocation.type == lief.ELF.Relocation.TYPE.X86_64_RELATIVE:
+                    targets[relocation.address + delta] = relocation.addend + delta
+                elif relocation.type == lief.ELF.Relocation.TYPE.X86_RELATIVE:
+                    # REL form: the addend is the word already stored in the slot
+                    stored = bytes(parsed.get_content_from_virtual_address(relocation.address, 4))
+                    if len(stored) == 4:
+                        targets[relocation.address + delta] = int.from_bytes(stored, "little") + delta
+        except Exception:
+            return targets
+        return targets
+
+    @staticmethod
+    def getInitFiniEntries(parsed, base_addr):
+        """The code addresses DT_INIT and DT_FINI name: run by the loader, called by nothing."""
+        if not isinstance(parsed, lief.ELF.Binary):
+            return set()
+        delta = base_addr - parsed.imagebase
+        entries = set()
+        try:
+            for tag in (lief.ELF.DynamicEntry.TAG.INIT, lief.ELF.DynamicEntry.TAG.FINI):
+                entry = parsed.get(tag)
+                if entry is not None and entry.value:
+                    entries.add(entry.value + delta)
+        except Exception:
+            return entries
+        return entries
+
+    @staticmethod
     def unmapImage(image, parsed):
         """Rebuild the file layout of an ELF image whose PT_LOAD segments sit at their p_vaddr.
 

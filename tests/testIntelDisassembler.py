@@ -23,9 +23,20 @@ class _RecordingCandidateManager(FunctionCandidateManager):
 
     def __init__(self, binary_info, bitness, candidate_addrs=None):
         self.bitness = bitness
-        self.disassembly = SimpleNamespace(binary_info=binary_info)
+
+        def _get_bytes(addr, size):
+            offset = addr - binary_info.base_addr
+            return binary_info.binary[offset : offset + size] if offset >= 0 else None
+
+        self.disassembly = SimpleNamespace(binary_info=binary_info, getBytes=_get_bytes)
         self.candidates = set(candidate_addrs or [])
         self.added_candidates = []
+        # no exception directory and no .eh_frame: the record-based rules stay inert
+        self._pdata_ranges = []
+        self._pdata_range_starts = None
+        self.config = SmdaConfig()
+        if not hasattr(binary_info, "getLiefBinary"):
+            binary_info.getLiefBinary = lambda: None
 
     def addCandidate(self, addr, is_gap=False, reference_source=None):
         self.added_candidates.append(addr)
@@ -1215,7 +1226,10 @@ class TestIntelDisassembler(unittest.TestCase):
     def _analyze(self, backend, mnemonic, op_str, preceding_ins, bitness=64):
         state = FunctionAnalysisState(0x1000, SimpleNamespace())
         state.current_block = preceding_ins
-        d = SimpleNamespace(disassembly=SimpleNamespace(binary_info=SimpleNamespace(bitness=bitness)))
+        d = SimpleNamespace(
+            disassembly=SimpleNamespace(binary_info=SimpleNamespace(bitness=bitness)),
+            fc_manager=SimpleNamespace(has_declared_layout=False),
+        )
         i = self._ins(mnemonic, op_str, address=0x1010, size=2)
         backend.analyzeInstruction(d, i, state, previous_instruction=None, start_addr=0x1000)
         return state
@@ -1300,7 +1314,7 @@ class TestIntelDisassembler(unittest.TestCase):
         previous_mnemonic="call",
         padding_fills_line=True,
     ):
-        # lays out: call rel32 @ call_addr; effective-NOP padding ("mov eax, eax" x5,
+        # lays out: call rel32 @ call_addr; effective-NOP padding ("66 90" x5,
         # then a 1-byte "nop") up to the next 16-byte boundary (align_addr); tail_bytes
         # at align_addr. The padding must use a real-mnemonic effective NOP (not
         # int3/hlt) -- an int3 first byte would instead match analyzeInstruction()'s
@@ -1320,7 +1334,9 @@ class TestIntelDisassembler(unittest.TestCase):
         pad_len = align_addr - pad_start
         rel_pad = pad_start - base_addr
         if previous_mnemonic == "call":
-            padding = b"\x8b\xc0" * ((pad_len - 1) // 2) + b"\x90" * (pad_len - 2 * ((pad_len - 1) // 2))
+            # `66 90` rather than `mov eax, eax`: on x64 the latter zero-extends the return value,
+            # which compilers emit after a call as real code
+            padding = b"\x66\x90" * ((pad_len - 1) // 2) + b"\x90" * (pad_len - 2 * ((pad_len - 1) // 2))
         elif padding_fills_line:
             # a real GAP_SEQUENCES run: only these reach the cut when no call precedes it
             padding = b"\x90" * pad_len
@@ -1351,9 +1367,7 @@ class TestIntelDisassembler(unittest.TestCase):
         )
         state = FunctionAnalysisState(call_addr, SimpleNamespace())
         previous_instruction = (call_addr, 5, previous_mnemonic, "0x407000")
-        current_instruction = (
-            (pad_start, 2, "mov", "eax, eax") if previous_mnemonic == "call" else (pad_start, 1, "nop", "")
-        )
+        current_instruction = (pad_start, 2, "nop", "") if previous_mnemonic == "call" else (pad_start, 1, "nop", "")
 
         backend = X86Backend()
         result = backend.analyzeInstruction(

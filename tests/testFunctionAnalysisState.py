@@ -490,7 +490,8 @@ class GapConstructionTestSuite(unittest.TestCase):
                     else []
                 )
                 if covered and 0x1000 < max(covered) < 0x2000:
-                    area_gaps.append([max(covered), 0x2000, 0x2000 - max(covered)])
+                    # behind the last code byte, not on it: a gap opening on code ends the scan
+                    area_gaps.append([max(covered) + 1, 0x2000, 0x2000 - max(covered) - 1])
                 self.assertEqual(manager.function_gaps, sorted(area_gaps + walked(covered)))
 
     def test_overlapping_code_areas_extend_the_merged_end(self):

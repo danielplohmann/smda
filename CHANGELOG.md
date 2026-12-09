@@ -73,16 +73,29 @@ past roughly six lines it belongs in the PR the entry links.
 ### Added
 
 ### Changed
+- **(core)** The new checks cost time. A call into a local function now walks the callee to decide whether it
+  returns, unless the code after the call uses the result; unwind-record checks run per branch where an image has
+  records; ARM reads literal pools and IT blocks around candidate entries. *Measured under callgrind on the gate
+  fixtures:* +3.2% instructions in total, +2.3 to +6.6% on seven fixtures, the other four within 1%. Cost: that.
 
 ### Deprecated
 
 ### Removed
 
 ### Fixed
+- **(core)** Function starts and extents now match symbol, unwind and debug-info tables on every architecture and
+  format in a 185-binary corpus built for it (zlib, lua, lz4, C++, Rust, Go; gcc, clang, mingw, MSVC with PDBs;
+  x86, x64, ARM, Thumb, Thumb-1, AArch64; ELF, PE, Mach-O). Where a mismatch remains it is one the tables cannot
+  see (linker import thunks, Go callback tables, cold parts) and is listed as such. *Measured on `9af62e4` vs this
+  branch, 119,487 truth functions:* unexplained missed 1,340 to 0, extra 3,741 to 0, functions owning code outside
+  their range 1,130 to 0, orphaned code 429 to 0. 26 Malpedia x64 PEs against their `.pdata`: recall 0.963 to
+  0.9997, precision 0.956 to 0.986. *The corpus and the samples are not bundled; the mechanisms are in the PR.*
 
 ### Security
 
 ### Compatibility
+- Recovery output moves on most binaries: functions start, end and split where the image's tables say they do.
+  The Malpedia benchmark diff is expected to be non-empty for that reason. No compatibility constant moved.
 
 ## [v5.1.1] - 2026-12-08
 

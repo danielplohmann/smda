@@ -172,7 +172,10 @@ class EhFrameDecoderTestSuite(unittest.TestCase):
         self.assertEqual(len(decodeEhFrameFdeRanges(stream, SECTION_VA)), 8)
 
     def test_intel_manager_yields_nothing_while_the_sources_are_off(self):
-        self.assertEqual(tuple(IntelFunctionCandidateManager(SmdaConfig()).locateDeferredCandidates()), ())
+        config = SmdaConfig()
+        config.USE_ELF_EH_FRAME_CANDIDATES = False
+        config.USE_MACHO_FUNCTION_STARTS = False
+        self.assertEqual(tuple(IntelFunctionCandidateManager(config).locateDeferredCandidates()), ())
 
     def test_the_shared_base_contributes_no_deferred_source(self):
         """The base class documents itself as having no deferred sources, so a backend that
@@ -266,9 +269,9 @@ class EhFrameDeferredOrderingTestSuite(unittest.TestCase):
 
 
 class EhFrameFixtureTestSuite(unittest.TestCase):
-    """Real-fixture behavior: default off is covered by the 278-function
-    assertions in testAArch64Disassembler; opting in must add exactly the one
-    unclaimed wrapper (0x411f50) and change nothing else."""
+    """Real-fixture behavior: the source is on by default, and on this fixture it recovers
+    the unclaimed wrapper (0x411f50) and the two other FDE starts the primary pass leaves
+    (0x40caec, 0x411f70); see the 279-function assertions in testAArch64Disassembler."""
 
     def test_opt_in_recovers_unclaimed_wrapper(self):
         config = SmdaConfig()
@@ -276,7 +279,7 @@ class EhFrameFixtureTestSuite(unittest.TestCase):
         config.USE_ELF_EH_FRAME_CANDIDATES = True
         report = Disassembler(config).disassembleUnmappedBuffer(_load_xored_fixture(AARCH64_STATIC_FIXTURE))
         self.assertEqual(report.status, "ok")
-        self.assertEqual(report.num_functions, 277)
+        self.assertEqual(report.num_functions, 279)
         self.assertIn(0x411F50, {function.offset for function in report.getFunctions()})
 
 

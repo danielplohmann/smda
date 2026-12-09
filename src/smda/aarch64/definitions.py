@@ -331,6 +331,9 @@ def is_exception_record_entry(word):
     """
     if is_function_prologue(word):
         return True
+    # sub sp, sp, #imm: MSVC opens a small frame by allocating it before the stores
+    if (word & _SUB_SP_ANY_SHIFT_MASK) == SUB_SP_IMM_VALUE:
+        return True
     # br xN: single-instruction dispatch/import thunk
     if (word & BR_MASK) == BR_VALUE:
         return True

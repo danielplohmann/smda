@@ -21,6 +21,13 @@ class TailcallAnalyzer:
     def addJump(self, source, destination):
         self.__tmp_jumps[source].append(destination)
 
+    def dropJump(self, source, destination):
+        """Forget a jump booked for the function being analysed: one that enters another
+        routine's body, which is not a call into a new function."""
+        destinations = self.__tmp_jumps.get(source)
+        if destinations and destination in destinations:
+            destinations.remove(destination)
+
     def finalizeFunction(self, function_state):
         for source, destinations in self.__tmp_jumps.items():
             self.__jumps[source].update(destinations)

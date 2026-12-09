@@ -54,6 +54,23 @@ _LITERAL_LOAD_SIZES = {
 _VLDR_SIZES = {"h": 2, "s": 4, "d": 8}
 
 
+def _decodeLazily(engine, code, address, first=16):
+    """`engine.disasm_lite(code, address)`, for a reader that mostly stops early.
+
+    capstone decodes the whole buffer before handing out the first instruction, so the first
+    `first` are decoded on their own; the rest come from a second, full decode, which keeps
+    IT state and every other decoding context exactly as one pass over the buffer has it."""
+    decoded = 0
+    for item in engine.disasm_lite(code, address, first):
+        decoded += 1
+        yield item
+    if decoded < first:
+        return
+    for index, item in enumerate(engine.disasm_lite(code, address)):
+        if index >= first:
+            yield item
+
+
 class ArmCapstone:
     """One capstone handle per instruction set, switched per function by the disassembler.
 
@@ -312,6 +329,74 @@ class ArmBackend(ArchBackend):
         data = cls._bytesAt(d, addr, 2)
         return None if data is None else int.from_bytes(data, "little")
 
+    def _alignsPoolBehind(self, d, address):
+        """Whether a T32 nop at `address` pads up to a literal pool behind a call that does not
+        return: the word behind the nop is zero (a VFP constant wants 8-byte alignment) or a
+        pc-relative load ahead of it reads that word."""
+        head = self._bytesAt(d, address, 4)
+        if not head:
+            return False
+        if head[:2] == b"\x00\xbf":
+            pool = address + 2
+        elif head == b"\xaf\xf3\x00\x80":
+            pool = address + 4
+        else:
+            return False
+        if self._bytesAt(d, pool, 4) == b"\x00\x00\x00\x00":
+            return True
+        return bool(d.fc_manager._literalTargets(pool, pool + 4, True))
+
+    _POOL_CALLEE_RUN = 12
+
+    def _calleeEndsInPool(self, d, target, thumb):
+        """Whether the callee runs straight, with no branch or return, into a call that its own
+        literal pool follows: the compiler knew that call does not return, so neither does
+        the callee (Lua's luaM_toobig: load a message, push, call luaG_runerror, pool)."""
+        # kept with the candidate manager, which lives as long as one analysis
+        pool_callees = d.fc_manager.__dict__.setdefault("_pool_callees", {})
+        cached = pool_callees.get(target)
+        if cached is not None:
+            return cached
+        result = False
+        data = self._bytesAt(d, target, 4 * self._POOL_CALLEE_RUN)
+        literals = set()
+        pc_bias = 4 if thumb else 8
+        for count, (address, size, mnemonic, op_str) in enumerate(
+            d.fc_manager._hoistDecoder(thumb).disasm_lite(bytes(data or b""), target)
+        ):
+            if count >= self._POOL_CALLEE_RUN:
+                break
+            base, condition, _ = split_mnemonic(mnemonic)
+            match = _PC_LITERAL.search(op_str)
+            if match and base.startswith(("ldr", "vldr")):
+                literals.add(((address + pc_bias) & ~3) + int(match.group(1) or "0", 0))
+            if base in ("bl", "blx") and condition in (None, "al"):
+                end = address + size
+                if thumb and self._bytesAt(d, end, 2) == b"\x00\xbf":
+                    end += 2
+                result = end in literals
+                break
+            if (
+                base in BRANCH_BASES
+                or base in ("bx", "cbz", "cbnz", "tbb", "tbh", "it", "svc", "udf", "bkpt")
+                or base.startswith("it")
+                or (condition not in (None, "al"))
+                or "pc" in op_str.split(",")[0]
+                or (base in ("pop", "ldm", "ldmia") and "pc" in op_str)
+            ):
+                break
+        pool_callees[target] = result
+        return result
+
+    @staticmethod
+    def _opensUnconditionally(d, start_addr):
+        """Whether the word at an A32 start runs unconditionally. Code opens that way; a
+        constant such as `0x00000254` decodes as a conditional `andeq` instead."""
+        if d.capstone.is_thumb:
+            return True
+        raw = d.disassembly.getBytes(start_addr, 4)
+        return bool(raw) and len(raw) == 4 and raw[3] >> 4 >= 0xE
+
     @staticmethod
     def _cutFunctionBeforeInstruction(state, previous_address, current_address):
         state.removeCodeRef(previous_address, current_address)
@@ -376,7 +461,10 @@ class ArmBackend(ArchBackend):
                     value = (value << 16) | low
                     pending[destination] = value
                     if not self._followedByPcAdd(d, i_address + instruction[1], destination, thumb):
-                        self._recordValue(d, state, i_address, value)
+                        # a position-independent ELF cannot hold an absolute address in its code
+                        # (no text relocations): there the pair builds a number (lz4's 150000)
+                        allow_code = not d.disassembly.binary_info.isPositionIndependentElf()
+                        self._recordValue(d, state, i_address, value, allow_code=allow_code)
                 return
             if base == "movw":
                 state.arm_movw[destination] = value
@@ -450,6 +538,14 @@ class ArmBackend(ArchBackend):
             state.call_register_ins.append(i_address)
             return
         target_thumb = thumb if base == "bl" else not thumb
+        if thumb and base == "bl" and self._isFarJumpTarget(d, state, target):
+            # Thumb-1 has no long unconditional branch, so clang reaches a block more than 2 KB
+            # away with `bl` in any function that saved lr: a jump that clobbers lr, not a call
+            state.addBlockToQueue(target)
+            state.addCodeRef(i_address, target, by_jump=True)
+            state.setNextInstructionReachable(False)
+            state.setBlockEndingInstruction(True)
+            return False
         slot = self._resolvePltSlot(d, target)
         if slot is not None:
             resolved = d._handleApiTarget(i_address, slot, slot, slot=slot)
@@ -470,6 +566,62 @@ class ArmBackend(ArchBackend):
                 state.setBlockEndingInstruction(True)
         return False
 
+    _FAR_JUMP_WALK = 512
+
+    def _isFarJumpTarget(self, d, state, target, depth=0):
+        """Whether a Thumb `bl` lands in the caller's own frame rather than on an entry.
+
+        The code there is read straight on. Undoing a frame it never built ("add sp, #92",
+        "pop {r4-r7, pc}" with no push or "sub sp" first) or jumping back into the code already
+        decoded for this function says it runs in this function's frame. A push, a sub sp, or
+        a return through lr says it is an entry of its own, and anything unclear counts as one.
+        """
+        if not state.start_addr < target or target in d.disassembly.functions:
+            return False
+        if target in state.instruction_start_bytes:
+            # a call into a block this function has already decoded as its own
+            return True
+        engine = d.capstone.thumb
+        cursor = target
+        visited = set()
+        steps = 0
+        while steps < self._FAR_JUMP_WALK and cursor not in visited:
+            visited.add(cursor)
+            code = self._bytesAt(d, cursor, 2 * self._FAR_JUMP_WALK + 2)
+            if not code:
+                return False
+            followed = None
+            for _address, _size, mnemonic, op_str in _decodeLazily(engine, code, cursor):
+                steps += 1
+                if steps > self._FAR_JUMP_WALK:
+                    return False
+                base, condition, _ = split_mnemonic(mnemonic)
+                if base == "push" or (base == "sub" and op_str.startswith("sp")):
+                    return False
+                if base == "bx" or (base == "mov" and op_str.startswith("pc")):
+                    return False
+                if base == "pop" or (base == "add" and op_str.startswith("sp, ")):
+                    return True
+                if base in ("ldm", "ldmia") and "pc" in op_str:
+                    return False
+                if base == "bl" and depth < 2:
+                    # -Os shares one epilogue between paths and reaches it with `bl` as well
+                    callee = self._immediateTarget(op_str)
+                    if callee is not None and self._isFarJumpTarget(d, state, callee, depth + 1):
+                        return True
+                if base == "b" and condition in (None, "al"):
+                    destination = self._immediateTarget(op_str)
+                    if destination is None:
+                        return False
+                    if destination in state.instruction_start_bytes:
+                        return True
+                    followed = destination
+                    break
+            if followed is None:
+                return False
+            cursor = followed
+        return False
+
     def _analyzeCondBranch(self, d, instruction, state, target):
         i_address, i_size, _i_mnemonic, _i_op_str = instruction
         state.addBlockToQueue(i_address + i_size)
@@ -479,6 +631,18 @@ class ArmBackend(ArchBackend):
         elif target != state.start_addr and target in d.fc_manager.getDeclaredFunctionStarts():
             # a conditional tailcall into an entry a symbol or unwind record states
             d.fc_manager.noteMode(target, d.capstone.is_thumb)
+            state.setSanelyEnding(True)
+        elif d.capstone.is_thumb and d.fc_manager.isPredicatedByIt(i_address):
+            # a branch an IT block predicates: compilers branch within a function with the
+            # conditional encoding and predicate only the tailcall to another one this way
+            d.fc_manager.addTailcallCandidate(target, True)
+            state.setSanelyEnding(True)
+        elif target < state.start_addr and d.fc_manager.continuesCodeBefore(target, d.capstone.is_thumb):
+            # back past the own entry into code that runs on from the instructions ahead of it:
+            # the body of another function, as libgcc's `__floatdidf` joins `__adddf3`
+            state.setSanelyEnding(True)
+        elif d.fc_manager.isSharedExit(i_address, target):
+            # the check ahead of a hoisted push branching back into the function before
             state.setSanelyEnding(True)
         else:
             state.addBlockToQueue(target)
@@ -664,28 +828,46 @@ class ArmBackend(ArchBackend):
 
         self._recordDataRefs(d, instruction, state, base, thumb)
 
-        if (
-            previous_instruction is not None
-            and i_address != state.start_addr
-            and i_address in d.fc_manager.getDeclaredFunctionStarts()
-            and i_address not in d.disassembly.code_map
-        ):
-            # the code runs into an entry a symbol or unwind record states, not decoded yet:
-            # that is another function, which this one reaches by falling through
-            if d.config.RESOLVE_TAILCALLS:
-                d.fc_manager.addTailcallCandidate(i_address, thumb)
-            self._cutFunctionBeforeInstruction(state, previous_instruction[0], i_address)
-            return True
+        if previous_instruction is not None and i_address != state.start_addr:
+            if i_address in d.fc_manager.getDeclaredFunctionStarts() and i_address not in d.disassembly.code_map:
+                # the code runs into an entry a symbol or unwind record states, not decoded yet:
+                # that is another function, which this one reaches by falling through
+                if d.config.RESOLVE_TAILCALLS:
+                    d.fc_manager.addTailcallCandidate(i_address, thumb)
+                self._cutFunctionBeforeInstruction(state, previous_instruction[0], i_address)
+                return True
 
-        if (
-            previous_instruction is not None
-            and i_address != state.start_addr
-            and self._entersOtherInstructionSet(d, i_address, i_size, thumb)
-        ):
-            # a start a decoded call or the image puts in the other instruction set begins here:
-            # no function changes its instruction set without a branch, so this one has ended
-            self._cutFunctionBeforeInstruction(state, previous_instruction[0], i_address)
-            return True
+            if (
+                i_address in d.disassembly.functions
+                and previous_instruction[0] + previous_instruction[1] == i_address
+                and d.fc_manager.isThumb(i_address) == d.capstone.is_thumb
+                and self._opensUnconditionally(d, state.start_addr)
+            ):
+                # running into the entry of a function already recovered: a second entry point
+                # ahead of it, as libgcc's `__aeabi_dsub` (`eor` the sign, then `__adddf3`). One
+                # read in the other instruction set is a misread this decoding replaces.
+                self._cutFunctionBeforeInstruction(state, previous_instruction[0], i_address)
+                return True
+
+            if self._entersOtherInstructionSet(d, i_address, i_size, thumb):
+                # a start a decoded call or the image puts in the other instruction set begins
+                # here: no function changes its instruction set without a branch, so this one
+                # has ended
+                self._cutFunctionBeforeInstruction(state, previous_instruction[0], i_address)
+                return True
+
+            if (
+                go_image
+                and not thumb
+                and previous_instruction[0] + previous_instruction[1] == i_address
+                and self._bytesAt(d, i_address, i_size) == b"\x00\x00\x00\x00"
+                and split_mnemonic(previous_instruction[2])[0] not in ("bl", "blx")
+            ):
+                # Go pads between functions with zero words; running into one past an
+                # instruction that faults (`runtime.abort` loads from address 0) leaves the
+                # function
+                self._cutFunctionBeforeInstruction(state, previous_instruction[0], i_address)
+                return True
 
         if previous_instruction is not None:
             previous_base, previous_condition, _ = split_mnemonic(previous_instruction[2])
@@ -698,6 +880,15 @@ class ArmBackend(ArchBackend):
                     i_address in state.data_bytes
                     or i_address in d.disassembly.data_map
                     or (not go_image and not any(self._bytesAt(d, i_address, i_size) or b"\x01"))
+                    or (not go_image and thumb and self._alignsPoolBehind(d, i_address))
+                    or (
+                        not go_image
+                        and self._calleeEndsInPool(
+                            d,
+                            self._immediateTarget(previous_instruction[3]) & ~1,
+                            thumb == (previous_base == "bl"),
+                        )
+                    )
                 ):
                     # the call is followed by a literal this code loads, or by a zero word that
                     # no compiler emits as an instruction (``movs r0, r0`` / ``andeq r0, r0, r0``):

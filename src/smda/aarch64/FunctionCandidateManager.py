@@ -35,6 +35,7 @@ import lief
 from capstone import CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN, Cs
 
 from smda.common.FunctionCandidateManager import FunctionCandidateManager as _CommonFunctionCandidateManager
+from smda.common.FunctionCandidateManager import relocationTypeName
 from smda.utility.MachoBinary import get_macho_stub_ranges
 
 from .definitions import (
@@ -102,6 +103,8 @@ _ARM64_PDATA_ENTRY_SIZE = 8
 # items (words, matches or exception records) a scan steps over between budget polls, mirroring
 # _TIMEOUT_POLL_BLOCKS in the engine. A whole exception table is walked inside one call, so
 # the poll in the pass around it never comes round again while that walk is running
+#: instructions after an adr searched for the add and br of a relative dispatch
+_ANCHOR_WINDOW = 12
 _TIMEOUT_POLL_INTERVAL = 4096
 _ARM64_PDATA_MIN_ENTRIES = 16
 _ARM64_PDATA_SEED_ENTRIES = 4
@@ -115,6 +118,27 @@ _ARM64_PDATA_SAMPLE_STRIDE = 64
 # lane with these tables skips non-matching words at C speed before any Python runs
 _BL_TOPBYTE_FILTER = bytes(1 if 0x94 <= b <= 0x97 else 0 for b in range(256))
 _PROLOGUE_TOPBYTE_FILTER = bytes(1 if b in (0xA9, 0xD5, 0xF8) else 0 for b in range(256))
+
+
+def _arm64UnwindCodeSize(code):
+    """Bytes one ARM64 unwind code takes, from its first byte."""
+    if code < 0xC0:
+        return 1
+    if code < 0xE0:
+        return 2
+    if code == 0xE0:
+        return 4
+    if code == 0xE2:
+        return 2
+    if code == 0xE7:
+        return 3
+    return 1
+
+
+def _strictlyBetween(starts, addr):
+    """Whether `addr` lies strictly between two entries of the sorted `starts`."""
+    index = bisect.bisect_right(starts, addr)
+    return 0 < index < len(starts) and starts[index - 1] != addr
 
 
 class FunctionCandidateManager(_CommonFunctionCandidateManager):
@@ -137,6 +161,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         # super().init() runs candidate discovery, so a reused manager instance would
         # otherwise consume the previous binary's cached data during the scans.
         self._exec_ranges = None
+        self._is_go_image = None
         self._macho_fixup_state = None
         self._call_targets = set()
         self._metadata_candidates = set()
@@ -231,6 +256,99 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             return None
         return int.from_bytes(header, "little")
 
+    def _xdataContinuesParent(self, xdata_rva, header_word):
+        """Whether a full .xdata record describes a fragment that continues its parent's
+        prologue: its unwind codes open with end_c, or end_c into further codes after the
+        fragment's own saves (a shrink-wrapped second region)."""
+        epilogs, words = (header_word >> 22) & 0x1F, (header_word >> 27) & 0x1F
+        code_offset = xdata_rva + 4
+        if not epilogs and not words:
+            extension = self.disassembly.getRawBytes(code_offset, 4)
+            if extension is None or len(extension) != 4:
+                return False
+            extended = int.from_bytes(extension, "little")
+            epilogs, words = extended & 0xFFFF, (extended >> 16) & 0xFF
+            code_offset += 4
+        if not (header_word >> 21) & 1:
+            code_offset += 4 * epilogs
+        if not words:
+            return False
+        codes = self.disassembly.getRawBytes(code_offset, 4 * words)
+        if codes is None:
+            return False
+        index = 0
+        while index < len(codes):
+            code = codes[index]
+            if code == 0xE4:
+                return False
+            if code == 0xE5:
+                return index == 0 or (index + 1 < len(codes) and codes[index + 1] != 0xE4)
+            index += _arm64UnwindCodeSize(code)
+        return False
+
+    def _seedExceptionHandler(self, xdata_rva, header_word, base_addr, exec_ranges):
+        """The language handler a full .xdata record names (MSVC's thunk to
+        __C_specific_handler), which nothing calls: the unwinder enters it."""
+        if not (header_word >> 20) & 1:
+            return
+        epilogs, words = (header_word >> 22) & 0x1F, (header_word >> 27) & 0x1F
+        offset = xdata_rva + 4
+        if not epilogs and not words:
+            extension = self.disassembly.getRawBytes(offset, 4)
+            if extension is None or len(extension) != 4:
+                return
+            extended = int.from_bytes(extension, "little")
+            epilogs, words = extended & 0xFFFF, (extended >> 16) & 0xFF
+            offset += 4
+        if not (header_word >> 21) & 1:
+            offset += 4 * epilogs
+        offset += 4 * words
+        raw = self.disassembly.getRawBytes(offset, 4)
+        if raw is None or len(raw) != 4:
+            return
+        handler = base_addr + int.from_bytes(raw, "little")
+        if handler % INSTRUCTION_SIZE or not any(start <= handler < end for start, end in exec_ranges):
+            return
+        if self._isImportThunk(handler) and self.addReferenceCandidate(handler, xdata_rva + base_addr) is not False:
+            self.setInitialCandidate(handler)
+
+    def _isImportThunk(self, addr):
+        """`adrp x16, page; ldr x16, [x16, #off]; br x16`."""
+        raw = self.disassembly.getBytes(addr, 12)
+        if not raw or len(raw) != 12:
+            return False
+        words = [int.from_bytes(raw[index : index + 4], "little") for index in (0, 4, 8)]
+        return (
+            (words[0] & 0x9F00001F) == 0x90000010 and (words[1] & 0xFFC003FF) == 0xF9400210 and words[2] == 0xD61F0200
+        )
+
+    def _locatePeRelocatedThunkCandidates(self, lief_binary):
+        """Import thunks a relocated data slot points at (a function-pointer table in .rdata
+        names `memcpy` through its thunk): nothing calls them directly."""
+        base_addr = self.disassembly.binary_info.base_addr
+        exec_ranges = self._peExecutableSectionRanges(lief_binary, base_addr)
+        try:
+            relocations = list(lief_binary.relocations)
+        except Exception:  # a damaged directory yields nothing to seed
+            return
+        image_base = lief_binary.optional_header.imagebase
+        for block in relocations:
+            for entry in block.entries:
+                if relocationTypeName(entry) != "DIR64":
+                    continue
+                slot = base_addr + entry.address
+                if any(start <= slot < end for start, end in exec_ranges):
+                    continue
+                raw = self.disassembly.getBytes(slot, 8)
+                if raw is None or len(raw) != 8:
+                    continue
+                target = int.from_bytes(raw, "little") - image_base + base_addr
+                if target % INSTRUCTION_SIZE or not any(start <= target < end for start, end in exec_ranges):
+                    continue
+                if self._isImportThunk(target) and self._passesCodeFilter(target):
+                    self.ensureCandidate(target)
+                    self.setInitialCandidate(target)
+
     @staticmethod
     def _isValidArm64UnwindHeader(header_word):
         function_length = header_word & 0x3FFFF
@@ -282,7 +400,10 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                 break
             begin_rva, unwind_data = struct.unpack("<II", packed_entry)
             if begin_rva == 0:
-                break
+                if unwind_data == 0:
+                    break
+                # a record with no begin address but unwind data: skip it, keep the table
+                continue
             flag = unwind_data & 0x3
             if flag == 3:  # reserved
                 continue
@@ -295,22 +416,25 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             # packed record spells the length in bits 2-12 of UnwindData; a full record puts
             # it in bits 0-17 of the .xdata header, the same word that says whether the record
             # is valid at all. Both count instructions, so both scale by the word size.
+            continues_parent = flag == 2
             if flag == 0:
                 header_word = self._arm64UnwindHeaderWord(unwind_data)
                 if header_word is None or not self._isValidArm64UnwindHeader(header_word):
                     continue
                 length = (header_word & 0x3FFFF) * INSTRUCTION_SIZE
+                continues_parent = self._xdataContinuesParent(unwind_data, header_word)
+                self._seedExceptionHandler(unwind_data, header_word, base_addr, exec_ranges)
             else:
                 length = ((unwind_data >> 2) & 0x7FF) * INSTRUCTION_SIZE
             # the extent is recorded for every accepted record, fragments included: what the
             # unwinder names is the bytes belonging to a routine, and that is as true of a
             # fragment as of a whole function
             if length:
-                self._pdata_ranges.append((addr, addr + length, flag == 2))
+                self._pdata_ranges.append((addr, addr + length, continues_parent))
                 self._pdata_range_starts = None
             self._exception_record_begins.add(addr)
-            if flag == 2:
-                # a packed fragment of another function's body: its begin word continues that
+            if continues_parent:
+                # a fragment of another function's body: its begin word continues that
                 # function rather than starting one, so it names no candidate
                 continue
             # Exception records also name funclets and function fragments, whose
@@ -323,6 +447,11 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                 continue
             begin_word = int.from_bytes(begin_word_bytes, "little")
             if not is_exception_record_entry(begin_word):
+                if flag == 0 and (begin_word & 0xFFFFFC1F) != 0xD65F0000:
+                    # a full record whose unwind codes stand on their own describes a routine
+                    # of its own however it opens: hand-written leaves (memcpy) open with work.
+                    # One that opens on a `ret` is the tail of something else.
+                    self.addExceptionCandidate(addr)
                 continue
             self._admitExceptionRecordEntry(addr, begin_word)
 
@@ -626,6 +755,9 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         if isinstance(lief_binary, (lief.MachO.Binary, lief.MachO.FatBinary)):
             self._locateMachoFunctionPointerMetadataCandidates()
             return
+        if isinstance(lief_binary, lief.PE.Binary):
+            self._locatePeRelocatedThunkCandidates(lief_binary)
+            return
         if not isinstance(lief_binary, lief.ELF.Binary) or not lief_binary.sections:
             return
         exec_ranges = self._executableSectionRanges(lief_binary)
@@ -635,6 +767,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         def in_exec(addr):
             return any(start <= addr < end for start, end in exec_ranges)
 
+        go_starts = sorted(self._languageMetadataStarts())
         pointer_size = 8 if binary_info.bitness == 64 else 4
         bit_mask = self.getBitMask()
         image_start = binary_info.base_addr
@@ -672,8 +805,41 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                     continue
                 if not self._passesCodeFilter(target):
                     continue
+                if go_starts and _strictlyBetween(go_starts, target):
+                    # pclntab lists every Go function: a word landing between two listed
+                    # starts is pcdata or a plain constant, never a pointer to an entry
+                    continue
+                if self.disassembly.getBytes(target, INSTRUCTION_SIZE) == b"\x00" * INSTRUCTION_SIZE:
+                    # a zero word is padding (udf #0), which no function opens with: Go stores
+                    # end-of-function addresses that land on its inter-function zero fill
+                    continue
                 self.addReferenceCandidate(target, pointer_va)
                 self.setInitialCandidate(target)
+
+    def _isDispatchAnchor(self, words, base, addr, register):
+        """Whether the `adr` at `addr` only anchors a relative jump table.
+
+        clang's switch: `adr xA, L; ldrb wI, [table, idx]; add xT, xA, xI, lsl #2; br xT`.
+        L is the first case block, inside the function, and no function starts there."""
+        anchored = {register}
+        offset = set()
+        index = (addr - base) // INSTRUCTION_SIZE
+        for following in range(index + 1, min(index + 1 + _ANCHOR_WINDOW, len(words))):
+            word = words[following]
+            if (word & 0xFF200000) == 0x8B000000 or (word & 0xFFE00000) == 0x8B200000:
+                if rn_field(word) in anchored:
+                    anchored.add(rd_field(word))
+                    offset.add(rd_field(word))
+            elif (word & 0xFFFFFC1F) == 0xD61F0000:
+                return rn_field(word) in offset
+        return False
+
+    def isGoImage(self):
+        """Whether the image carries a Go pclntab, whose function list is complete."""
+        cached = getattr(self, "_is_go_image", None)
+        if cached is None:
+            cached = self._is_go_image = bool(self._languageMetadataStarts())
+        return cached
 
     def _languageMetadataStarts(self):
         """Function starts the image's own language metadata names, booked as candidates or not.
@@ -797,7 +963,8 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                     imm = (immhi << 2) | immlo
                     if imm & (1 << 20):
                         imm -= 1 << 21
-                    seed(addr + imm, addr)
+                    if not self._isDispatchAnchor(words, base, addr, rd_field(word)):
+                        seed(addr + imm, addr)
                     pages.pop(rd_field(word), None)
                 elif (word & ADD_IMM64_MASK) == ADD_IMM64_VALUE:
                     rn = rn_field(word)
@@ -940,6 +1107,23 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             self.addPrologueCandidate(entry)
         self.setInitialCandidate(entry)
 
+    def _recordReaches(self, record_start, addr):
+        """Whether the exception record that begins at `record_start` extends to `addr`."""
+        ranges = self._pdata_ranges
+        reach = getattr(self, "_pdata_reach", None)
+        if reach is None or reach[0] > len(ranges):
+            reach = (0, {})
+        if reach[0] < len(ranges):
+            # records are only appended while seeding; sorting in place later keeps the set
+            ends = reach[1]
+            for start, end, _fragment in ranges[reach[0] :]:
+                if end > ends.get(start, -1):
+                    ends[start] = end
+            reach = (len(ranges), ends)
+        self._pdata_reach = reach
+        end = reach[1].get(record_start)
+        return end is not None and end >= addr
+
     def hoistedEntryBefore(self, addr):
         """Where a function starts whose frame setup at `addr` the code before it enters, or None.
 
@@ -975,11 +1159,20 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             first -= 1
             if base + first * INSTRUCTION_SIZE in self._exception_record_begins:
                 bounded = True
+                if self._recordReaches(base + first * INSTRUCTION_SIZE, addr):
+                    # the record in front runs up to `addr`: the code before the frame setup
+                    # is that routine's, not a check hoisted out of this one
+                    return None
                 break
         bounded = bounded or first == 0
         for start in range(first, index):
             # an entry follows a boundary, or the end of the function before it
-            if not (start == first and bounded) and not ends_flow(words[start - 1]):
+            if (
+                not (start == first and bounded)
+                and not ends_flow(words[start - 1])
+                # a word that decodes to nothing is a constant between the functions
+                and self._decodesAsCode(base + (start - 1) * INSTRUCTION_SIZE, [words[start - 1]])
+            ):
                 continue
             run = words[start:index]
             # an early-exit check has a conditional branch; a prologue that does more before
@@ -1204,6 +1397,20 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         """
         return max(end for _start, end in self._code_areas) if self._code_areas else None
 
+    def _stubIslandEnd(self, addr, word):
+        """Where the padding ends that a forward `b` at `addr` jumps into, or None."""
+        if word is None or word >> 26 != 0x05 or self.isGoImage():
+            return None
+        offset = word & 0x3FFFFFF
+        offset -= (offset & 0x2000000) << 1
+        target = addr + offset * INSTRUCTION_SIZE
+        base = self.disassembly.binary_info.base_addr
+        if target <= addr + INSTRUCTION_SIZE or self._wordAtOffset(target - base) != NOP:
+            return None
+        while self._wordAtOffset(target - base) == NOP:
+            target += INSTRUCTION_SIZE
+        return target if target % 16 == 0 else None
+
     def nextGapCandidate(self, start_gap_pointer=None):
         # AArch64 gap scan: a fixed-stride linear sweep of unanalyzed executable bytes
         # for functions that no prologue, call reference or stored pointer reached
@@ -1323,6 +1530,13 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                     )
                     self.gap_pointer = containing[1]
                     continue
+            go_next = self._insideGoFunction(self.gap_pointer)
+            if go_next is not None:
+                # pclntab lists every Go function: a gap behind a recovered entry and before the
+                # next one is an unreached block of that function, not a function of its own
+                LOGGER.debug("nextGapCandidate() gap_ptr is inside a pclntab function: 0x%08x", self.gap_pointer)
+                self.gap_pointer = go_next
+                continue
             if is_bti_landing_pad(word) and self._isLikelyInteriorBtiCandidate(self.gap_pointer, word):
                 # #310's resume target, not one instruction on: stepping a single word lands
                 # inside the pad the scan just refused and books that instead.
@@ -1331,6 +1545,12 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                     self.gap_pointer,
                 )
                 self.gap_pointer = self._endOfRefusedLandingPadRun(self.gap_pointer)
+                continue
+            over = self._stubIslandEnd(self.gap_pointer, word)
+            if over is not None:
+                # GNU ld's erratum 843419 stub section: a `b` over its veneers into the next
+                # function's alignment padding, then `<insn>; b back` pairs. No function.
+                self.gap_pointer = over
                 continue
             if is_trap(word):  # udf-space data words / trap filler, never an entry
                 LOGGER.debug(

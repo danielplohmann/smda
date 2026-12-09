@@ -21,10 +21,26 @@ from smda.utility.BracketQueue import BracketQueue
 from smda.utility.MachoBinary import get_active_macho_binary, get_macho_address_adjustment
 from smda.utility.PriorityQueue import PriorityQueue
 
-from .EhFrameDecoder import decodeEhFrameFdeRanges, decodeEhFrameHdrStarts, decodeEhFrameLandingPads
+from .EhFrameDecoder import (
+    decodeCompactUnwind,
+    decodeCompactUnwindLandingPads,
+    decodeEhFrameFdeRanges,
+    decodeEhFrameFragmentStarts,
+    decodeEhFrameHdrStarts,
+    decodeEhFrameLandingPads,
+)
 from .LanguageAnalyzer import LanguageAnalyzer
 
 LOGGER = logging.getLogger(__name__)
+
+
+def relocationTypeName(entry):
+    """The name of a PE base relocation entry's type, or None where lief cannot give one: it
+    hands back a bare int for a type its enum lacks, and raises on some damaged blocks."""
+    try:
+        return getattr(entry.type, "name", None)
+    except Exception:
+        return None
 
 
 class FunctionCandidateManager:
@@ -33,6 +49,12 @@ class FunctionCandidateManager:
     #: instruction-start alignment a recovered candidate address has to satisfy
     CANDIDATE_ALIGNMENT = 1
     _object_image = None
+
+    # filled on first use from the image's unwind records
+    _declared_routine_starts = None
+    _sorted_declared_routine_starts = None
+    # whether unwind records declare any routine (FDEs or RUNTIME_FUNCTIONs); settled by init
+    has_declared_layout = True
 
     def __init__(self, config):
         self.config = config
@@ -72,6 +94,8 @@ class FunctionCandidateManager:
         self._pdata_range_starts = None
         self._pdata_range_reach = []
         self._eh_frame_fde_ranges = None
+        self._eh_frame_fragment_starts = None
+        self._declared_routine_starts = None
         self._eh_frame_fde_starts = []
         self._declared_landing_pads = None
         self._plt_ranges = None
@@ -81,6 +105,8 @@ class FunctionCandidateManager:
         self._pdata_range_starts = None
         self._pdata_range_reach = []
         self._eh_frame_fde_ranges = None
+        self._eh_frame_fragment_starts = None
+        self._declared_routine_starts = None
         self._eh_frame_fde_starts = []
         self._declared_landing_pads = None
         self._plt_ranges = None
@@ -97,6 +123,7 @@ class FunctionCandidateManager:
         self.locateCandidates()
         self.disassembly.identified_alignment = self.identified_alignment
         self._buildQueue()
+        self.has_declared_layout = bool(self._pdata_ranges) or bool(self.declaredRoutineStartSet())
 
     def _passesCodeFilter(self, addr, allow_function_interior=False):
         if addr is None:
@@ -132,6 +159,10 @@ class FunctionCandidateManager:
     def setInitialCandidate(self, addr):
         if addr in self.candidates:
             self.candidates[addr].setInitialCandidate(True)
+
+    def isRefutedCallCandidate(self, candidate):
+        """Whether decoding from the candidate shows the calls that made it are no calls."""
+        return False
 
     def isFunctionCandidate(self, addr):
         return addr in self.candidates
@@ -204,6 +235,7 @@ class FunctionCandidateManager:
                     self.identified_alignment
                     and candidate.alignment < self.identified_alignment
                     and not candidate.is_exception_handler
+                    and not candidate.is_loader_entry
                     and not candidate.call_ref_sources
                 ):
                     # The floor is inferred from call-referenced candidates, so it only bounds
@@ -231,7 +263,6 @@ class FunctionCandidateManager:
         # instruction) still get gap-scanned. Without this, functions that lie entirely before the
         # first or after the last already-discovered instruction (e.g. trailing jmp/thunk tables) are
         # never reached by the gap pass.
-        using_synthetic_area = not self._code_areas
         code_areas = self._code_areas or [
             [
                 self.disassembly.binary_info.base_addr,
@@ -248,8 +279,9 @@ class FunctionCandidateManager:
                 # gap starting at max_code leaves the gap-pointer on a code_map address;
                 # getNextGap()'s strict "gap[0] > gap_pointer" test then finds no further gap,
                 # returns the end-of-image sentinel, and the scan terminates -- abandoning the whole tail
-                # region unscanned. Section-derived code areas keep the legacy start (behavior-neutral).
-                tail_start = max_code + 1 if using_synthetic_area else max_code
+                # region unscanned. A section-derived code area is no different: deadwood's last
+                # 3 KiB of .text, a dozen functions, went unscanned that way.
+                tail_start = max_code + 1
                 gaps.append([tail_start, code_area[1], code_area[1] - tail_start])
         for code_run in code_runs:
             # a hole right behind a code byte at address 0 has never been listed here
@@ -283,6 +315,11 @@ class FunctionCandidateManager:
             LOGGER.debug("initGapSearch() 0x%08x - 0x%08x == %d", gap[0], gap[1], gap[2])
         return
 
+    #: whether a gap function whose border overshoots the gap hands the rest of the gap back to the
+    #: scan. On ARM the bytes behind such a function's leading run are its literal pools and
+    #: table fragments rather than further functions, so only intel opts in.
+    RESUME_AFTER_LEADING_RUN = False
+
     def getNextGap(self, dont_skip=False):
         next_gap = self._gapScanEnd()
         gap_index = bisect.bisect_right(
@@ -310,7 +347,18 @@ class FunctionCandidateManager:
             and self.gap_pointer in self.disassembly.code_map
         ):
             function = self.disassembly.ins2fn[self.gap_pointer]
-            next_gap = min(next_gap, self.disassembly.function_borders[function][1])
+            function_end = self.disassembly.function_borders[function][1]
+            if self.RESUME_AFTER_LEADING_RUN and function_end > next_gap:
+                # the border reaches the function's farthest block, which for one with a cold
+                # part lies beyond the rest of this gap; the gap goes on where the run of code
+                # the function opens with ends
+                run_end = self.gap_pointer
+                ins2fn = self.disassembly.ins2fn
+                while run_end < next_gap and ins2fn.get(run_end) == function:
+                    run_end += 1
+                next_gap = run_end
+            else:
+                next_gap = min(next_gap, function_end)
             LOGGER.debug(
                 "getNextGap(%s) without skip => after checking versus code map: 0x%08x",
                 dont_skip,
@@ -426,7 +474,10 @@ class FunctionCandidateManager:
     def addPrologueCandidate(self, addr):
         if not self._passesCodeFilter(addr):
             return False
-        return self.ensureCandidate(addr)
+        added = self.ensureCandidate(addr)
+        if addr in self.candidates:
+            self.candidates[addr].found_by_prologue = True
+        return added
 
     def addSymbolCandidate(self, addr):
         if not self._passesCodeFilter(addr):
@@ -639,6 +690,13 @@ class FunctionCandidateManager:
                 highest = max(highest, end)
                 self._pdata_range_reach.append(highest)
         index = bisect.bisect_right(self._pdata_range_starts, addr) - 1
+        # an address that opens a primary record of its own is that routine's entry, even
+        # where a longer record in front overlaps it
+        probe = index
+        while probe >= 0 and self._pdata_range_starts[probe] == addr:
+            if not self._pdata_ranges[probe][2]:
+                return None
+            probe -= 1
         while index >= 0 and self._pdata_range_reach[index] > addr:
             start, end, fragment = self._pdata_ranges[index]
             if addr < end and (start < addr or fragment):
@@ -664,9 +722,30 @@ class FunctionCandidateManager:
         # stripped
         names = (".eh_frame", ".eh_fram") if isinstance(lief_binary, lief.PE.Binary) else (".eh_frame",)
         eh_frame = next((section for section in lief_binary.sections if section.name in names), None)
+        if eh_frame is None and isinstance(lief_binary, lief.PE.Binary):
+            # mingw names it through the COFF string table ("/4"), which strip removes: fall back
+            # to the section that opens with a CIE record
+            eh_frame = next(
+                (
+                    section
+                    for section in lief_binary.sections
+                    if section.name.startswith("/") and self._opensWithCie(bytes(section.content[:16]))
+                ),
+                None,
+            )
         if eh_frame is None or not eh_frame.virtual_address or not eh_frame.size:
             return None
         return image_base + eh_frame.virtual_address, eh_frame.size
+
+    @staticmethod
+    def _opensWithCie(head):
+        """Whether `head` is the start of a DWARF CIE: a length, CIE id 0, version 1 or 3, then
+        an augmentation string that is empty or opens with 'z'."""
+        if len(head) < 10:
+            return False
+        length = int.from_bytes(head[0:4], "little")
+        cie_id = int.from_bytes(head[4:8], "little")
+        return 8 <= length < 0x10000 and cie_id == 0 and head[8] in (1, 3) and head[9:10] in (b"\x00", b"z")
 
     def ehFrameFdeRanges(self):
         """(start, end) for every FDE the image's own `.eh_frame` section declares.
@@ -722,8 +801,80 @@ class FunctionCandidateManager:
                     lambda addr, length: bytes(self.disassembly.getBytes(addr, length) or b""),
                     pointer_size=pointer_size,
                 )
+        pads = pads | self._compactUnwindLandingPads()
         self._declared_landing_pads = pads
         return pads
+
+    def _machoUnwindLayout(self):
+        """(__TEXT base, function starts, [(function, LSDA)]) of a Mach-O image, or None.
+
+        Function starts come from LC_FUNCTION_STARTS, which the linker writes for every
+        function; the LSDAs from `__unwind_info`, where compact unwind keeps them instead of in
+        `.eh_frame`.
+        """
+        cached = getattr(self, "_macho_unwind_layout", False)
+        if cached is not False:
+            return cached
+        layout = None
+        if isinstance(self.disassembly.binary_info.getLiefBinary(), (lief.MachO.Binary, lief.MachO.FatBinary)):
+            macho, adjustment = self._machoActiveBinaryAndAdjustment()
+            text_segment = (
+                next((segment for segment in macho.segments if segment.name == "__TEXT"), None) if macho else None
+            )
+            if text_segment is not None:
+                text_base = text_segment.virtual_address + adjustment
+                function_starts = getattr(macho, "function_starts", None)
+                starts = sorted({text_base + offset for offset in function_starts.functions}) if function_starts else []
+                lsdas = []
+                unwind_info = next((section for section in macho.sections if section.name == "__unwind_info"), None)
+                if unwind_info is not None and unwind_info.size:
+                    raw = self.disassembly.getBytes(unwind_info.virtual_address + adjustment, unwind_info.size)
+                    if raw:
+                        _compact_starts, lsdas = decodeCompactUnwind(bytes(raw), text_base)
+                layout = (text_base, starts, lsdas)
+        self._macho_unwind_layout = layout
+        return layout
+
+    def _compactUnwindPadsByFunction(self):
+        """{function start: landing pads} from the LSDAs a Mach-O compact unwind table names.
+
+        A pad is kept only between its function's start and the next listed start."""
+        cached = getattr(self, "_compact_unwind_pads", None)
+        if cached is not None:
+            return cached
+        by_function = {}
+        layout = self._machoUnwindLayout()
+        if layout is not None and layout[2]:
+            starts = layout[1]
+            pointer_size = 8 if self.disassembly.binary_info.bitness == 64 else 4
+            # one budget over the whole table, as one decode of all LSDAs would have
+            budget = [0x10000 * 16]
+            for function_start, lsda in layout[2]:
+                pads = decodeCompactUnwindLandingPads(
+                    [(function_start, lsda)],
+                    lambda addr, length: bytes(self.disassembly.getBytes(addr, length) or b""),
+                    pointer_size=pointer_size,
+                    budget=budget,
+                )
+                index = bisect.bisect_right(starts, function_start)
+                end = starts[index] if index < len(starts) else None
+                pads = {pad for pad in pads if function_start < pad and (end is None or pad < end)}
+                if pads:
+                    by_function.setdefault(function_start, set()).update(pads)
+        self._compact_unwind_pads = by_function
+        return by_function
+
+    def _compactUnwindLandingPads(self):
+        return set().union(*self._compactUnwindPadsByFunction().values())
+
+    def declaredLandingPadsOf(self, function_start):
+        """Landing pads the image declares for the function at `function_start`, sorted.
+
+        Nothing branches to a pad, so analysis has to be told where they are to keep them in
+        their function. Mach-O compact unwind only; an ELF's pads stay refused by the gap scan."""
+        if not self.config.USE_LSDA_LANDING_PADS:
+            return ()
+        return sorted(self._compactUnwindPadsByFunction().get(function_start, ()))
 
     def isDeclaredLandingPad(self, addr):
         return addr in self.declaredLandingPads()
@@ -764,7 +915,15 @@ class FunctionCandidateManager:
         its analysis runs on through whatever follows.
         """
         containing = self.declaredFdeRangeContaining(addr)
-        return containing[1] if containing else None
+        if containing:
+            return containing[1]
+        # a Mach-O lists every function start, so the pad's function runs to the next one
+        layout = self._machoUnwindLayout()
+        if layout is not None and layout[1]:
+            index = bisect.bisect_right(layout[1], addr)
+            if 0 < index < len(layout[1]):
+                return layout[1][index]
+        return None
 
     def declaredFdeRangeContaining(self, addr):
         """The declared FDE range `addr` falls inside, or None when it starts one or is outside.
@@ -825,8 +984,9 @@ class FunctionCandidateManager:
         recovered-owner test below and declines, which is the conservative reading at a point
         where a better one is available.
 
-        A third guard the gap scan does not need: the owner's own recovered extent has to
-        surround the address. An FDE can reach past everything its function's control flow
+        A third guard the gap scan does not need, for FDEs only: the owner's own recovered
+        extent has to surround the address. A primary `RUNTIME_FUNCTION` skips it, because its
+        length is the function's own to the byte. An FDE can reach past everything its function's control flow
         arrives at, and refusing an address out there discards bytes nothing else claims --
         along with any reference only those bytes carry, which costs real functions elsewhere.
         Inside the extent, the address is never one the owner decoded: a candidate landing on
@@ -840,6 +1000,7 @@ class FunctionCandidateManager:
         structure, no true positive lost across the ELF corpora this was measured over.
         """
         owner = None
+        from_pdata = False
         if self.config.USE_ELF_FDE_INTERIOR_GAPS and not self.isInDeclaredPltSection(addr):
             declared = self.declaredFdeRangeContaining(addr)
             if declared is not None:
@@ -848,10 +1009,95 @@ class FunctionCandidateManager:
             declared = self.declaredExceptionRangeContaining(addr)
             if declared is not None:
                 owner = declared[0]
+                from_pdata = not declared[2]
         if owner is None or owner not in self.disassembly.functions:
             return None
+        if from_pdata:
+            # a primary RUNTIME_FUNCTION's length is the function's own, to the byte: what
+            # sits behind its last decoded instruction inside it (MSVC's default security
+            # cookie after __security_init_cookie's ret) is still the function's
+            return owner
         borders = self.disassembly.function_borders.get(owner)
         if borders is None or not borders[0] <= addr < borders[1]:
+            return None
+        return owner
+
+    def declaredRoutineExtent(self, addr):
+        """[start, end) of the FDE that opens at `addr`, or None."""
+        extents = getattr(self, "_fde_extent_by_start", None)
+        if extents is None:
+            extents = self._fde_extent_by_start = {}
+            for start, end in self.ehFrameFdeRanges():
+                extents[start] = max(end, extents.get(start, end))
+        end = extents.get(addr)
+        return (addr, end) if end is not None else None
+
+    def primaryExceptionExtent(self, addr):
+        """[start, end) of the primary RUNTIME_FUNCTION that opens at `addr`, or None."""
+        extents = getattr(self, "_pdata_primary_by_start", None)
+        if extents is None:
+            extents = self._pdata_primary_by_start = {
+                start: end for start, end, is_fragment in self._pdata_ranges if not is_fragment
+            }
+        end = extents.get(addr)
+        return (addr, end) if end is not None else None
+
+    def isPdataFragmentStart(self, addr):
+        starts = getattr(self, "_pdata_fragment_starts", None)
+        if starts is None:
+            starts = self._pdata_fragment_starts = frozenset(
+                start for start, _, is_fragment in self._pdata_ranges if is_fragment
+            )
+        return addr in starts
+
+    def sortedDeclaredRoutineStarts(self):
+        """The starts of the whole routines FDEs and primary RUNTIME_FUNCTIONs declare, sorted."""
+        starts = self._sorted_declared_routine_starts
+        if starts is None:
+            collected = set()
+            if self.config.USE_ELF_FDE_INTERIOR_GAPS:
+                collected.update(self._ehFrameFunctionStarts())
+            if self._pdata_ranges and self._pdataInteriorRefusalEnabled():
+                collected.update(start for start, _, is_fragment in self._pdata_ranges if not is_fragment)
+            starts = self._sorted_declared_routine_starts = sorted(collected)
+        return starts
+
+    def declaredRoutineStartBetween(self, low, high, own_start):
+        """Whether an FDE or primary RUNTIME_FUNCTION opens a whole routine other than
+        `own_start` in (low, high]: code on both sides of it belongs to different functions."""
+        starts = self.sortedDeclaredRoutineStarts()
+        index = bisect.bisect_right(starts, low)
+        while index < len(starts) and starts[index] <= high:
+            if starts[index] != own_start:
+                return True
+            index += 1
+        return False
+
+    def declaredRoutineInterior(self, addr):
+        """The routine whose FDE or exception record covers `addr`, when only bytes vouch for it.
+
+        `declaredInteriorOwner` waits for the owner to be recovered; a stray `e8` inside an
+        instruction names an interior address that can be analysed before its owner is, and
+        then cuts the owner short. Unwind records do not nest, so an address strictly inside
+        a whole routine's range is no entry unless the image itself says otherwise."""
+        owner = None
+        if self.config.USE_ELF_FDE_INTERIOR_GAPS and not self.isInDeclaredPltSection(addr):
+            declared = self.declaredFdeRangeContaining(addr)
+            if declared is not None and self.isDeclaredRoutineStart(declared[0]):
+                owner = declared[0]
+        if owner is None and self._pdata_ranges and self._pdataInteriorRefusalEnabled():
+            declared = self.declaredExceptionRangeContaining(addr)
+            if declared is not None:
+                owner = declared[0]
+        if owner is None:
+            return None
+        candidate = self.candidates.get(addr)
+        if candidate is not None and (
+            candidate.is_symbol
+            or candidate.is_exception_handler
+            or candidate.is_loader_entry
+            or candidate.lang_spec is not None
+        ):
             return None
         return owner
 
@@ -867,7 +1113,40 @@ class FunctionCandidateManager:
         # program headers but not its section table, so .eh_frame_hdr is the only route
         # there; and the section decoder skips records whose CIE it cannot read, so a
         # partial section result would otherwise hide the starts the search table still names.
-        return section_starts | decodeEhFrameHdrStarts(self.disassembly, pointer_size=pointer_size)
+        starts = section_starts | decodeEhFrameHdrStarts(self.disassembly, pointer_size=pointer_size)
+        return starts - self.ehFrameFragmentStarts()
+
+    def isDeclaredRoutineStart(self, addr):
+        """Whether the image's unwind records open a whole routine at `addr` (not a cold part)."""
+        starts = self._declared_routine_starts
+        if starts is None:
+            starts = self.declaredRoutineStartSet()
+        return addr in starts
+
+    def declaredRoutineStartSet(self):
+        """The starts `isDeclaredRoutineStart` accepts, as a frozenset (empty without FDEs)."""
+        starts = self._declared_routine_starts
+        if starts is None:
+            starts = self._declared_routine_starts = frozenset(self._ehFrameFunctionStarts())
+        return starts
+
+    def ehFrameFragmentStarts(self):
+        """FDE starts that open on a frame already built: gcc's out-of-line `.cold` parts.
+
+        See `decodeEhFrameFragmentStarts`. Over the 35,697 FDEs of the ground-truth corpus,
+        none of the 248 it names is a function start."""
+        if getattr(self, "_eh_frame_fragment_starts", None) is not None:
+            return self._eh_frame_fragment_starts
+        starts = set()
+        eh_frame = self._ehFrameSection()
+        if eh_frame is not None:
+            eh_frame_va, eh_frame_size = eh_frame
+            section_bytes = self.disassembly.getBytes(eh_frame_va, eh_frame_size)
+            if section_bytes:
+                pointer_size = 8 if self.disassembly.binary_info.bitness == 64 else 4
+                starts = decodeEhFrameFragmentStarts(bytes(section_bytes), eh_frame_va, pointer_size=pointer_size)
+        self._eh_frame_fragment_starts = starts
+        return starts
 
     def _buildQueue(self):
         LOGGER.debug("Located %d function candidates", len(self.candidates))
@@ -934,3 +1213,17 @@ class FunctionCandidateManager:
             LOGGER.debug("delphi candidates based on DelphiReSym analysis: %d", len(delphi_resym_objects))
             for obj in delphi_resym_objects:
                 self.addLanguageSpecCandidate(obj, "delphi_resym")
+
+    def _insideGoFunction(self, addr):
+        """The next pclntab entry when `addr` sits strictly inside a recovered Go function."""
+        if not self.go_objects:
+            return None
+        starts = getattr(self, "_sorted_go_starts", None)
+        if starts is None:
+            starts = self._sorted_go_starts = sorted(self.go_objects)
+        index = bisect.bisect_right(starts, addr) - 1
+        if index < 0 or index + 1 >= len(starts) or starts[index] == addr:
+            return None
+        if starts[index] not in self.disassembly.functions:
+            return None
+        return starts[index + 1]

@@ -27,11 +27,13 @@ the linear gap scan.
 
 import bisect
 import logging
+import re
 import struct
 
 import lief
 from capstone import CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB, Cs
 
+from smda.common.EhFrameDecoder import decodeExtabLandingPads
 from smda.common.FunctionCandidateManager import FunctionCandidateManager as _CommonFunctionCandidateManager
 from smda.utility.MachoBinary import get_active_macho_binary, get_macho_address_adjustment
 
@@ -78,6 +80,16 @@ _MODE_POLL_SPANS = 64
 _MODE_POLL_BYTES = 0x40000
 #: bytes of surrounding code the instruction-set probe of an address without other evidence reads
 _MODE_BLOCK_SIZE = 0x1000
+# share of words with 0xE as top nibble from which a block reads as A32, and the least span
+# it is measured over (a sliver of a block at a section edge says little)
+_A32_NIBBLE_SHARE = 0.7
+# consecutive always-condition words that make a gap read as A32
+_A32_RUN_WORDS = 3
+_A32_NIBBLE_SPAN = 0x100
+_A32_NIBBLE_MIN_BYTES = 0x80
+_A32_AL_TOP_BYTES = bytes(range(0xE0, 0xF0))
+# how far back `_branchedInto` looks for a branch to a hoisted entry
+_BRANCH_LOOKBACK = 0x400
 #: how much a statement about an address's instruction set weighs: a stronger one replaces a
 #: weaker one, among equals the first stands (only the image's own statements replace each other)
 MODE_GUESS = 0  # the region the gap scan stands in
@@ -110,6 +122,42 @@ _A32_PROLOGUE_TOPBYTE_FILTER = bytes(1 if b in (0xE9, 0xE5, 0xE1) else 0 for b i
 _T32_PROLOGUE_HIGHBYTE_FILTER = bytes(1 if b in (0xB5, 0xE9, 0xF8) else 0 for b in range(256))
 #: how far ahead of a frame push the code a compiler schedules before it may begin
 HOISTED_ENTRY_WINDOW = 0x20
+#: how far ahead of a push the early-out return block may end
+_EARLY_OUT_REACH = 8
+#: what an argument-only setup ahead of a push may be: arithmetic and loads off r0-r3
+_ARGUMENT_SETUP_BASES = frozenset(
+    {"add", "sub", "mov", "ldr", "ldrb", "ldrh", "lsl", "lsr", "adds", "subs", "movs", "and", "orr", "eor", "bic"}
+)
+#: a variadic function spills the argument registers (or makes room for them) ahead of its frame
+_VARARG_SPILL_MAX = 16
+_ARGUMENT_REGISTERS = frozenset({"r0", "r1", "r2", "r3", "r12", "ip"})
+_REGISTER_RE = re.compile(r"\b(r1[0-5]|r[0-9]|ip|sp|lr|pc|fp|sb|sl)\b")
+#: how far back a pc-relative load can reach a pool (T16 `ldr` reaches 1020 bytes)
+_LITERAL_LOOKBACK = 0x400
+
+
+def _byteTable(accept):
+    return bytes(1 if accept(value) else 0 for value in range(256))
+
+
+# the most significant byte of the encodings the window scans below look for; screening it
+# with translate and a regex keeps the Python loop to the few offsets that can match
+_THUMB_BRANCH_HIGH = _byteTable(
+    lambda b: 0xD0 <= b <= 0xDD or 0xE0 <= b <= 0xE7 or b & 0xF5 == 0xB1 or 0xF0 <= b <= 0xF7
+)
+_THUMB_LITERAL_HIGH = _byteTable(lambda b: 0x48 <= b <= 0x4F or b == 0xF8)
+_A32_BRANCH_HIGH = _byteTable(lambda b: b & 0x0E == 0x0A and b >> 4 != 0xF)
+_A32_LITERAL_HIGH = _byteTable(lambda b: b & 0x0F in (0x05, 0x0D))
+_FLAGGED = re.compile(b"\x01")
+
+
+def _screenedOffsets(data, first, stride, table):
+    """Offsets first, first + stride, ... of whole `stride`-byte units in `data` whose last
+    byte (the most significant one, little endian) `table` flags."""
+    flags = data[first + stride - 1 :: stride].translate(table)
+    return [first + match.start() * stride for match in _FLAGGED.finditer(flags)]
+
+
 #: an early exit ahead of the push jumps forward into the body or to the epilogue, never further
 _HOISTED_BRANCH_REACH = 0x4000
 #: how many instructions behind the push may still act on the flags a compare ahead of it set
@@ -141,6 +189,10 @@ def _codeThumb(data, a32_share=_CODE_A32_SHARE):
     return None
 
 
+def _always():
+    return True
+
+
 class FunctionCandidateManager(_CommonFunctionCandidateManager):
     CANDIDATE_CLASS = FunctionCandidate
     CANDIDATE_ALIGNMENT = T16_INSTRUCTION_SIZE
@@ -161,6 +213,8 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         self._mapping_kinds = []
         self._default_thumb = False
         self._block_modes = {}
+        self._sub_block_a32 = {}
+        self._shared_exits = set()
         #: (start, end, thumb) of sections whose instruction set is known from their contents
         self._section_modes = []
         self._strong_starts = set()
@@ -172,6 +226,12 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         #: function starts a Go image's pclntab lists, and the span from its first to its last
         self._go_starts = frozenset()
         self._go_span = (0, 0)
+        #: landing pads the EHABI exception tables declare, and the sorted entry starts
+        self._exidx_landing_pads = set()
+        #: (start, end) of each index entry that points to its own .ARM.extab record: never
+        #: folded with a neighbour, so one function from its start to the next entry's
+        self._exidx_extab_ranges = []
+        self._exidx_starts = []
         #: the image's A32 code is only what a symbol, a call or a mapping symbol names (ARMNT, Mach-O armv7)
         self._a32_needs_declaration = False
         #: sorted function symbol addresses and, per address, whether its symbol states Thumb
@@ -476,6 +536,23 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         mode = self._declaredThumb(addr)
         return self._regionThumb(addr) if mode is None else mode
 
+    def _opensA32Run(self, addr):
+        """Whether `addr` opens three words that each carry the always condition, most of them
+        below the T32 prefixes, in a region nothing declares the instruction set of: A32,
+        where T16 would be a `b` every other halfword (a pool behind a mixed-mode image's A32
+        function dilutes the region vote)."""
+        if addr & 3 or self._declaredThumb(addr) is not None:
+            return False
+        data = self.disassembly.getBytes(addr, 4 * _A32_RUN_WORDS)
+        if not data or len(data) != 4 * _A32_RUN_WORDS:
+            return False
+        tops = [data[index + 3] for index in range(0, len(data), 4)]
+        if any(top >> 4 != 0xE for top in tops):
+            return False
+        # T32 code a halfword off reads as words topped by its 32-bit prefixes (`mov.w` is
+        # 0xea4f): most A32 instructions (data processing, loads, stores) sit below 0xe8
+        return sum(top < 0xE8 for top in tops) >= 2
+
     def _declaredThumb(self, addr):
         mode = self._modes.get(addr)
         if mode is not None:
@@ -495,6 +572,13 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             return self._container_thumb
         binary_info = self.disassembly.binary_info
         base = binary_info.base_addr
+        sub_block = (addr - base) // _A32_NIBBLE_SPAN
+        reads_a32 = self._sub_block_a32.get(sub_block)
+        if reads_a32 is None:
+            reads_a32 = self._readsAsA32(base + sub_block * _A32_NIBBLE_SPAN, self._executableRangeAt(addr))
+            self._sub_block_a32[sub_block] = reads_a32
+        if reads_a32:
+            return False
         block = (addr - base) // _MODE_BLOCK_SIZE
         mode = self._block_modes.get(block)
         if mode is not None:
@@ -522,10 +606,53 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             self._block_modes[key] = mode
         return mode
 
+    def _readsAsA32(self, block_start, section):
+        """Whether the `_A32_NIBBLE_SPAN` bytes from `block_start` are A32 by the condition
+        field alone.
+
+        Nearly every A32 instruction is unconditional, so 0xE is the top nibble of most words;
+        in T32 code the halfword that lands there is a 32-bit instruction's first half or a
+        branch at most, and data spreads over all sixteen. Measured on GCC and clang images,
+        A32 blocks read 0.74 to 0.91 and T32 blocks 0.05 to 0.23, a block that holds both in
+        between; the marker vote decides those. It settles A32 code whose own markers are
+        outvoted by T32 libgcc helpers close by, at a finer grain than the vote's block.
+        """
+        base = self.disassembly.binary_info.base_addr
+        low, high = block_start, block_start + _A32_NIBBLE_SPAN
+        if section is not None:
+            low, high = max(low, section[0]), min(high, section[1])
+        low = (low + 3) & ~3
+        if high - low < _A32_NIBBLE_MIN_BYTES:
+            return False
+        tops = bytes(self.disassembly.binary_info.binary[low - base + 3 : high - base : 4])
+        if not tops:
+            return False
+        unconditional = len(tops) - len(tops.translate(None, _A32_AL_TOP_BYTES))
+        return unconditional >= _A32_NIBBLE_SHARE * len(tops)
+
     def getStrongFunctionStarts(self):
         """Starts vouched for by something other than their own bytes: symbols, unwind
         records and direct calls. A branch to one of these is a tailcall."""
         return self._strong_starts
+
+    def isPredicatedByIt(self, addr):
+        """Whether the T32 branch at `addr` is conditional through an IT ahead of it.
+
+        Only the unconditional encodings (T2 `b.n`, T4 `b.w`) may sit in an IT block; one that
+        carries its own condition (T1, T3) is outside any."""
+        data = self.disassembly.getBytes(addr, 4)
+        if not data or len(data) < 2:
+            return False
+        hw1 = data[0] | (data[1] << 8)
+        if (hw1 & 0xF000) == 0xD000:
+            return False
+        if len(data) == 4 and (hw1 & 0xF800) == 0xF000 and ((data[2] | (data[3] << 8)) & 0xD000) == 0x8000:
+            return False
+        return self._insideItBlock(addr)
+
+    def continuesCodeBefore(self, addr, thumb):
+        """Whether the instruction ending at `addr` falls through into it."""
+        return not self._endsFlowBefore(addr, thumb)
 
     def getDeclaredFunctionStarts(self):
         """Starts the image states itself, in symbols and unwind records: code that runs or
@@ -779,7 +906,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                     ):
                         return spans
                     block_end = min(
-                        end, cursor - (cursor - binary_info.base_addr) % _MODE_BLOCK_SIZE + _MODE_BLOCK_SIZE
+                        end, cursor - (cursor - binary_info.base_addr) % _A32_NIBBLE_SPAN + _A32_NIBBLE_SPAN
                     )
                     thumb = self._regionThumb(cursor)
                     span_bytes = block_end - cursor
@@ -823,16 +950,20 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             return
         data = bytes(data)
         starts = []
+        extab_starts = set()
         for index in range(0, len(data) - 7, 8):
             if index % (_TIMEOUT_POLL_INTERVAL * 8) == 0 and self._candidateTimeoutTripped():
                 return
-            first, _second = struct.unpack_from("<II", data, index)
+            first, second = struct.unpack_from("<II", data, index)
             if first & 0x80000000:
                 continue
             offset = first & 0x7FFFFFFF
             if offset & 0x40000000:
                 offset -= 0x80000000
             start = (table_start + index + offset) & 0xFFFFFFFF
+            if second != 1 and not second & 0x80000000:
+                self._exidx_landing_pads.update(self._extabLandingPads(table_start + index + 4, second, start & ~1))
+                extab_starts.add(start & ~1)
             address = start & ~1
             if self._holdsLinkerFill(address):
                 # lld closes the table with an EXIDX_CANTUNWIND entry for the end of the last
@@ -849,6 +980,12 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         # EXIDX_CANTUNWIND ones, typically) into a single entry, so brotli's 220 functions
         # carry three. The starts are entries; the extents are not function bounds.
         ordered = sorted(set(starts))
+        self._exidx_starts = [start & ~1 for start in ordered]
+        self._exidx_extab_ranges = [
+            (start, following)
+            for start, following in zip(self._exidx_starts, self._exidx_starts[1:], strict=False)
+            if start in extab_starts
+        ]
         for start, following in zip(ordered, ordered[1:] + [None], strict=True):
             if self._declaredThumb(start) is None:
                 thumb = self._entryThumb(start, following)
@@ -858,6 +995,43 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             if not self.disassembly.isAddrWithinMemoryImage(start) or not self._passesCodeFilter(start):
                 continue
             self.addExceptionCandidate(start)
+
+    def _extabRangeEnd(self, addr):
+        """The end of the .ARM.extab-backed index range `addr` is interior to, when the function
+        it opens has been analysed, else None."""
+        ranges = self._exidx_extab_ranges
+        if not ranges:
+            return None
+        index = bisect.bisect_right(ranges, (addr, float("inf"))) - 1
+        if index < 0:
+            return None
+        start, end = ranges[index]
+        if start < addr < end and start in self.disassembly.functions:
+            return end
+        return None
+
+    def _extabLandingPads(self, word_address, word, function_start):
+        """Landing pads of the generic-model .ARM.extab entry an index entry points to.
+
+        The entry opens with a prel31 to the personality routine (bit 31 clear), then the
+        unwind opcodes, whose first word counts the words that follow in its top byte; the
+        language-specific data behind them is the same LSDA `.gcc_except_table` holds.
+        """
+        offset = word & 0x7FFFFFFF
+        if offset & 0x40000000:
+            offset -= 0x80000000
+        entry = (word_address + offset) & 0xFFFFFFFF
+        head = self.disassembly.getBytes(entry, 8)
+        if not head or len(head) != 8:
+            return ()
+        personality, opcodes = struct.unpack("<II", bytes(head))
+        if personality & 0x80000000:
+            return ()  # compact model: no LSDA
+        lsda = entry + 8 + 4 * (opcodes >> 24)
+        data = self.disassembly.getBytes(lsda, 0x1000)
+        if not data:
+            return ()
+        return decodeExtabLandingPads(bytes(data), lsda, function_start)
 
     def _entryThumb(self, start, following):
         """The instruction set of an unwind entry whose start carries no Thumb bit, or None.
@@ -1182,20 +1356,85 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             return
         if addr in self._modes and self._modes[addr] != thumb:
             return
-        if addr not in self._strong_starts and not self._splitsA32Prologue(addr, thumb):
+        if thumb and not addr % 4 and addr not in self._strong_starts and self._literalTargets(addr, addr + 4):
+            # a pool word that a pc-relative load ahead of it reads (XXH64's primes after
+            # LZ4_XXH64_reset): its low half only looks like a push
+            return
+        if (
+            thumb
+            and addr not in self._strong_starts
+            and self._splitsA32Prologue(addr, thumb)
+            and self._endsFlowBefore(addr - 2, False)
+        ):
+            # the halfword is the second half of an A32 push right behind an A32 return
+            # (`bx lr; push {r4, lr}`): the A32 function opens there, not a T32 one here
+            self._bookPrologue(addr - 2, False)
+            return
+        entry = None
+        if addr not in self._strong_starts and (
+            not self._splitsA32Prologue(addr, thumb)
+            or self._afterT32Return(addr)
+            or not self._t32LiteralLoadAt(addr - 2)
+        ):
             entry = self.hoistedEntryBefore(addr, thumb)
             if entry is not None:
                 # the frame push of a function entered a few instructions earlier
+                self._noteSharedExits(entry, addr, thumb)
                 if entry not in self._strong_starts and entry not in self.candidates:
                     added = self.addPrologueCandidate(entry)
                     if added or entry in self.candidates:
                         self.noteMode(entry, thumb, MODE_SCAN)
                         self.setInitialCandidate(entry)
-                return
+                if not self._branchedInto(addr, thumb, below=entry):
+                    return
+                # a branch from ahead of the run enters at the push too: libgcc's
+                # `__aeabi_dsub` flips a sign and falls into `__adddf3`, which
+                # `__aeabi_drsub` branches to, so both are entries
+        if entry is None and addr not in self._strong_starts and self._conditionalBranchBefore(addr, thumb):
+            # a shrink-wrapped push no entry could be hoisted for: the check ahead of it leaves
+            # to the early exit of the function the push is in (zlib's inflateResetKeep,
+            # gzclearerr), and falls through into it
+            return
+        if thumb and addr not in self._strong_starts and self._endsInReturn(addr) and self._insideItBlock(addr - 2):
+            # a conditional return falls through into the push: no function ends on one, so
+            # the push belongs to the code ahead of it (libgcc's __aeabi_f2d after its
+            # `itt eq; bxeq lr` early out), unless the hoist above found where that code starts
+            return
         added = self.addPrologueCandidate(addr)
         if added or addr in self.candidates:
             self.noteMode(addr, thumb, MODE_SCAN)
             self.setInitialCandidate(addr)
+
+    def _noteSharedExits(self, entry, addr, thumb):
+        """Remembers the conditional branches of a hoisted run that leave backward, past its
+        entry: they reach the shared tail of the function before (libgcc's division-by-zero
+        handler), which that function owns."""
+        if not thumb:
+            return
+        data = self.disassembly.getBytes(entry, addr - entry)
+        if not data or len(data) != addr - entry:
+            return
+        for i_address, _size, mnemonic, op_str in self._hoistDecoder(True).disasm_lite(bytes(data), entry):
+            base, condition, _ = split_mnemonic(mnemonic)
+            if base != "b" or condition in (None, "al"):
+                continue
+            try:
+                target = int(op_str.rsplit("#", 1)[-1], 0)
+            except ValueError:
+                continue
+            if target < entry:
+                self._shared_exits.add((i_address, target))
+
+    def isSharedExit(self, source, target):
+        """Whether the branch from `source` to `target` is a hoisted check leaving for the
+        function before."""
+        return (source, target) in self._shared_exits
+
+    def _afterT32Return(self, addr):
+        # ``bx lr`` then a push.w reads as an A32 push too; the hoist decides, and it only
+        # accepts a T32 run with evidence that decodes exactly up to `addr`
+        data = self.disassembly.getBytes(addr - 2, 2)
+        return bool(data) and len(data) == 2 and int.from_bytes(data, "little") == T16_BX_LR
 
     def _splitsA32Prologue(self, addr, thumb):
         """Whether a T32 push at `addr` is the upper half of an A32 ``push {.., lr}`` word.
@@ -1208,6 +1447,42 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         data = self.disassembly.getBytes(addr - 2, 4)
         return bool(data) and len(data) == 4 and is_a32_prologue(int.from_bytes(data, "little"))
 
+    def _conditionalBranchBefore(self, addr, thumb):
+        """Whether the instruction right ahead of `addr` is a conditional branch at most
+        `_BRANCH_LOOKBACK` bytes back or anywhere ahead, which falls through to `addr`, and
+        not the upper half of a pool word."""
+        if not self._conditionalBranchAt(addr, thumb):
+            return False
+        return not self._literalTargets(addr - 4, addr, thumb)
+
+    def _conditionalBranchAt(self, addr, thumb):
+        if thumb:
+            data = self.disassembly.getBytes(addr - 2, 2)
+            if not data or len(data) != 2:
+                return False
+            halfword = int.from_bytes(data, "little")
+            if (halfword & 0xF000) != 0xD000 or (halfword >> 8) & 0xF >= 0xE:
+                return False
+            if self._secondT32Half(addr - 2):
+                return False
+            displacement = (halfword & 0xFF) - ((halfword & 0x80) << 1)
+            return -_BRANCH_LOOKBACK // 2 <= displacement < -2 or displacement >= 0
+        data = self.disassembly.getBytes(addr - 4, 4)
+        if not data or len(data) != 4:
+            return False
+        word = int.from_bytes(data, "little")
+        if word >> 28 >= 0xE or (word & 0x0F000000) != 0x0A000000:
+            return False
+        imm = word & 0xFFFFFF
+        imm -= (imm & 0x800000) << 1
+        return -_BRANCH_LOOKBACK // 4 <= imm < -2 or imm >= 0
+
+    def _t32LiteralLoadAt(self, address):
+        """Whether the halfword at `address` reads as a T16 ``ldr rt, [pc, #imm]``, which is
+        what the lower half of an A32 ``push {r4-r11, lr}`` looks like."""
+        data = self.disassembly.getBytes(address, 2)
+        return bool(data) and len(data) == 2 and (int.from_bytes(data, "little") & 0xF800) == 0x4800
+
     def _endsFlowBefore(self, addr, thumb):
         """Whether the instruction ending at `addr` is padding or does not fall through."""
         if thumb:
@@ -1217,10 +1492,13 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             hw0, hw1 = struct.unpack("<HH", data)
             if hw1 == 0 or hw1 == T16_LLD_FILL or hw1 in T16_NOPS or (hw1 & 0xF800) == 0xE000:
                 return True
+            if is_t32_prefix(hw0) and is_t32_return(hw0, hw1):
+                # `ldr.w pc, [sp], #4` (f85d fb04): its second half reads as a prefix itself
+                return True
             if is_t32_prefix(hw0) and not is_t32_prefix(hw1):
                 # a 32-bit instruction ends here: b.w, or a pop.w / ldr.w that loads pc
                 return ((hw0 & 0xF800) == 0xF000 and (hw1 & 0xD000) == 0x9000) or is_t32_return(hw0, hw1)
-            return is_t32_return(hw1)
+            return is_t32_return(hw1) and not self._insideItBlock(addr - 2)
         data = self.disassembly.getBytes(addr - 4, 4)
         if not data or len(data) != 4:
             return True
@@ -1233,6 +1511,39 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             or (word & 0x0FFFFFF0) == 0x012FFF10
             and (word & 0xF0000000) == 0xE0000000
         )
+
+    def _insideItBlock(self, address):
+        """Whether the T32 instruction at `address` is conditional through an IT ahead of it."""
+        # an IT block holds up to four instructions, three of them ahead of this one
+        # (one read covers every step back, where the image holds all of it)
+        window = self.disassembly.getBytes(address - 18, 22)
+        whole = window is not None and len(window) == 22
+        for back in range(2, 16, 2):
+            if whole:
+                data = window[18 - back :]
+            else:
+                data = self.disassembly.getBytes(address - back, back + 4)
+                if not data or len(data) < back + 2:
+                    return False
+            if data[1] != 0xBF or not data[0] & 0x0F:
+                continue
+            ahead = window[14 - back : 18 - back] if whole else self.disassembly.getBytes(address - back - 4, 4)
+            if ahead and len(ahead) == 4 and self._followsT32Prefix(ahead, 4):
+                # the second half of a 32-bit instruction
+                continue
+            # the IT covers as many instructions as its mask's lowest set bit says: 1 to 4
+            mask = data[0] & 0x0F
+            covered = 4 - (mask & -mask).bit_length() + 1
+            # the instruction at `address` may be 32 bits wide; whatever follows it is ignored
+            for index, item in enumerate(self._hoistDecoder(True).disasm_lite(bytes(data), address - back)):
+                if item[0] == address:
+                    if not 0 < index <= covered:
+                        break
+                    _base, condition, _ = split_mnemonic(item[2])
+                    return condition is not None and condition != "al"
+                if item[0] > address:
+                    break
+        return False
 
     def hoistedEntryBefore(self, addr, thumb):
         """Where a function starts whose frame push at `addr` code ahead of it falls into, or None.
@@ -1254,6 +1565,10 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         # the return may sit further back, behind the literal pool of the function before
         lowest = max(base, addr - 2 * HOISTED_ENTRY_WINDOW)
         start = addr - step
+        # the early-out block (`mov r0, #err; bx lr`) clang sinks between the checks and the
+        # push, which the checks branch over: its return ends right at the push, where the
+        # walk below never looks
+        early_out = thumb and self._endsInReturn(addr) and not self._insideItBlock(addr - 2)
         while start >= lowest:
             if self._endsFlowBefore(start, thumb):
                 break
@@ -1262,14 +1577,161 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             return None
         # the literal pool of the function before usually sits between its return and
         # this one's entry, so the run may begin anywhere behind that return
-        start = max(start, addr - HOISTED_ENTRY_WINDOW)
+        stop = start
+        start = max(start, addr - HOISTED_ENTRY_WINDOW - (_EARLY_OUT_REACH if early_out else 0))
+        if self._isArgumentSetupRun(stop, addr, thumb):
+            return stop
+        boundaries = self._instructionBoundaries(stop, addr, thumb) if thumb else None
+        pool = self._literalTargets(stop, addr, thumb) if thumb and boundaries is None else None
         while start < addr:
+            if boundaries is not None and start not in boundaries:
+                # the second half of a 32-bit instruction the code from the flow end decodes to
+                start += step
+                continue
             if start in self._strong_starts:
-                return None
-            if self._isHoistedEntry(start, addr, thumb):
+                # a stated entry whose code runs into the push owns it
+                return start if self._isHoistedEntry(start, addr, thumb, early_out, _always) else None
+            if start != stop and thumb and self._fallsInto(start):
+                start += step
+                continue
+            if boundaries is None and thumb and start != stop and not self._opensAfterPool(start, stop, pool):
+                # no decode from the flow end reaches the push (a literal pool sits there), so
+                # the run has to open right behind that pool, padding or a flow end, not behind
+                # an instruction that falls into it or inside a 32-bit one
+                start += step
+                continue
+            if self._isHoistedEntry(start, addr, thumb, early_out, self._standsAlone(start, stop, thumb)):
                 return start
             start += step
+        # behind the literal pool of the function before, which its loads all read
+        for start in range(addr - step, addr - 9, -step):
+            if start > stop and not start % 4 and self._isArgumentSetupRun(start, addr, thumb):
+                pool = self._literalTargets(stop, start, thumb)
+                if all(word in pool or self.isPadding(word, thumb) for word in range(stop, start, 4)):
+                    return start
         return None
+
+    def _opensAfterPool(self, start, stop, pool):
+        """Whether `start` sits right behind a pool word, padding or an instruction that ends
+        flow, and not inside a 32-bit instruction."""
+        if start - 4 >= stop and start - 4 in pool:
+            return True
+        if self._secondT32Half(start):
+            return False
+        return self.isPadding(start - 2, True) or self._endsFlowBefore(start, True)
+
+    def _secondT32Half(self, address):
+        """Whether the halfword at `address` follows a T32 prefix that starts an instruction."""
+        data = self.disassembly.getBytes(address - 4, 4)
+        if not data or len(data) != 4:
+            return False
+        hw0, hw1 = struct.unpack("<HH", data)
+        return is_t32_prefix(hw1) and not is_t32_prefix(hw0)
+
+    def _instructionBoundaries(self, low, high, thumb):
+        """Where instructions start when [low, high) decodes exactly up to `high`, else None."""
+        data = self.disassembly.getBytes(low, high - low)
+        if not data or len(data) != high - low:
+            return None
+        boundaries = set()
+        end = low
+        for i_address, i_size, _mnemonic, _op_str in self._hoistDecoder(thumb).disasm_lite(bytes(data), low):
+            if i_address != end:
+                return None
+            boundaries.add(i_address)
+            end = i_address + i_size
+        return boundaries if end == high else None
+
+    def _isArgumentSetupRun(self, start, addr, thumb=True):
+        """Whether one or two instructions right behind a return or fill only derive a
+        value from the argument registers before the push at `addr`.
+
+        GCC schedules `add.w r3, r1, #48`, `mov r1, #0` or `ldr r3, [r0, #20]` ahead of the
+        frame push. Nothing but a literal pool of the function before can sit in that spot
+        otherwise, and a pool is read by that function's pc-relative loads, which are looked
+        for."""
+        if not 0 < addr - start <= 8:
+            return False
+        data = self.disassembly.getBytes(start, addr - start)
+        if not data or len(data) != addr - start or self._mappingKind(start) == "d":
+            return False
+        run = list(self._hoistDecoder(thumb).disasm_lite(bytes(data), start))
+        if not run or len(run) > 2 or sum(item[1] for item in run) != addr - start:
+            return False
+        for index, (_address, _size, mnemonic, op_str) in enumerate(run):
+            base, condition, _ = split_mnemonic(mnemonic)
+            if not index and condition in (None, "al") and self._isVarargSpill(base, op_str):
+                continue
+            if condition not in (None, "al") or base not in _ARGUMENT_SETUP_BASES:
+                return False
+            registers = _REGISTER_RE.findall(op_str)
+            if "[pc" in op_str and base == "ldr" and registers[-1:] == ["pc"]:
+                # a literal load into a scratch register (the GOT offset of the guard)
+                registers = registers[:-1]
+            if not registers or any(register not in _ARGUMENT_REGISTERS for register in registers):
+                return False
+        return not self._literalLoadsInto(start, addr, thumb)
+
+    @staticmethod
+    def _isVarargSpill(base, op_str):
+        """`push {r1, r2, r3}` or `sub sp, #8`: a variadic function's spill of the argument
+        registers, which GCC and clang place ahead of the frame push."""
+        if base in ("push", "stmdb", "stmfd"):
+            registers = op_str.rsplit("{", 1)[-1].rstrip("}").replace(" ", "")
+            if op_str.startswith("sp!,") or base == "push":
+                listed = [item for item in registers.split(",") if item]
+                return bool(listed) and all(item in ("r0", "r1", "r2", "r3") for item in listed)
+            return False
+        if base == "sub":
+            operands = [item.strip() for item in op_str.split(",")]
+            if operands[0] != "sp" or operands[-1][:1] != "#" or any(item != "sp" for item in operands[1:-1]):
+                return False
+            try:
+                return 0 < int(operands[-1][1:], 0) <= _VARARG_SPILL_MAX
+            except ValueError:
+                return False
+        return False
+
+    def _literalLoadsInto(self, low, high, thumb=True):
+        """Whether a pc-relative load in the window ahead of `low` reads a word in [low, high)."""
+        return bool(self._literalTargets(low, high, thumb))
+
+    def _literalTargets(self, low, high, thumb=True):
+        """The words in [low, high) that a pc-relative load in the window ahead of `low` reads."""
+        found = set()
+        window_start = max(self.disassembly.binary_info.base_addr, low - _LITERAL_LOOKBACK * (1 if thumb else 4)) & ~1
+        data = self.disassembly.getBytes(window_start, low - window_start)
+        if not data:
+            return found
+        if not thumb:
+            # `ldr rt, [pc, #+-imm12]` and `vldr dd, [pc, #+-imm8*4]`, at any condition
+            for offset in _screenedOffsets(data, (-(window_start)) % 4, 4, _A32_LITERAL_HIGH):
+                word = int.from_bytes(data[offset : offset + 4], "little")
+                pc = window_start + offset + 8
+                if (word & 0x0F7F0000) == 0x051F0000:
+                    displacement = word & 0xFFF
+                elif (word & 0x0F3F0E00) == 0x0D1F0A00:
+                    displacement = (word & 0xFF) * 4
+                else:
+                    continue
+                target = pc + displacement if word & 0x00800000 else pc - displacement
+                if low <= target < high:
+                    found.add(target)
+            return found
+        for offset in _screenedOffsets(data, 0, 2, _THUMB_LITERAL_HIGH):
+            halfword = data[offset] | (data[offset + 1] << 8)
+            address = window_start + offset
+            if (halfword & 0xF800) == 0x4800:
+                target = ((address + 4) & ~3) + (halfword & 0xFF) * 4
+            elif halfword in (0xF8DF, 0xF85F) and offset + 3 < len(data):
+                second = data[offset + 2] | (data[offset + 3] << 8)
+                displacement = second & 0xFFF
+                target = ((address + 4) & ~3) + (displacement if halfword == 0xF8DF else -displacement)
+            else:
+                continue
+            if low <= target < high:
+                found.add(target)
+        return found
 
     def _hoistDecoder(self, thumb):
         if self._hoist_capstone is None:
@@ -1279,14 +1741,88 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             }
         return self._hoist_capstone[thumb]
 
-    def _isHoistedEntry(self, start, addr, thumb):
+    def _fallsInto(self, addr):
+        """Whether a T32 conditional branch or compare-and-branch ends right at `addr`, so that
+        the code there is the not-taken path of something ahead of it."""
+        data = self.disassembly.getBytes(addr - 2, 2)
+        if not data or len(data) != 2:
+            return False
+        halfword = int.from_bytes(data, "little")
+        if (halfword & 0xF000) == 0xD000 and (halfword & 0x0F00) < 0x0E00:
+            return True
+        return (halfword & 0xF500) == 0xB100 or self._insideItBlock(addr - 2)
+
+    def _endsInReturn(self, addr):
+        data = self.disassembly.getBytes(addr - 2, 2)
+        return bool(data) and len(data) == 2 and is_t32_return(int.from_bytes(data, "little"))
+
+    def _standsAlone(self, start, stop, thumb):
+        """A deferred test that `start` opens a routine of its own: right behind a flow end
+        and not the target of a branch from the code before. Only that lets a hoisted check
+        branch back into the function before, which shrink-wrapped code also does to its own
+        early exit from the middle of a function."""
+
+        def test():
+            return start == stop and not self._branchedInto(start, thumb)
+
+        return test
+
+    def _branchedInto(self, addr, thumb, below=None):
+        """Whether a direct branch encoded in the `_BRANCH_LOOKBACK` bytes ahead of `addr`
+        (and ahead of `below`, when given) targets it. Every alignment is read, so it can see
+        branches that are not there."""
+        low = max(self.disassembly.binary_info.base_addr, addr - _BRANCH_LOOKBACK) & ~1
+        high = addr if below is None else min(addr, below)
+        if high <= low:
+            return False
+        data = self.disassembly.getBytes(low, high - low)
+        if not data:
+            return False
+        if not thumb:
+            start = (addr - low) % 4
+            for offset in _screenedOffsets(data, start, 4, _A32_BRANCH_HIGH):
+                word = int.from_bytes(data[offset : offset + 4], "little")
+                if (word & 0x0E000000) == 0x0A000000 and word >> 28 != 0xF:
+                    imm = word & 0xFFFFFF
+                    imm -= (imm & 0x800000) << 1
+                    if low + offset + 8 + imm * 4 == addr:
+                        return True
+            return False
+        for offset in _screenedOffsets(data, 0, 2, _THUMB_BRANCH_HIGH):
+            pc = low + offset + 4
+            hw = data[offset] | (data[offset + 1] << 8)
+            target = None
+            if (hw & 0xF000) == 0xD000 and (hw & 0x0F00) < 0x0E00:
+                imm = hw & 0xFF
+                target = pc + ((imm - ((imm & 0x80) << 1)) << 1)
+            elif (hw & 0xF800) == 0xE000:
+                imm = hw & 0x7FF
+                target = pc + ((imm - ((imm & 0x400) << 1)) << 1)
+            elif (hw & 0xF500) == 0xB100:
+                target = pc + (((hw >> 9) & 1) << 6 | ((hw >> 3) & 0x1F) << 1)
+            elif (hw & 0xF800) == 0xF000 and offset + 3 < len(data):
+                hw2 = data[offset + 2] | (data[offset + 3] << 8)
+                sign = (hw >> 10) & 1
+                j1, j2 = (hw2 >> 13) & 1, (hw2 >> 11) & 1
+                if (hw2 & 0xD000) == 0x8000 and (hw >> 6) & 0xF < 0xE:
+                    imm = sign << 20 | j2 << 19 | j1 << 18 | (hw & 0x3F) << 12 | (hw2 & 0x7FF) << 1
+                    target = pc + imm - ((imm & 0x100000) << 1)
+                elif (hw2 & 0xD000) == 0x9000:
+                    i1, i2 = 1 - (j1 ^ sign), 1 - (j2 ^ sign)
+                    imm = sign << 24 | i1 << 23 | i2 << 22 | (hw & 0x3FF) << 12 | (hw2 & 0x7FF) << 1
+                    target = pc + imm - ((imm & 0x1000000) << 1)
+            if target == addr:
+                return True
+        return False
+
+    def _isHoistedEntry(self, start, addr, thumb, early_out=False, may_leave_backward=None):
         data = self.disassembly.getBytes(start, addr - start)
         if not data or len(data) != addr - start or self._mappingKind(start) == "d":
             return False
         run = list(self._hoistDecoder(thumb).disasm_lite(bytes(data), start))
         if not run or sum(instruction[1] for instruction in run) != addr - start:
             return False
-        verdict = self._isHoistedRun(run, start, addr, thumb, data)
+        verdict = self._isHoistedRun(run, start, addr, thumb, data, early_out, may_leave_backward)
         if verdict is None:
             # a compare whose flags only the code behind the push reads: the push leaves them
             verdict = self._flagsReadAfter(addr, thumb)
@@ -1307,11 +1843,12 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         return False
 
     @staticmethod
-    def _isHoistedRun(run, start, addr, thumb, data):
+    def _isHoistedRun(run, start, addr, thumb, data, early_out=False, may_leave_backward=None):
         """True when the run is code ahead of a push, False when it is not, and None when
         it is otherwise acceptable but rests on a compare whose flags are read later."""
         flags_set = False
         evidence = False
+        reaches_push = False
         for i_address, i_size, i_mnemonic, i_op_str in run:
             base, condition, sets_flags = split_mnemonic(i_mnemonic)
             conditional = condition is not None and condition != "al"
@@ -1333,11 +1870,23 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                     target = int(target, 0)
                 except ValueError:
                     return False
-                if not (conditional or base != "b") or not addr < target < addr + _HOISTED_BRANCH_REACH:
-                    return False
+                low = i_address if early_out else addr
+                if not (conditional or base != "b") or not low < target < addr + _HOISTED_BRANCH_REACH:
+                    # a check that branches back past the run's start leaves for a shared
+                    # handler of the function before (libgcc's division-by-zero tail)
+                    leaves_backward = (
+                        conditional
+                        and flags_set
+                        and target < start
+                        and may_leave_backward is not None
+                        and may_leave_backward()
+                    )
+                    if not (early_out and target == addr) and not leaves_backward:
+                        return False
+                reaches_push = reaches_push or target >= addr
                 evidence = evidence or flags_set or base != "b"
             elif base in ("bx", "bxns") or i_op_str.startswith("pc"):
-                if not conditional or i_op_str != "lr":
+                if i_op_str != "lr" or not (conditional or (early_out and reaches_push)):
                     return False
                 evidence = True
             elif "[pc" in i_op_str:
@@ -1426,6 +1975,8 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             if base + size <= self.gap_pointer:
                 return None
             thumb = self.isThumb(self.gap_pointer)
+            if thumb and self._opensA32Run(self.gap_pointer):
+                thumb = False
             step = T16_INSTRUCTION_SIZE if thumb else A32_INSTRUCTION_SIZE
             self.gap_pointer = (self.gap_pointer + step - 1) & ~(step - 1)
             addr = self.gap_pointer
@@ -1443,6 +1994,17 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                 continue
             if self.isPadding(addr, thumb):
                 self.gap_pointer += step
+                continue
+            if addr in self._exidx_landing_pads:
+                # interior to the function whose index entry declares it: resume at the next entry
+                following = bisect.bisect_right(self._exidx_starts, addr)
+                self.gap_pointer = self._exidx_starts[following] if following < len(self._exidx_starts) else addr + step
+                continue
+            owned_until = self._extabRangeEnd(addr)
+            if owned_until is not None:
+                # inside a function whose own unwind record spans it (an unreferenced block GCC
+                # left behind a noreturn call, its landing pads): not an entry
+                self.gap_pointer = owned_until
                 continue
             if self._go_span[0] <= addr < self._go_span[1]:
                 # pclntab lists every function of the Go text: what is left between them

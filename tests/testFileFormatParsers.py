@@ -88,9 +88,10 @@ class SmdaIntegrationTestSuite(unittest.TestCase):
         assert pe_header.dos_header.magic == 0x5A4D
         assert pe_header.header.machine == 0x14C
         controlled_disassembly = disasm._disassemble(binary_info)
-        assert controlled_disassembly.num_functions == 33
+        # 32: the dead tail behind the entry point's ExitProcess call is not a function
+        assert controlled_disassembly.num_functions == 32
         cutwail_unmapped_disassembly = disasm.disassembleUnmappedBuffer(cutwail_binary)
-        assert cutwail_unmapped_disassembly.num_functions == 33
+        assert cutwail_unmapped_disassembly.num_functions == 32
         assert cutwail_unmapped_disassembly.getFunction(0x4001730).function_name == "original_entry_point"
 
     def testPeExportLabelExtraction(self):
@@ -166,7 +167,9 @@ class SmdaIntegrationTestSuite(unittest.TestCase):
         binary_info.oep = binary_info.getOep()
         disasm._disassemble(binary_info)
         komplex_unmapped_disassembly = disasm.disassembleUnmappedBuffer(komplex_binary)
-        self.assertEqual(komplex_unmapped_disassembly.num_functions, 211)
+        # the 92 LC_FUNCTION_STARTS entries plus the 96 __stubs/__stub_helper entries; the C++
+        # landing pads compact unwind declares stay inside their functions
+        self.assertEqual(komplex_unmapped_disassembly.num_functions, 188)
 
     def _decrypt_xored_file(self, fixture_name):
         with open(os.path.join(config.PROJECT_ROOT, "tests", fixture_name), "rb") as f_binary:
@@ -646,7 +649,9 @@ class SmdaIntegrationTestSuite(unittest.TestCase):
                 # follows. Reading all 11 table entries instead of one makes 0x408829 (x64)
                 # a basic block of the function that jumps to it, where it used to be
                 # unreachable and got promoted to a function of its own. Nothing calls it.
-                self.assertEqual(report.num_functions, 150)
+                # 151 for x64: `_fini` (0x40d5f6, all of .fini) behind the last .text code is
+                # reached now that the tail gap opens behind the last code byte.
+                self.assertEqual(report.num_functions, 151 if bitness == 64 else 150)
 
 
 if __name__ == "__main__":
