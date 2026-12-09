@@ -76,9 +76,8 @@ past roughly six lines it belongs in the PR the entry links.
 - **(core)** The new checks cost time. A call into a local function now walks the callee to decide whether it
   returns, unless the code after the call uses the result; unwind-record checks run per branch where an image has
   records; ARM reads literal pools and IT blocks around candidate entries. *Measured under callgrind on the gate
-  fixtures:* +2.6% instructions in total, +2.4 to +6.3% on seven
-  fixtures, the other four within 0.6%. *Measured by
-  the Malpedia benchmark (155 files, Python 3.11, same runner):* median paired time per file +12.8%.
+  fixtures:* +2.6% instructions in total, +2.4 to +6.3% on seven fixtures, the other four within 0.6%. *Measured
+  by the Malpedia benchmark (155 files, Python 3.11, same runner):* median paired time per file +12.8%.
 
 ### Deprecated
 
