@@ -1209,6 +1209,17 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         """Whether a relocated slot in code is an entry of a mingw `__CTOR_LIST__`, which the
         linker places in .text as -1, the constructor pointers, 0."""
         sentinel = (1 << (8 * pointer_size)) - 1
+        # Delphi keeps its tables in .text, so this is asked for tens of thousands of slots:
+        # the 64 words ahead are read at once where the image holds all of them
+        span = 64 * pointer_size
+        raw = self.disassembly.getBytes(slot - span, span)
+        if raw is not None and len(raw) == span:
+            for value in reversed(struct.unpack(("<64Q" if pointer_size == 8 else "<64I"), raw)):
+                if value == sentinel:
+                    return True
+                if not value:
+                    return False
+            return False
         position = slot - pointer_size
         for _ in range(64):
             raw = self.disassembly.getBytes(position, pointer_size)
