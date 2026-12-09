@@ -350,3 +350,34 @@ class SmdaEscaperRangeTestSuite(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Moffs64TestSuite(unittest.TestCase):
+    """The byte-level moffs64 test must agree with capstone's disp_size."""
+
+    def test_matches_capstone_disp_size(self):
+        import itertools
+
+        from capstone import CS_ARCH_X86, CS_MODE_64, Cs
+
+        from smda.intel.IntelInstructionEscaper import _hasMoffs64
+
+        capstone = Cs(CS_ARCH_X86, CS_MODE_64)
+        capstone.detail = True
+        prefixes = [b"", b"\x48", b"\x67", b"\x66", b"\x64", b"\x2e\x48", b"\x48\x2e", b"\x67\x48", b"\xf3\x41"]
+        opcodes = [b"\xa0", b"\xa1", b"\xa2", b"\xa3", b"\x8b\x04\x25", b"\x89\x04\x25", b"\xa4"]
+        checked = 0
+        for prefix, opcode in itertools.product(prefixes, opcodes):
+            decoded = next(capstone.disasm(prefix + opcode + bytes(range(1, 9)) + b"\x90" * 4, 0x1000), None)
+            if decoded is None:
+                continue
+            stored = bytes(decoded.bytes)
+            self.assertEqual(decoded.disp_size == 8, _hasMoffs64(stored.hex()), stored.hex())
+            checked += 1
+        self.assertGreater(checked, 40)
+
+    def test_leaves_wait_prefixed_bytes_to_capstone(self):
+        from smda.intel.IntelInstructionEscaper import _hasMoffs64
+
+        self.assertIsNone(_hasMoffs64("9b48a10807060504030201"))
+        self.assertFalse(_hasMoffs64("48a1080706"))

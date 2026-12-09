@@ -47,6 +47,30 @@ _ALL_JUMP_MNEMONICS = _JUMP_CALL_MNEMONICS | _COND_JUMP_MNEMONICS
 _IMMEDIATE_RE = re.compile(r"0x[0-9a-fA-F]{1,16}")
 _PTR_REF_RE = re.compile(r"\[(rip (\+|\-) )?(?P<dword_offset>0x[a-fA-F0-9]+)\]")
 
+# legacy prefixes and REX, in any order as capstone accepts them
+_PREFIX_BYTES = frozenset(b"\x26\x2e\x36\x3e\x64\x65\x66\x67\xf0\xf2\xf3" + bytes(range(0x40, 0x50)))
+
+
+def _hasMoffs64(hex_bytes):
+    """True if the instruction is a moffs64 mov (A0-A3 without a 67 prefix, full 8-byte offset),
+    None if the bytes start with a WAIT that capstone would split off (left to getDetailed())."""
+    try:
+        raw = bytes.fromhex(hex_bytes or "")
+    except ValueError:
+        return None
+    index = 0
+    length = len(raw)
+    address_size = False
+    while index < length:
+        byte = raw[index]
+        if byte == 0x9B:
+            return None
+        if byte not in _PREFIX_BYTES:
+            break
+        address_size |= byte == 0x67
+        index += 1
+    return not address_size and index < length and 0xA0 <= raw[index] <= 0xA3 and length - index - 1 >= 8
+
 
 class IntelInstructionEscaper:
     """Escaper to abstract information from disassembled instructions. Based on capstone disassembly.
@@ -2270,18 +2294,30 @@ class IntelInstructionEscaper:
         if addr_match:
             offset = int(addr_match.group("dword_offset"), 16)
             disp_size = 4
-            was_detailed = getattr(ins, "detailed", None) is not None
-            try:
-                if ins.getDetailed().disp_size == 8:
+            function = getattr(ins, "smda_function", None)
+            report = function.smda_report if function is not None else None
+            moffs64 = None
+            if report is not None and report.architecture in (None, "intel") and report.capstone is None:
+                # only the moffs64 forms (A0-A3 in 64-bit mode, no 67 address-size prefix) carry
+                # an 8-byte displacement; reading that off the bytes matches capstone's disp_size
+                # without a full detail decode per pointer operand
+                moffs64 = _hasMoffs64(ins.bytes) if report.bitness == 64 else False
+            if moffs64 is not None:
+                if moffs64:
                     disp_size = 8
-            except (AttributeError, AssertionError, NotImplementedError, ValueError):
-                # ValueError: getDetailed() raises it when the stored bytes do not decode;
-                # fall back to the default 32-bit displacement rather than crash here.
-                pass
-            if not was_detailed:
-                # pic hashing reaches here for every pointer operand of the report; left cached,
-                # capstone's full detail, kilobytes of ctypes objects, stays on each of them
-                ins.detailed = None
+            else:
+                was_detailed = getattr(ins, "detailed", None) is not None
+                try:
+                    if ins.getDetailed().disp_size == 8:
+                        disp_size = 8
+                except (AttributeError, AssertionError, NotImplementedError, ValueError):
+                    # ValueError: getDetailed() raises it when the stored bytes do not decode;
+                    # fall back to the default 32-bit displacement rather than crash here.
+                    pass
+                if not was_detailed:
+                    # left cached, capstone's full detail, kilobytes of ctypes objects, stays
+                    # on each instruction
+                    ins.detailed = None
             pack_format = "<Q" if disp_size == 8 else "<I"
             if "rip -" in ins.operands:
                 # two's complement must use the displacement's own width; hardcoding

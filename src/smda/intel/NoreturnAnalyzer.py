@@ -21,6 +21,9 @@ MAX_WALK_INSTRUCTIONS = 400
 MAX_CALL_DEPTH = 8
 # how far ahead one decode reaches
 _RUN_WINDOW = 128
+# capstone decodes the whole window up front, and a run is half a window on the median: the rest
+# is decoded again by the run that continues it
+_RUN_COUNT = 16
 # what the walk does with an instruction, decided once when it is decoded
 _PLAIN, _RETURN, _TRAP, _STACK_SWITCH, _JUMP, _BRANCH, _CALL = range(7)
 _KINDS = {
@@ -103,7 +106,7 @@ class NoreturnAnalyzer:
         decoded = self._decoded
         first = None
         for address, size, mnemonic, op_str in capstone.disasm_lite(
-            self._d._getDisasmWindowBuffer(addr, _RUN_WINDOW), addr
+            self._d._getDisasmWindowBuffer(addr, _RUN_WINDOW), addr, _RUN_COUNT
         ):
             if address in decoded:
                 break
