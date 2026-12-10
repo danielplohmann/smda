@@ -182,6 +182,7 @@ class PaddedExtentResumeTest(unittest.TestCase):
         manager = managerAt(0x401100, bufferWithCode(0x401100, code))
         manager.capstone = Cs(CS_ARCH_X86, CS_MODE_64)
         manager.failed_gap_extent_end = extent_end
+        manager.failed_gap_is_stub = True
         return manager
 
     def testNopPaddingAfterTheFailedCodeNamesTheAlignedAddress(self):
@@ -193,13 +194,15 @@ class PaddedExtentResumeTest(unittest.TestCase):
     def testAnAlignedEndWithNoPaddingNamesNothing(self):
         """A misdecoded candidate ends wherever its overlap with real code happens to end, and that
         is as often 16-aligned inside a function as anywhere else; padding is what marks a boundary."""
-        manager = self._manager(b"\x90" * 0x20, 0x401110)
+        manager = self._manager(b"\x90" * 0x30, 0x401120)
         self.assertIsNone(manager._failedGapResumeTarget())
 
     def testSomethingOtherThanPaddingBeforeTheAlignedAddressNamesNothing(self):
         # jmp short; mov eax, 1 -- code, not padding, follows what the candidate decoded
         manager = self._manager(b"\xeb\xfe\xb8\x01\x00\x00\x00", 0x401102)
-        self.assertIsNone(manager._failedGapResumeTarget())
+        self.assertIsNone(manager._paddedExtentEnd(0x401102, 0x401100, manager.disassembly.binary_info.base_addr))
+        # a run this short that ends in a jmp is a stub of its own: the scan goes on behind it
+        self.assertEqual(manager._failedGapResumeTarget(), 0x401102)
 
     def testTheExtentIsOnlyUsedForTheCandidateItWasRecordedFor(self):
         code = b"\xeb\xfe" + b"\x0f\x1f\x84\x00\x00\x00\x00\x00" + b"\x66\x0f\x1f\x44\x00\x00"

@@ -283,6 +283,8 @@ INT80_EXIT_NUMBERS = {1, 252}  # exit, exit_group
 
 # hoisted membership tables for the per-instruction dispatch in analyzeInstruction()
 _TRAP_TERMINATOR_INS = TRAP_INS | SYSTEM_RETURN_INS
+# `00 00`: what zeroed data decodes to
+_ZERO_FILL_OPERANDS = frozenset(("byte ptr [rax], al", "byte ptr [eax], al"))
 _SYSCALL_INS = frozenset({"syscall"})
 
 _KIND_CALL, _KIND_JMP, _KIND_LOOP, _KIND_CJMP, _KIND_RET, _KIND_TRAP, _KIND_SYSCALL = range(7)
@@ -740,8 +742,9 @@ class X86Backend(ArchBackend):
                 # a multi-byte filler is alignment in front of the next function; the nop the
                 # x64 Windows unwinder wants after a call is a single byte
                 return False
-            if ins_addr in candidates:
-                # the run has reached the next function
+            if any(address in candidates for address in range(ins_addr, ins_addr + ins_size)):
+                # the run has reached the next function, or decodes across its entry (clang's
+                # sanitizer signature in front of a function reads as instructions)
                 return False
             if mnemonic == "nop" or (mnemonic == "xchg" and op_str == "ax, ax"):
                 # Go places a nop in front of its re-entry jump, and an x64 Windows epilogue
@@ -828,9 +831,45 @@ class X86Backend(ArchBackend):
             or fc_manager.declaredFdeRangeContaining(target)
             or X86Backend._looksLikeRelativeTable(d, target, state.start_addr)
             or not fc_manager.sharesSection(state.start_addr, target)
+            or X86Backend._looksLikeStringLiteral(d, target)
+            or not X86Backend._decodesAsEntry(d, target)
         ):
             return
         fc_manager.addCandidate(target)
+
+    @staticmethod
+    def _decodesAsEntry(d, target):
+        """Whether the first instructions at target read as code: no zero-byte filler, no trap
+        and no decode failure before the first few instructions are through."""
+        decoded = 0
+        for _address, _size, mnemonic, op_str in d.capstone.disasm_lite(
+            d._getDisasmWindowBuffer(target, 24), target, 4
+        ):
+            if mnemonic in TRAP_INS or (mnemonic == "add" and op_str in _ZERO_FILL_OPERANDS):
+                return False
+            decoded += 1
+            if mnemonic in RET_INS or mnemonic in ("jmp", "call"):
+                # a trap may follow a call that does not return
+                return True
+        return decoded == 4
+
+    @staticmethod
+    def _looksLikeStringLiteral(d, target):
+        """Whether target is the payload of a string constant kept in the code.
+
+        Delphi x64 keeps its string literals in the code section behind a 16-byte header, which
+        makes every payload 16-aligned; the header's reference count of -1 marks a constant. Text
+        reads as ASCII, or as UTF-16 with every second byte zero."""
+        around = d.disassembly.getBytes(target - 8, 16)
+        if not around or len(around) < 16:
+            return False
+        if around[:4] == b"\xff\xff\xff\xff" and 0 < int.from_bytes(around[4:8], "little") < 0x10000:
+            return True
+        text = around[8:]
+        if all(0x20 <= byte < 0x7F for byte in text[::2]) and not any(text[1::2]):
+            return True
+        # a register-push prologue (`AWAVAUAT`) is printable too, but has no lowercase or space
+        return all(0x20 <= byte < 0x7F for byte in text) and any(byte == 0x20 or 0x61 <= byte <= 0x7A for byte in text)
 
     @staticmethod
     def _looksLikeRelativeTable(d, target, start_addr):
@@ -971,9 +1010,12 @@ class X86Backend(ArchBackend):
                 d, state.start_addr, i_address, jump_destination
             ):
                 # case = "TAILCALL-OUT-OF-RANGE?": the function's own unwind record ends before
-                # the target, so the branch leaves it
+                # the target, so the branch leaves it. Without a record of its own, the branch
+                # only crosses another routine's start, which nearly any forward branch does in an
+                # image with records: that says nothing about whether this is code at all
                 d.fc_manager.addCandidate(jump_destination)
-                state.setSanelyEnding(True)
+                if self._ownDeclaredExtent(d, state.start_addr) is not None:
+                    state.setSanelyEnding(True)
             elif jump_destination != state.start_addr and self._leavesForPaddedEntry(
                 d, state, i_address, jump_destination
             ):
@@ -1093,6 +1135,16 @@ class X86Backend(ArchBackend):
             d.tailcall_analyzer.addJump(i_address, jump_destination)
             if dereferenced is not None:
                 self._handleApiJumpTarget(d, state, i_address, jump_destination, dereferenced)
+        elif (
+            i_op_str.startswith("0x")
+            and self._jumpsOntoOwnCode(d, i_address + i_size, int(i_op_str, 16))
+            and not (state.isFirstInstruction() and self._straightRunReturns(d, i_address + i_size))
+        ):
+            # case = "JUMP-TO-NEXT": `jmp $+N` onto the next instruction (MSVC's delay-load
+            # thunks end their unwind record right behind one) only continues the code; as the
+            # first instruction in front of code that returns, it tail-calls the function behind
+            state.addBlockToQueue(i_address + i_size)
+            state.addCodeRef(i_address, i_address + i_size, by_jump=True)
         elif i_op_str.startswith("0x"):
             jump_destination = int(i_op_str, 16)
             d.tailcall_analyzer.addJump(i_address, jump_destination)
@@ -1252,6 +1304,30 @@ class X86Backend(ArchBackend):
         )
 
     @staticmethod
+    def _jumpsOntoOwnCode(d, next_address, target):
+        """Whether a jump to the very next instruction just continues the function: it does
+        unless something says a function starts there (clang -Os tail-jumps to the one behind)."""
+        fcm = d.fc_manager
+        return (
+            target == next_address
+            and next_address not in d.disassembly.functions
+            and next_address not in fcm.getFunctionStartCandidates()
+            and not fcm.isDeclaredRoutineStart(next_address)
+            and (not fcm._pdata_ranges or fcm.primaryExceptionExtent(next_address) is None)
+        )
+
+    @staticmethod
+    def _ownDeclaredExtent(d, start_addr):
+        """The range the function's own unwind record declares, or None."""
+        fcm = d.fc_manager
+        own = None
+        if fcm.config.USE_ELF_FDE_INTERIOR_GAPS and fcm.isDeclaredRoutineStart(start_addr):
+            own = fcm.declaredRoutineExtent(start_addr)
+        if own is None and fcm._pdata_ranges and fcm._pdataInteriorRefusalEnabled():
+            own = fcm.primaryExceptionExtent(start_addr)
+        return own
+
+    @staticmethod
     def _leavesOwnDeclaredRange(d, start_addr, source, target):
         """Whether a branch from `source` to `target` leaves the function at `start_addr`.
 
@@ -1263,11 +1339,11 @@ class X86Backend(ArchBackend):
         if not fcm._pdata_ranges and not fcm.sortedDeclaredRoutineStarts():
             # no unwind records: nothing below can find a range to leave
             return False
-        own = None
-        if fcm.config.USE_ELF_FDE_INTERIOR_GAPS and fcm.isDeclaredRoutineStart(start_addr):
-            own = fcm.declaredRoutineExtent(start_addr)
-        if own is None and fcm._pdata_ranges and fcm._pdataInteriorRefusalEnabled():
-            own = fcm.primaryExceptionExtent(start_addr)
+        own = X86Backend._ownDeclaredExtent(d, start_addr)
+        if own is not None and not own[0] <= source < own[1]:
+            # the branch is already outside the record: the record is too short (a function
+            # patched longer than its unwind data) and says nothing about where it may go
+            own = None
         if own is not None and own[0] <= target < own[1]:
             return False
         if own is None and not fcm.declaredRoutineStartBetween(min(source, target), max(source, target), start_addr):
@@ -1275,7 +1351,11 @@ class X86Backend(ArchBackend):
         if target in fcm.ehFrameFragmentStarts():
             return False
         fragment = fcm.declaredFdeRangeContaining(target)
-        if fragment is not None and fragment[0] in fcm.ehFrameFragmentStarts():
+        if fragment is not None and (
+            fragment[0] in fcm.ehFrameFragmentStarts()
+            # inside an FDE that opens no routine of its own: a split-off part, not an entry
+            or (fragment[0] < target and not fcm.isDeclaredRoutineStart(fragment[0]))
+        ):
             return False
         if fcm._pdata_ranges:
             record = fcm.declaredExceptionRangeContaining(target)
@@ -1861,11 +1941,13 @@ class X86Backend(ArchBackend):
                 return True
             return False
         own_extent = fcm.primaryExceptionExtent(start_addr)
-        if own_extent is not None and (
-            (own_extent[1] == i_address and not fcm.isPdataFragmentStart(i_address))
-            # an instruction that runs across the record's end is filler decoded as code: no
-            # instruction of the function itself straddles the end the unwinder gives it
-            or (i_address < own_extent[1] < i_address + i_size)
+        if (
+            own_extent is not None
+            and own_extent[1] == i_address
+            and not fcm.isPdataFragmentStart(i_address)
+            # only a call that never returns (or mingw -O0's `nop` behind one) runs out of a
+            # function; plain code running on past the record says the record is too short
+            and (previous_mnemonic == "call" or previous_mnemonic.endswith("nop"))
         ):
             # running out of the own RUNTIME_FUNCTION: whatever came last (a call that never
             # returns, mingw -O0's `nop` behind it, MSVC's rethrow in a catch funclet) ended

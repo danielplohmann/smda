@@ -25,7 +25,13 @@ _RUN_WINDOW = 128
 # is decoded again by the run that continues it
 _RUN_COUNT = 16
 # what the walk does with an instruction, decided once when it is decoded
-_PLAIN, _RETURN, _TRAP, _STACK_SWITCH, _JUMP, _BRANCH, _CALL = range(7)
+_PLAIN, _RETURN, _TRAP, _STACK_SWITCH, _JUMP, _BRANCH, _CALL, _UNDECIDED = range(8)
+# `int3` and `hlt` raise an exception a handler can resume from (anti-debug, Dridex's
+# `int3; ret` API calls), and privileged or I/O instructions are what encrypted or junk bytes
+# decode to: neither shows that a path ends
+_RESUMABLE_INS = frozenset(
+    ("int3", "hlt", "int", "into", "in", "out", "insb", "insw", "insd", "outsb", "outsw", "outsd", "cli", "sti")
+)
 _KINDS = {
     **dict.fromkeys(CJMP_INS, _BRANCH),
     **dict.fromkeys(LOOP_INS, _BRANCH),
@@ -35,9 +41,10 @@ _KINDS = {
     **dict.fromkeys(TRAP_INS, _TRAP),
     **dict.fromkeys(RET_INS, _RETURN),
     **dict.fromkeys(SYSTEM_RETURN_INS, _RETURN),
+    **dict.fromkeys(_RESUMABLE_INS, _UNDECIDED),
 }
 # the instructions after which the walk leaves the run
-_RUN_ENDS = frozenset((_RETURN, _TRAP, _JUMP, _STACK_SWITCH))
+_RUN_ENDS = frozenset((_RETURN, _TRAP, _JUMP, _STACK_SWITCH, _UNDECIDED))
 _STACK_POINTERS = ("rsp, ", "esp, ")
 _FRAME_POINTERS = (", rbp", ", ebp")
 
@@ -175,6 +182,9 @@ class NoreturnAnalyzer:
                     return False
                 if kind == _TRAP:
                     break
+                if kind == _UNDECIDED:
+                    undecided = True
+                    break
                 if kind == _STACK_SWITCH:
                     # a stack switch (Go's mcall and morestack, a coroutine swap) resumes its
                     # caller on another path, so not returning by `ret` says nothing
@@ -230,12 +240,44 @@ class NoreturnAnalyzer:
         if api is not None:
             return api
         local = self._backend._localSlotTarget(d, slot, pointee)
-        if local is None:
+        if local is None or not self._isReadOnly(slot):
+            # a writable slot's initial value is not what the call reaches at run time
             return None
         return self._verdict(local, depth + 1, in_progress)
+
+    def _isReadOnly(self, address):
+        ranges = self.__dict__.get("_read_only")
+        if ranges is None:
+            ranges = self._read_only = _readOnlyRanges(self._d.disassembly.binary_info)
+        return any(start <= address < end for start, end in ranges)
 
     def _slotApiNoreturn(self, slot, pointee=None):
         dll, api = self._d.resolveApi(slot, slot if pointee is None else pointee)
         if not (dll or api):
             return None
         return is_noreturn_api(api)
+
+
+def _readOnlyRanges(binary_info):
+    """The address ranges a running image cannot write, from its section and segment flags.
+
+    A dump has none to show, so none of its memory counts as read-only."""
+    try:
+        import lief
+    except ImportError:  # pragma: no cover
+        return []
+    parsed = binary_info.getLiefBinary()
+    ranges = []
+    if isinstance(parsed, lief.PE.Binary):
+        base = binary_info.base_addr
+        for section in parsed.sections:
+            if not section.has_characteristic(lief.PE.Section.CHARACTERISTICS.MEM_WRITE):
+                start = base + section.virtual_address
+                ranges.append((start, start + max(section.virtual_size, section.size)))
+    elif isinstance(parsed, lief.ELF.Binary):
+        for segment in parsed.segments:
+            relro = segment.type == lief.ELF.Segment.TYPE.GNU_RELRO
+            loaded = segment.type == lief.ELF.Segment.TYPE.LOAD and not segment.has(lief.ELF.Segment.FLAGS.W)
+            if relro or loaded:
+                ranges.append((segment.virtual_address, segment.virtual_address + segment.virtual_size))
+    return ranges
