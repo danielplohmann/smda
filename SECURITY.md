@@ -39,6 +39,7 @@ Not in scope:
 
 Please report privately via GitHub's ["Report a vulnerability"][advisories] form on this
 repository rather than opening a public issue.
+If that form is not an option, email daniel.plohmann@mailbox.org.
 
 Useful in a report: the input that triggers it (XOR-obfuscated or archived if it is
 live malware), the SMDA version, the LIEF and capstone versions, and the traceback or
