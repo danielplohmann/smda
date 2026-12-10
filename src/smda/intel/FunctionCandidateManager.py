@@ -161,6 +161,9 @@ def _lastAlignedWord(raw, word, size):
         end = found + size - 1
 
 
+_IMAGE_GUARD_XFG_ENABLED = 0x00800000
+
+
 class FunctionCandidateManager(_CommonFunctionCandidateManager):
     RESUME_AFTER_LEADING_RUN = True
 
@@ -447,7 +450,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                 and self.gap_pointer % 16 == 8
                 and byte
                 and byte[0] & 1
-                and self._isPe()
+                and self._usesXfg()
                 and gap_offset
                 and (
                     get_window_slice(gap_offset - 1, 1) in (b"\xcc", b"\xc3")
@@ -715,7 +718,8 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         pointers to the floating-point helpers sit there. Before analysis such a slot cannot be
         told from an instruction's immediate; after it, one that no instruction covers is data."""
         slots = getattr(self, "_code_area_slots", None)
-        if not slots or self.bitness != 32:
+        if not slots or self.bitness != 32 or self._delphi_detected:
+            # Delphi keeps its VMTs and RTTI in .text too, and their method slots are relocated
             return
         is_code = self.disassembly.isCode
         base_addr = self.disassembly.binary_info.base_addr
@@ -1361,10 +1365,24 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             if any(tail.endswith(sequence) for size in (3, 4, 6, 7) for sequence in GAP_SEQUENCES.get(size, ())):
                 return True
         # MSVC /guard:xfg puts the function's 8-byte type hash, low bit set, right in front of it
-        if target % 16 or not self._isPe():
+        if target % 16 or not self._usesXfg():
             return False
         xfg = self.disassembly.getBytes(target - 9, 2)
         return bool(xfg) and len(xfg) == 2 and xfg[0] in (0xC3, 0xCC, 0x90) and xfg[1] & 1 == 1
+
+    def _usesXfg(self):
+        """Whether the PE's load config says it was built with /guard:xfg (GuardFlags bit 23)."""
+        uses_xfg = getattr(self, "_uses_xfg", None)
+        if uses_xfg is None:
+            uses_xfg = False
+            if self._isPe():
+                try:
+                    load_config = getattr(self.disassembly.binary_info.getLiefBinary(), "load_configuration", None)
+                    uses_xfg = bool(int(getattr(load_config, "guard_flags", 0) or 0) & _IMAGE_GUARD_XFG_ENABLED)
+                except Exception as exc:
+                    reraise_non_operational_exception(exc)
+            self._uses_xfg = uses_xfg
+        return uses_xfg
 
     def _isPe(self):
         is_pe = getattr(self, "_is_pe", None)
