@@ -1135,9 +1135,14 @@ class X86Backend(ArchBackend):
             d.tailcall_analyzer.addJump(i_address, jump_destination)
             if dereferenced is not None:
                 self._handleApiJumpTarget(d, state, i_address, jump_destination, dereferenced)
-        elif i_op_str.startswith("0x") and self._jumpsOntoOwnCode(d, i_address + i_size, int(i_op_str, 16)):
+        elif (
+            i_op_str.startswith("0x")
+            and self._jumpsOntoOwnCode(d, i_address + i_size, int(i_op_str, 16))
+            and not (state.isFirstInstruction() and self._straightRunReturns(d, i_address + i_size))
+        ):
             # case = "JUMP-TO-NEXT": `jmp $+N` onto the next instruction (MSVC's delay-load
-            # thunks end their unwind record right behind one) only continues the code
+            # thunks end their unwind record right behind one) only continues the code; as the
+            # first instruction in front of code that returns, it tail-calls the function behind
             state.addBlockToQueue(i_address + i_size)
             state.addCodeRef(i_address, i_address + i_size, by_jump=True)
         elif i_op_str.startswith("0x"):

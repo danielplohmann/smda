@@ -294,10 +294,14 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             last_mnemonic = mnemonic.split(" ")[-1]
         self.failed_gap_extent_end = end if last_mnemonic in _STRAIGHT_LINE_TERMINATORS else None
         # a stub ends in a ret or in a jmp on to code known to start there; a jmp anywhere else
-        # (back around an exit syscall, say) does not make the run a stub of its own
+        # (back around an exit syscall, say) does not make the run a stub of its own, and neither
+        # does a candidate only that jmp proposed
         target = int(last_operands, 16) if last_mnemonic == "jmp" and last_operands.startswith("0x") else None
+        candidate = self.candidates.get(target)
         self.failed_gap_is_stub = (
-            last_mnemonic != "jmp" or target in self.disassembly.functions or target in self.candidates
+            last_mnemonic != "jmp"
+            or target in self.disassembly.functions
+            or (candidate is not None and (candidate.is_initial_candidate or bool(candidate.call_ref_sources)))
         )
 
     def _skipCodeInGap(self, address):
