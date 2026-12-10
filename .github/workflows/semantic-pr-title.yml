@@ -31,12 +31,11 @@ jobs:
         env:
           TITLE: ${{ github.event.pull_request.title }}
         run: |
-          # https://www.conventionalcommits.org/en/v1.0.0/: <type>[(<scope>)][!]: <description>
           types='fix|feat|perf|refactor|test|docs|ci|build|chore|revert'
           scopes='core|intel|aarch64|arm|dalvik|cil|common|utility|loaders|labels|report|ida|binja|cli|profiling|tests|ci|build|docs'
           re="^($types)(\(($scopes)\))?!?: [^ ]"
           if [[ ! "$TITLE" =~ $re ]]; then
-            echo "::error::PR title must be '<type>[(<scope>)][!]: <description>' (Conventional Commits 1.0)."
+            echo "::error::PR title does not follow https://www.conventionalcommits.org: <type>[(<scope>)][!]: <description>"
             echo "Types: ${types//|/, }"
             echo "Scopes: ${scopes//|/, }"
             exit 1
