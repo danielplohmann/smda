@@ -287,21 +287,24 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         """
         decoded = {ins[0]: ins for ins in state.instructions} if state is not None else {}
         end = start_addr
-        last_mnemonic, last_operands = None, ""
+        last_mnemonic, last_operands, count = None, "", 0
         while end in decoded:
             _, size, mnemonic, last_operands, *_ = decoded[end]
             end += size
+            count += 1
             last_mnemonic = mnemonic.split(" ")[-1]
         self.failed_gap_extent_end = end if last_mnemonic in _STRAIGHT_LINE_TERMINATORS else None
-        # a stub ends in a ret or in a jmp on to code known to start there; a jmp anywhere else
-        # (back around an exit syscall, say) does not make the run a stub of its own, and neither
-        # does a candidate only that jmp proposed
+        # a stub ends in a ret or in a jmp away from it: a tail call, or a landing pad's return
+        # to its body; a jmp back into the same gap (around an exit syscall, say) is a loop, and
+        # a lone jmp into a body is that body's dead back edge
         target = int(last_operands, 16) if last_mnemonic == "jmp" and last_operands.startswith("0x") else None
-        candidate = self.candidates.get(target)
+        gaps = self.function_gaps
+        index = bisect.bisect_right(gaps, start_addr, key=lambda gap: gap[0]) - 1
+        gap_start = gaps[index][0] if index >= 0 else start_addr
         self.failed_gap_is_stub = (
-            last_mnemonic != "jmp"
+            target is None
             or target in self.disassembly.functions
-            or (candidate is not None and (candidate.is_initial_candidate or bool(candidate.call_ref_sources)))
+            or (count > 1 and not gap_start <= target < start_addr)
         )
 
     def _skipCodeInGap(self, address):
