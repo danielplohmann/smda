@@ -544,6 +544,18 @@ class X86Backend(ArchBackend):
         return None
 
     @staticmethod
+    def _straightRunReturns(d, address):
+        """Whether the code at `address`, decoded straight on, returns before it jumps."""
+        window = d._getDisasmWindowBuffer(address, 0x200)
+        for _i_address, _i_size, mnemonic, _op_str in d.capstone.disasm_lite(window, address):
+            mnemonic = mnemonic.split(" ")[-1]
+            if mnemonic in ("ret", "retn"):
+                return True
+            if mnemonic in ("jmp", "int3", "hlt", "ud2"):
+                return False
+        return False
+
+    @staticmethod
     def _returnHandledAfterCall(d, following):
         """Whether the code right behind a call takes the callee's result or its arguments back.
 
