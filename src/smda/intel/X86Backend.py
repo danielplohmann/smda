@@ -895,6 +895,9 @@ class X86Backend(ArchBackend):
                 jump_destination in d.fc_manager.getFunctionStartCandidates()
                 and self._isEvidencedEntry(d, jump_destination)
                 and not self._jumpsBackToEntry(d, jump_destination, state.start_addr)
+                # a candidate inside a declared routine is refused as an entry, so its code is
+                # this function's (Rust's `jne` to a `jmp [got]` in its own FDE)
+                and d.fc_manager.declaredRoutineInterior(jump_destination) is None
             ):
                 # it's tough to decide whether this should be disassembled here or not. topic of "code-sharing functions".
                 # case = "TAILCALL?"
@@ -1129,6 +1132,9 @@ class X86Backend(ArchBackend):
     def _landsOnTrailingPadding(self, d, target):
         """Whether `target` is alignment filler that runs up to the next function's entry."""
         if not self._opensWithFillerByte(d, target):
+            return False
+        if d.disassembly.binary_info.bitness == 64 and d.disassembly.getByte(target) in (0x89, 0x8B):
+            # `mov eax, eax` clears the upper half on x64: a case that does it is code
             return False
         if self._paddingFillsToAlignment(d, target):
             return True
