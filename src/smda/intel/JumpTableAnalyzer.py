@@ -681,7 +681,7 @@ class JumpTableAnalyzer:
         if not tied and self._bound_is_untied:
             # a compare on something other than the index (`cmp edx, 0xff; je`) is no floor
             bound = None
-        limit = bound if tied else max(bound or 0, _ANCHORED_TABLE_MAX_ENTRIES)
+        limit = max(bound or 0, 0 if tied else _ANCHORED_TABLE_MAX_ENTRIES)
         for index in range(limit):
             entry_address = table + 4 * index
             if index and entry_address in self.table_offsets:
