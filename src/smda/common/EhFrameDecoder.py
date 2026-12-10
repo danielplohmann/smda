@@ -594,6 +594,38 @@ def decodeEhFrameHdrStarts(disassembly, pointer_size=8, max_entries=MAX_HDR_ENTR
     return set()
 
 
+def ehFrameRangeFromHdr(disassembly, pointer_size=8, max_size=1 << 24):
+    """(address, size) of `.eh_frame` as `.eh_frame_hdr` points at it, or None.
+
+    An ELF without section headers (sstripped, unpacked, dumped) still has PT_GNU_EH_FRAME, and
+    the header's `eh_frame_ptr` leads to the records; their lengths, up to the zero terminator,
+    give the size."""
+    binary_info = disassembly.binary_info
+    image = binary_info.binary
+    if not image:
+        return None
+    hdr_vaddr = _ehFrameHdrAddress(bytes(image[:0x1000]), pointer_size)
+    if hdr_vaddr is None:
+        return None
+    for hdr_address in (hdr_vaddr, binary_info.base_addr + hdr_vaddr):
+        header = disassembly.getBytes(hdr_address, 8)
+        if not header or len(header) < 8 or header[0] != _EH_FRAME_HDR_VERSION or header[1] != 0x1B:
+            continue
+        start = hdr_address + 4 + int.from_bytes(bytes(header[4:8]), "little", signed=True)
+        cursor = start
+        while cursor - start < max_size:
+            length = disassembly.getBytes(cursor, 4)
+            if not length or len(length) < 4:
+                break
+            length = int.from_bytes(bytes(length), "little")
+            if length == 0 or length == 0xFFFFFFFF:
+                break
+            cursor += 4 + length
+        if cursor > start:
+            return start, cursor - start
+    return None
+
+
 #: entries one `__unwind_info` index, second-level page or LSDA array may hold before the
 #: decode gives up: a real table is far smaller, garbage reads as huge counts
 MAX_COMPACT_UNWIND_ENTRIES = 1 << 20

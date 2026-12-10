@@ -88,6 +88,9 @@ _A32_RUN_WORDS = 3
 _A32_NIBBLE_SPAN = 0x100
 _A32_NIBBLE_MIN_BYTES = 0x80
 _A32_AL_TOP_BYTES = bytes(range(0xE0, 0xF0))
+# 0xEC to 0xEF: coprocessor and VFP words in A32, and the first halfword of every VFP
+# instruction in T32 code two bytes off the word grid; such words vote neither way
+_A32_COPROCESSOR_TOP_BYTES = bytes(range(0xEC, 0xF0))
 # how far back `_branchedInto` looks for a branch to a hoisted entry
 _BRANCH_LOOKBACK = 0x400
 #: how much a statement about an address's instruction set weighs: a stronger one replaces a
@@ -126,7 +129,26 @@ HOISTED_ENTRY_WINDOW = 0x20
 _EARLY_OUT_REACH = 8
 #: what an argument-only setup ahead of a push may be: arithmetic and loads off r0-r3
 _ARGUMENT_SETUP_BASES = frozenset(
-    {"add", "sub", "mov", "ldr", "ldrb", "ldrh", "lsl", "lsr", "adds", "subs", "movs", "and", "orr", "eor", "bic"}
+    {
+        "add",
+        "sub",
+        "mov",
+        "movw",
+        "movt",
+        "mvn",
+        "ldr",
+        "ldrb",
+        "ldrh",
+        "lsl",
+        "lsr",
+        "adds",
+        "subs",
+        "movs",
+        "and",
+        "orr",
+        "eor",
+        "bic",
+    }
 )
 #: a variadic function spills the argument registers (or makes room for them) ahead of its frame
 _VARARG_SPILL_MAX = 16
@@ -625,7 +647,8 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         if high - low < _A32_NIBBLE_MIN_BYTES:
             return False
         tops = bytes(self.disassembly.binary_info.binary[low - base + 3 : high - base : 4])
-        if not tops:
+        tops = tops.translate(None, _A32_COPROCESSOR_TOP_BYTES)
+        if len(tops) * 4 < _A32_NIBBLE_MIN_BYTES:
             return False
         unconditional = len(tops) - len(tops.translate(None, _A32_AL_TOP_BYTES))
         return unconditional >= _A32_NIBBLE_SHARE * len(tops)
@@ -816,6 +839,20 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
 
     def isGoFunctionStart(self, addr):
         return addr in self._go_starts
+
+    def isGoPaddingUntilNextStart(self, addr):
+        """Whether every byte from `addr` up to the next start pclntab lists is zero."""
+        starts = self.__dict__.get("_go_sorted_starts")
+        if starts is None:
+            starts = self._go_sorted_starts = sorted(self._go_starts)
+        position = bisect.bisect_right(starts, addr)
+        if position == len(starts):
+            return False
+        gap = starts[position] - addr
+        if gap > 0x1000:
+            return False
+        data = self.disassembly.getBytes(addr, gap)
+        return data is not None and len(data) == gap and not any(data)
 
     def _identifyAlignment(self):
         # An inferred alignment floor only discards candidates, and on AArch32 there is
@@ -1665,6 +1702,9 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             if condition not in (None, "al") or base not in _ARGUMENT_SETUP_BASES:
                 return False
             registers = _REGISTER_RE.findall(op_str)
+            if base == "mov" and len(registers) == 2 and registers[0] == registers[1]:
+                # `mov r0, r0` is the A32 padding nop, not a value set up for the call
+                return False
             if "[pc" in op_str and base == "ldr" and registers[-1:] == ["pc"]:
                 # a literal load into a scratch register (the GOT offset of the guard)
                 registers = registers[:-1]
