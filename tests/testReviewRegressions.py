@@ -319,6 +319,18 @@ def test_a_jump_onto_the_next_instruction_is_no_tail_call():
     assert TEXT_RVA + len(helper) - 2 not in functions
 
 
+def test_a_jump_onto_the_next_instruction_at_an_entry():
+    """clang-cl -Od opens `for (;;)` with `jmp $+5` onto the loop, which stays in the function;
+    a `jmp $+5` onto code that returns is a tail call to the function laid out behind."""
+    loop = bytes.fromhex("e900000000") + bytes.fromhex("40ebfd")
+    tail = bytes.fromhex("e900000000") + bytes.fromhex("31c0c3")
+    caller = bytes.fromhex("55") + _call(0x1001, 0x1040) + _call(0x1006, 0x1060) + bytes.fromhex("5dc3")
+    functions = _functions({0x1000: caller, 0x1040: loop, 0x1060: tail})
+
+    assert 0x1045 in functions[0x1040] and 0x1045 not in functions
+    assert 0x1065 in functions
+
+
 def test_a_long_spill_chain_ahead_of_an_anchored_dispatch_does_not_break_the_report():
     """Crafted: a thousand `mov [ebp-0x10], esi; mov esi, [ebp-0x10]` pairs between `call $+5;
     pop esi` and an anchored dispatch made the anchor lookup recurse once per pair."""
