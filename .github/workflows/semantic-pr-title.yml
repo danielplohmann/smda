@@ -1,7 +1,10 @@
-name: Semantic PR Title
+name: Conventional Commits
 
-# The title comes from the event payload, so no token, checkout or third-party action is needed.
+# Title and commit range come from the event payload: no token or third-party action needed.
 on:
+  push:
+    branches:
+      - master
   pull_request:
     types:
       - opened
@@ -15,28 +18,49 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
+
+env:
+  # https://www.conventionalcommits.org: <type>[(<scope>)][!]: <description>
+  PATTERN: '^(fix|feat|perf|refactor|test|docs|ci|build|chore|revert)(\((core|intel|aarch64|arm|dalvik|cil|common|utility|loaders|labels|report|ida|binja|cli|profiling|tests|ci|build|docs)\))?!?: [^ ]'
 
 jobs:
   validate-pr-title:
     name: Validate PR title
     # Dependabot titles its PRs with a deps/deps-dev scope that this list does not allow,
     # and its titles are not editable by a maintainer without closing the PR.
-    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check Conventional Commits format
+      - name: Check PR title
         env:
           TITLE: ${{ github.event.pull_request.title }}
         run: |
-          types='fix|feat|perf|refactor|test|docs|ci|build|chore|revert'
-          scopes='core|intel|aarch64|arm|dalvik|cil|common|utility|loaders|labels|report|ida|binja|cli|profiling|tests|ci|build|docs'
-          re="^($types)(\(($scopes)\))?!?: [^ ]"
-          if [[ ! "$TITLE" =~ $re ]]; then
-            echo "::error::PR title does not follow https://www.conventionalcommits.org: <type>[(<scope>)][!]: <description>"
-            echo "Types: ${types//|/, }"
-            echo "Scopes: ${scopes//|/, }"
+          if ! grep -Eq "$PATTERN" <<<"$TITLE"; then
+            echo "::error::PR title does not follow https://www.conventionalcommits.org (pattern: $PATTERN)"
+            exit 1
+          fi
+
+  validate-commits:
+    name: Validate commit messages
+    if: github.event_name == 'push' || github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check commit subjects
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.after }}
+        run: |
+          bad=$(git log --no-merges --format='%an%x09%s' "$BASE..$HEAD" | grep -v '^dependabot\[bot\]'$'\t' | cut -f2- | grep -Ev "$PATTERN" || true)
+          if [[ -n "$bad" ]]; then
+            echo "::error::These commits do not follow https://www.conventionalcommits.org:"
+            echo "$bad"
             exit 1
           fi
