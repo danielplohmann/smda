@@ -678,6 +678,9 @@ class JumpTableAnalyzer:
             and instruction[3].partition(",")[2].strip() in (hex(bound - 1), str(bound - 1))
             for instruction in backtracked
         )
+        if not tied and self._bound_is_untied:
+            # a compare on something other than the index (`cmp edx, 0xff; je`) is no floor
+            bound = None
         limit = bound if tied else max(bound or 0, _ANCHORED_TABLE_MAX_ENTRIES)
         for index in range(limit):
             entry_address = table + 4 * index
@@ -1352,8 +1355,7 @@ class JumpTableAnalyzer:
                 jump_instruction_op_str,
                 pending,
                 backtracked,
-                # a compare on something other than the index (`cmp edx, 0xff; je`) is no floor
-                None if self._bound_is_untied else jumptable_size,
+                jumptable_size,
                 state,
             )
         if pic_offsets:
