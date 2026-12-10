@@ -1,6 +1,8 @@
 import types
 import unittest
 
+from capstone import CS_ARCH_X86, CS_MODE_64, Cs
+
 from smda.common.FunctionCandidateManager import FunctionCandidateManager
 from smda.Disassembler import Disassembler
 from smda.intel.FunctionCandidateManager import FunctionCandidateManager as IntelFunctionCandidateManager
@@ -65,9 +67,12 @@ class SeedAddressTakenCodeTest(unittest.TestCase):
         manager.isFunctionCandidate = lambda addr: False
         manager.declaredFdeRangeContaining = lambda addr: None
         manager.addCandidate = seeded.append
+        code = bytes.fromhex("554889e531c05dc3") * 4
         d = types.SimpleNamespace(
             fc_manager=manager,
-            disassembly=types.SimpleNamespace(ins2fn={}, getBytes=lambda addr, size: b"\x00" * size),
+            disassembly=types.SimpleNamespace(ins2fn={}, getBytes=lambda addr, size: code[:size]),
+            capstone=Cs(CS_ARCH_X86, CS_MODE_64),
+            _getDisasmWindowBuffer=lambda addr, size: code[:size],
         )
         state = types.SimpleNamespace(instruction_start_bytes=set(), start_addr=0x140002000)
         X86Backend._seedAddressTakenCode(d, target, state)

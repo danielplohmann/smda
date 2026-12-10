@@ -28,6 +28,7 @@ from .EhFrameDecoder import (
     decodeEhFrameFragmentStarts,
     decodeEhFrameHdrStarts,
     decodeEhFrameLandingPads,
+    ehFrameRangeFromHdr,
 )
 from .LanguageAnalyzer import LanguageAnalyzer
 
@@ -756,6 +757,10 @@ class FunctionCandidateManager:
                 ),
                 None,
             )
+        if eh_frame is None and isinstance(lief_binary, lief.ELF.Binary):
+            # no section table (sstripped, unpacked, dumped): `.eh_frame_hdr` still points at it
+            pointer_size = 8 if self.disassembly.binary_info.bitness == 64 else 4
+            return ehFrameRangeFromHdr(self.disassembly, pointer_size=pointer_size)
         if eh_frame is None or not eh_frame.virtual_address or not eh_frame.size:
             return None
         return image_base + eh_frame.virtual_address, eh_frame.size
@@ -894,10 +899,41 @@ class FunctionCandidateManager:
         """Landing pads the image declares for the function at `function_start`, sorted.
 
         Nothing branches to a pad, so analysis has to be told where they are to keep them in
-        their function. Mach-O compact unwind only; an ELF's pads stay refused by the gap scan."""
+        their function: Mach-O compact unwind names the function, and on `.eh_frame` the FDE
+        whose range holds the pad does."""
         if not self.config.USE_LSDA_LANDING_PADS:
             return ()
-        return sorted(self._compactUnwindPadsByFunction().get(function_start, ()))
+        pads = self._compactUnwindPadsByFunction().get(function_start)
+        if pads:
+            return sorted(pads)
+        return self._ehFramePadsByFunction().get(function_start, ())
+
+    def fragmentLandingPads(self):
+        """{start of a split-off part's FDE: its landing pads}, for the function that takes the
+        part in."""
+        if not self.config.USE_LSDA_LANDING_PADS:
+            return {}
+        fragments = self.__dict__.get("_fragment_landing_pads")
+        if fragments is None:
+            fragment_starts = self.ehFrameFragmentStarts()
+            fragments = self._fragment_landing_pads = {
+                start: pads for start, pads in self._ehFramePadsByFunction().items() if start in fragment_starts
+            }
+        return fragments
+
+    def _ehFramePadsByFunction(self):
+        """{FDE start: sorted landing pads inside that FDE's range}."""
+        by_function = self.__dict__.get("_eh_frame_pads_by_function")
+        if by_function is None:
+            by_function = {}
+            ranges = self.ehFrameFdeRanges()
+            starts = [fde_range[0] for fde_range in ranges]
+            for pad in sorted(self.declaredLandingPads() - self._compactUnwindLandingPads()):
+                position = bisect.bisect_right(starts, pad) - 1
+                if position >= 0 and pad < ranges[position][1]:
+                    by_function.setdefault(starts[position], []).append(pad)
+            self._eh_frame_pads_by_function = by_function
+        return by_function
 
     def isDeclaredLandingPad(self, addr):
         return addr in self.declaredLandingPads()
