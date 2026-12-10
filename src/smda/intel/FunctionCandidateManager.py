@@ -114,6 +114,9 @@ _UBSAN_FUNCTION_PREFIX_SIZE = 8
 _ENDBR_INSTRUCTIONS = (b"\xf3\x0f\x1e\xfa", b"\xf3\x0f\x1e\xfb")
 # a ret, int3 or nop right before a match reads as the end of the previous routine
 _FUNCTION_END_BYTES = frozenset((0xC3, 0xCC, 0x90))
+# how long a failed gap candidate's straight run may be for the scan to resume right behind it
+_SHORT_FAILED_RUN = 16
+_FLAG_SETTERS = frozenset(("test", "cmp", "and", "or", "xor", "sub", "add", "dec", "inc", "bt", "neg"))
 # How far back a declared entry has to sit for the byte in question to be inside it rather
 # than an entry itself: one instruction's worth of the openings this pattern appears behind.
 _DECLARED_START_WINDOW = 8
@@ -176,6 +179,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         self._retained_pad = None
         #: where the straight-line code of the last gap candidate that failed ends, if it did
         self.failed_gap_extent_end = None
+        self.failed_gap_is_stub = False
 
     def init(self, disassembly, cbAnalysisTimeout=None):
         self._retained_pad = None
@@ -280,12 +284,18 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         """
         decoded = {ins[0]: ins for ins in state.instructions} if state is not None else {}
         end = start_addr
-        last_mnemonic = None
+        last_mnemonic, last_operands = None, ""
         while end in decoded:
-            _, size, mnemonic, *_ = decoded[end]
+            _, size, mnemonic, last_operands, *_ = decoded[end]
             end += size
             last_mnemonic = mnemonic.split(" ")[-1]
         self.failed_gap_extent_end = end if last_mnemonic in _STRAIGHT_LINE_TERMINATORS else None
+        # a stub ends in a ret or in a jmp on to code known to start there; a jmp anywhere else
+        # (back around an exit syscall, say) does not make the run a stub of its own
+        target = int(last_operands, 16) if last_mnemonic == "jmp" and last_operands.startswith("0x") else None
+        self.failed_gap_is_stub = (
+            last_mnemonic != "jmp" or target in self.disassembly.functions or target in self.candidates
+        )
 
     def _skipCodeInGap(self, address):
         """The next address past the code at `address`, while still inside the gap it sits in.
@@ -329,10 +339,17 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         if start < 0:
             # a slice from a negative offset reads the tail of the image instead of failing
             return None
-        targets = [
-            self._paddedExtentEnd(extent_end, gap_pointer, binary_info.base_addr),
-            self._int3ResumeTarget(gap_pointer, start),
-        ]
+        padded_end = self._paddedExtentEnd(extent_end, gap_pointer, binary_info.base_addr)
+        targets = [padded_end, self._int3ResumeTarget(gap_pointer, start)]
+        if (
+            padded_end is None
+            and extent_end is not None
+            and self.failed_gap_is_stub
+            and gap_pointer < extent_end <= gap_pointer + _SHORT_FAILED_RUN
+        ):
+            # a short run that ends in a jmp or ret is a stub of its own (mingw's landing pads,
+            # `mov ebx, eax; jmp`, sit back to back with no padding); what follows it is next
+            targets.append(extent_end)
         targets = [target for target in targets if target is not None]
         return min(targets) if targets else None
 
@@ -895,18 +912,27 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         head = binary[thunk : thunk + 4] if thunk >= 0 else b""
         return len(head) == 4 and head[0] == 0x8B and head[1] & 0xC7 == 0x04 and head[2:] == b"\x24\xc3"
 
-    @staticmethod
-    def _followsShortConditionalJump(binary, offset):
+    def _followsShortConditionalJump(self, binary, offset):
         """Whether the match is the fall-through of a `jcc rel8` right in front of it.
 
         No function ends in a conditional jump, since its fall-through would run on into the
         next one, so a frame opened right behind one is opened on that path of the function
         (gcc's crtstuff deregister_tm_clones: "test eax, eax; je; push ebp"). A preceding byte
         that is itself a ret or padding reads the other way, as the end of the previous routine.
+        The two bytes alone are as often the tail of data kept in front of a function (Delphi
+        puts strings and GUIDs there, and ASCII `p` to `~` are the jcc opcodes), so the jcc has to
+        follow an instruction that sets the flags it tests.
         """
-        if offset < 2 or binary[offset - 1] in _FUNCTION_END_BYTES:
+        if offset < 2 or binary[offset - 1] in _FUNCTION_END_BYTES or not 0x70 <= binary[offset - 2] <= 0x7F:
             return False
-        return 0x70 <= binary[offset - 2] <= 0x7F
+        jcc = offset - 2
+        for length in range(2, 7):
+            if jcc < length:
+                break
+            decoded = next(self.capstone.disasm_lite(binary[jcc - length : jcc], 0, 1), None)
+            if decoded is not None and decoded[1] == length and decoded[2] in _FLAG_SETTERS:
+                return True
+        return False
 
     def _seedPrologueMatches(self, pattern):
         """returns True once the analysis timeout trips, so callers can stop scanning
@@ -1401,10 +1427,11 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         """
         rva_start = va_start - base_addr
         rva_end = va_end - base_addr
+        first_range = len(self._pdata_ranges)
         # entries are 12 bytes (3 DWORDs): BeginAddress, EndAddress, UnwindInfoAddress
         for index, offset in enumerate(range(rva_start, rva_end - 11, 12)):
             if index and index % _TIMEOUT_POLL_INTERVAL == 0 and self._candidateTimeoutTripped():
-                return
+                break
             packed_entry = self.disassembly.getRawBytes(offset, 12)
             if len(packed_entry) < 12:
                 break
@@ -1422,6 +1449,16 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                 rva_unwind_info,
                 record_pdata_ends,
             )
+        # the table is sorted and its records do not overlap: a record running into the next
+        # one is broken (a stretched EndAddress) and stops speaking for the bytes it covers;
+        # a repeated record only differs in how it is chained and stays
+        ranges = sorted(self._pdata_ranges[first_range:])
+        self._pdata_ranges[first_range:] = [
+            record
+            for index, record in enumerate(ranges, 1)
+            if index == len(ranges) or record[1] <= ranges[index][0] or record[:2] == ranges[index][:2]
+        ]
+        self._pdata_range_starts = None
 
     def _admitExceptionRecord(
         self, base_addr, rva_function_candidate, rva_function_end, rva_unwind_info, ends, declared=True

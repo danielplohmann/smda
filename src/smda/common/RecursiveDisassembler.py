@@ -404,6 +404,8 @@ class RecursiveDisassembler:
         declared_end = start_addr + declared_size if declared_size else None
         for landing_pad in self.fc_manager.declaredLandingPadsOf(start_addr):
             state.addUnreferencedBlock(landing_pad)
+        # a split-off part (gcc's `.cold`) carries pads of its own, taken in with the part
+        fragment_pads = self.fc_manager.fragmentLandingPads()
         blocks_processed = 0
         reverted_gap_functions = []
         # a window decodes past the end of most blocks, and the block that starts right there is
@@ -425,6 +427,9 @@ class RecursiveDisassembler:
                     ", ".join([f"0x{addr:x}" for addr in state.block_queue]),
                 )
             state.chooseNextBlock()
+            if fragment_pads and state.block_start in fragment_pads and state.block_start != start_addr:
+                for landing_pad in fragment_pads[state.block_start]:
+                    state.addUnreferencedBlock(landing_pad)
             if debug_logging:
                 LOGGER.debug("  analyzeFunction() now processing block @0x%08x", state.block_start)
             cache = open_windows.pop(state.block_start, None) if open_windows else None

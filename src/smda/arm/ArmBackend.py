@@ -568,7 +568,7 @@ class ArmBackend(ArchBackend):
 
     _FAR_JUMP_WALK = 512
 
-    def _isFarJumpTarget(self, d, state, target, depth=0):
+    def _isFarJumpTarget(self, d, state, target, depth=0, budget=None):
         """Whether a Thumb `bl` lands in the caller's own frame rather than on an entry.
 
         The code there is read straight on. Undoing a frame it never built ("add sp, #92",
@@ -576,11 +576,29 @@ class ArmBackend(ArchBackend):
         decoded for this function says it runs in this function's frame. A push, a sub sp, or
         a return through lr says it is an entry of its own, and anything unclear counts as one.
         """
-        if not state.start_addr < target or target in d.disassembly.functions:
+        if (
+            not state.start_addr < target
+            or target in d.disassembly.functions
+            or target in d.fc_manager.getDeclaredFunctionStarts()
+        ):
             return False
         if target in state.instruction_start_bytes:
             # a call into a block this function has already decoded as its own
             return True
+        # one step budget for a question and the `bl` chains it follows: nested walks from
+        # every call otherwise multiply. A yes is kept per function; a no is not, as the code
+        # decoded for the function so far can turn it into a yes later
+        verdicts = state.__dict__.setdefault("arm_far_jump_verdicts", set())
+        if target in verdicts:
+            return True
+        if budget is None:
+            budget = [self._FAR_JUMP_WALK]
+        verdict = self._walkFarJumpTarget(d, state, target, depth, budget)
+        if verdict:
+            verdicts.add(target)
+        return verdict
+
+    def _walkFarJumpTarget(self, d, state, target, depth, budget):
         engine = d.capstone.thumb
         cursor = target
         visited = set()
@@ -593,7 +611,8 @@ class ArmBackend(ArchBackend):
             followed = None
             for _address, _size, mnemonic, op_str in _decodeLazily(engine, code, cursor):
                 steps += 1
-                if steps > self._FAR_JUMP_WALK:
+                budget[0] -= 1
+                if steps > self._FAR_JUMP_WALK or budget[0] < 0:
                     return False
                 base, condition, _ = split_mnemonic(mnemonic)
                 if base == "push" or (base == "sub" and op_str.startswith("sp")):
@@ -607,11 +626,15 @@ class ArmBackend(ArchBackend):
                 if base == "bl" and depth < 2:
                     # -Os shares one epilogue between paths and reaches it with `bl` as well
                     callee = self._immediateTarget(op_str)
-                    if callee is not None and self._isFarJumpTarget(d, state, callee, depth + 1):
+                    if callee is not None and self._isFarJumpTarget(d, state, callee, depth + 1, budget):
                         return True
                 if base == "b" and condition in (None, "al"):
                     destination = self._immediateTarget(op_str)
                     if destination is None:
+                        return False
+                    if destination == state.start_addr:
+                        # a tail call back into the caller's entry (`visit: ...; b.w walk`)
+                        # is what a separate function does, not a block of this one
                         return False
                     if destination in state.instruction_start_bytes:
                         return True
@@ -862,10 +885,12 @@ class ArmBackend(ArchBackend):
                 and previous_instruction[0] + previous_instruction[1] == i_address
                 and self._bytesAt(d, i_address, i_size) == b"\x00\x00\x00\x00"
                 and split_mnemonic(previous_instruction[2])[0] not in ("bl", "blx")
+                and d.fc_manager.isGoPaddingUntilNextStart(i_address)
             ):
                 # Go pads between functions with zero words; running into one past an
                 # instruction that faults (`runtime.abort` loads from address 0) leaves the
-                # function
+                # function. Go 1.16 also puts a zero word inside bodies (before an inlined
+                # `nanotime1` call), so only zeros that run up to the next listed start are padding
                 self._cutFunctionBeforeInstruction(state, previous_instruction[0], i_address)
                 return True
 

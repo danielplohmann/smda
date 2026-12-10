@@ -94,6 +94,16 @@ past roughly six lines it belongs in the PR the entry links.
   branch, 119,487 truth functions:* unexplained missed 1,340 to 0, extra 3,741 to 0, functions owning code outside
   their range 1,130 to 0, orphaned code 429 to 0. 26 Malpedia x64 PEs against their `.pdata`: recall 0.963 to
   0.9997, precision 0.956 to 0.986. *The corpus and the samples are not bundled; the mechanisms are in the PR.*
+- **(core)** Review follow-up on malware and broken input: traps (`int3`, `hlt`, port I/O) leave a callee's
+  return undecided instead of proving it never returns; a `call [slot]` is only followed through read-only memory;
+  Delphi strings, GUIDs and VMT data no longer pass as entries or hide the prologue behind them; switch bounds tied
+  to the case-number read are kept; ARM Go padding, Thumb far jumps and A32 argument setup checks are narrower;
+  `.eh_frame` is found through `.eh_frame_hdr` without section headers; ELF and MinGW landing pads stay in their
+  functions; a jump to the next instruction continues the function. Hostile input: the anchor lookup is iterative and
+  capped, the noreturn walk reuses depth-cut answers (a crafted 800-function call graph: minutes to 0.2 s), and a
+  `.pdata` record that overlaps the next one or ends mid-code no longer bounds a function. *Measured against the
+  previous head:* 275-binary truth corpus 10 mismatches fixed, 1 changed (a record ending mid-instruction no longer
+  cuts); callgrind gate -5.5% instructions.
 
 ### Security
 

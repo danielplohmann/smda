@@ -40,12 +40,14 @@ _COMPUTED_TABLE_READ_RE = re.compile(r"^(?:dword|qword) ptr \[(?P<address>[a-z][
 _TABLE_ADDRESS_ARITHMETIC = frozenset({"add", "shl", "sal"})
 # "[ebx + 0x98]": a slot off a base register with no index, which is a GOT or a struct field
 # (an i386 PIC PLT stub reads its slot through ebx), never a table at the displacement
-_BASE_PLUS_DISPLACEMENT_RE = re.compile(r"\[(?!rip )[a-z][a-z0-9]{1,3} [+-] 0x[0-9a-f]+\]$")
+_BASE_PLUS_DISPLACEMENT_RE = re.compile(r"\[(?!rip )(?P<base>[a-z][a-z0-9]{1,3}) [+-] 0x[0-9a-f]+\]$")
 _PIC_TABLE_READ_RE = re.compile(
     r"^dword ptr \[(?P<base>[a-z]{3}) \+ (?P<index>[a-z]{3})\*4 (?P<sign>[+-]) (?P<displacement>0x[0-9a-f]+)\]$"
 )
 # "dword ptr [eax*4 + 0x44faf8]": an i386 table read with no base register
 _ANCHORED_TABLE_READ_RE = re.compile(r"^dword ptr \[(?P<index>[a-z]{3})\*4 \+ (?P<table>0x[0-9a-f]+)\]$")
+#: spill/reload pairs `_anchorValue` follows back to the `call $+5; pop`
+_ANCHOR_MAX_SPILLS = 8
 _STACK_SLOT_RE = re.compile(r"^dword ptr \[(?:esp|ebp)(?: [+-] 0x[0-9a-f]+)?\]$")
 _CALLEE_SAVED_I386 = frozenset({"rbx", "rsi", "rdi", "rbp"})
 # how many instructions ahead of an anchored switch's jump its add may sit
@@ -180,6 +182,7 @@ class _DeferredDataRefs:
 class JumpTableAnalyzer:
     #: whether the bound of the table being read came from an index mask, not a compare
     _bound_is_mask = False
+    _bound_is_tied = False
     #: the table starts the image's dispatches name, set per analysis in __init__
     table_offsets = frozenset()
 
@@ -390,6 +393,9 @@ class JumpTableAnalyzer:
         # index register -> constant the dispatch added to it (`lea eax, [rbx + 0x11]`)
         rebased = {}
         self._bound_is_mask = False
+        # a compare reached through a cmov picks the value, it does not bound it
+        self._bound_is_tied = False
+        through_cmov = False
         untied_size = 0
         mask_bound = 0
         # set between a computed-address table read and the instruction that loaded the index
@@ -407,11 +413,13 @@ class JumpTableAnalyzer:
                     # gcc on a switch over -N..-1: `cmp ebx, -N; jb default; lea eax, [rbx + N]`
                     count = int(negative.group(1), 0)
                     if rebased.get(self._operandKey(left)) == count:
+                        self._bound_is_tied = not through_cmov
                         return count
                     continue
                 if _IMMEDIATE_RE.match(right):
                     bound = int(right, 16 if right.startswith("0x") else 10) + 1
                     if tracked and self._operandKey(left) in tracked:
+                        self._bound_is_tied = not through_cmov
                         if not mask_bound:
                             return bound
                         # a compare narrower than the mask leaves the bits above it unchecked
@@ -435,6 +443,7 @@ class JumpTableAnalyzer:
             destination_key = self._operandKey(destination)
             if destination_key is None:
                 continue
+            through_cmov |= mnemonic.startswith("cmov") and destination_key in tracked
             if (
                 in_table_address
                 and mnemonic in _TABLE_ADDRESS_ARITHMETIC
@@ -622,9 +631,19 @@ class JumpTableAnalyzer:
             # a compare of some other value (a float's exponent mask) was taken for the bound
             bound = None
         targets = set()
-        # the bound is a floor: the compare it came from can test a value derived from the
-        # index (`lea esi, [ecx - 5]; cmp esi, 4`) rather than the index itself
-        for index in range(max(bound or 0, _ANCHORED_TABLE_MAX_ENTRIES)):
+        # a compare on the table's own index sizes it (a second table right behind this one would
+        # pass the test below, so it is not extended); any other is a floor: the compare it came
+        # from can test a value derived from the index (`lea esi, [ecx - 5]; cmp esi, 4`), and the
+        # scan runs on until an entry stops pointing between the entry and the table
+        index_register = canonicalRegister(read.group("index"))
+        tied = bool(bound) and any(
+            instruction[2] == "cmp"
+            and canonicalRegister(instruction[3].partition(",")[0]) == index_register
+            and instruction[3].partition(",")[2].strip() in (hex(bound - 1), str(bound - 1))
+            for instruction in backtracked
+        )
+        limit = bound if tied else max(bound or 0, _ANCHORED_TABLE_MAX_ENTRIES)
+        for index in range(limit):
             entry_address = table + 4 * index
             if index and entry_address in self.table_offsets:
                 break
@@ -647,7 +666,18 @@ class JumpTableAnalyzer:
         """The address a `call $+5; pop register` left in register at `before`, or None.
 
         The nearest write ahead of `before` decides; a reload from a stack slot follows the
-        slot back to the one store into it, provided nothing in between moved the stack."""
+        slot back to the one store into it, provided nothing in between moved the stack.
+        Compilers spill an anchor once or twice; a chain longer than _ANCHOR_MAX_SPILLS is
+        not followed."""
+        for _ in range(_ANCHOR_MAX_SPILLS + 1):
+            followed = self._anchorStep(state, register, before)
+            if not isinstance(followed, tuple):
+                return followed
+            register, before = followed
+        return None
+
+    def _anchorStep(self, state, register, before):
+        """The anchor address, None, or the (register, address) of the store a reload reads."""
         ordered = state.backtrackInstructions(before, len(state.instructions))
         for position in range(len(ordered) - 1, -1, -1):
             address, size, mnemonic, operands = ordered[position][:4]
@@ -675,7 +705,7 @@ class JumpTableAnalyzer:
                     stored = canonicalRegister(store_source.strip())
                     if stored is None:
                         return None
-                    return self._anchorValue(state, stored, store[0])
+                    return stored, store[0]
             return None
         return None
 
@@ -721,6 +751,14 @@ class JumpTableAnalyzer:
             match = _CASE_NUMBER_READ_RE.match(operands) if mnemonic == "movzx" else None
             if match is not None and canonicalRegister(match.group("destination")) in index_registers:
                 preceding = backtracked[: len(backtracked) - 1 - position]
+                source = operands.split(", ", 1)[-1]
+                if any(
+                    previous[2] == "cmp" and stripFlatSegmentOverride(previous[3]).startswith(source + ", ")
+                    for previous in preceding[-_INDEX_TABLE_WINDOW:]
+                ):
+                    # the compare bounds the case number read itself (gcc -m32 `cmp byte ptr
+                    # [eax + tbl], 7; ja; movzx eax, byte ptr [eax + tbl]`): it sizes the jump table
+                    return bound
                 address = self._caseNumberTableAddress(match, preceding)
                 if address is None:
                     return bound
@@ -1009,6 +1047,9 @@ class JumpTableAnalyzer:
         jump_instruction_address=None,
         function_start=None,
     ):
+        # a bound tied to the dispatch's compare sizes the table; only a guessed one can run on
+        # into the next table
+        bound_was_recovered = bool(jumptable_size) and self._bound_is_tied
         jumptable_size = jumptable_size if jumptable_size else 0xFF
         jump_targets = set()
         jump_base = alternative_base if alternative_base else off_jumptable
@@ -1047,11 +1088,15 @@ class JumpTableAnalyzer:
                     break
                 if entry:
                     target = (jump_base + entry) & self.disassembler.getBitMask()
-                    if function_start is not None and self._crossesDeclaredRoutine(
-                        jump_instruction_address, target, function_start
+                    if (
+                        not bound_was_recovered
+                        and function_start is not None
+                        and self._crossesDeclaredRoutine(jump_instruction_address, target, function_start)
                     ):
                         # read past the end, into the next table: its entries are relative
-                        # to another base and land inside other functions
+                        # to another base and land inside other functions. With the bound
+                        # known, a case moved to a split-off part with a record of its own
+                        # (mingw-w64's unchained `.cold` records) is still a case
                         break
                     jump_targets.add(target)
                     if state is not None:
@@ -1098,6 +1143,19 @@ class JumpTableAnalyzer:
                     targets.add(extent[0] + position + 7 + displacement)
         cached = cache[function_start] = frozenset(targets)
         return cached
+
+    def _scaledBeforeDispatch(self, backtracked, register):
+        """Whether the dispatch's base register was scaled to the entry size right before it:
+        `shl eax, 2; jmp dword ptr [eax + table]` is an index pre-scaled for an absolute table."""
+        family = canonicalRegister(register)
+        shift = "2" if self.disassembly.binary_info.bitness == 32 else "3"
+        for instruction in backtracked[::-1][:_INDEX_TABLE_WINDOW]:
+            operands = instruction[3]
+            destination = operands.split(", ", 1)[0]
+            if canonicalRegister(destination) != family:
+                continue
+            return instruction[2] in ("shl", "sal") and operands.endswith(", " + shift)
+        return False
 
     def _crossesDeclaredRoutine(self, jump_instruction_address, target, function_start):
         """Whether an unwind record or FDE of another routine opens between the dispatch and
@@ -1174,13 +1232,14 @@ class JumpTableAnalyzer:
             self._bound_is_mask = False
         # if False and jump_instruction_address:
         #     print("0x%x %s %s -> %s" % (jump_instruction_address, jump_instruction_mnemonic, jump_instruction_op_str, backtracked_sequence))
-        if _BASE_PLUS_DISPLACEMENT_RE.search(jump_instruction_op_str):
+        slot_read = _BASE_PLUS_DISPLACEMENT_RE.search(jump_instruction_op_str)
+        if slot_read and not (jumptable_size and self._scaledBeforeDispatch(backtracked, slot_read.group("base"))):
             return []
-        bound_is_mask = self._bound_is_mask
+        bound_is_mask, bound_is_tied = self._bound_is_mask, self._bound_is_tied
         pic_offsets = self._picGotRelativeTable(jump_instruction_address, jump_instruction_op_str, pending, backtracked)
         if not pic_offsets:
             pending.refs.clear()
-            self._bound_is_mask = bound_is_mask
+            self._bound_is_mask, self._bound_is_tied = bound_is_mask, bound_is_tied
             pic_offsets = self._picAnchorRelativeTable(
                 jump_instruction_address, jump_instruction_op_str, pending, backtracked, jumptable_size, state
             )
@@ -1189,7 +1248,7 @@ class JumpTableAnalyzer:
             return pic_offsets
         # a PIC guess that read no table leaves neither its refs nor its bound reading behind
         pending.refs.clear()
-        self._bound_is_mask = bound_is_mask
+        self._bound_is_mask, self._bound_is_tied = bound_is_mask, bound_is_tied
         if jump_instruction_op_str.startswith(("dword ptr [", "qword ptr [")):
             off_jumptable = self.disassembler.getReferencedAddr(jump_instruction_op_str)
             table_offsets = self._resolveExplicitTable(jump_instruction_address, pending, off_jumptable, jumptable_size)
