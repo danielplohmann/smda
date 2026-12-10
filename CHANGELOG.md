@@ -100,10 +100,11 @@ past roughly six lines it belongs in the PR the entry links.
   to the case-number read are kept; ARM Go padding, Thumb far jumps and A32 argument setup checks are narrower;
   `.eh_frame` is found through `.eh_frame_hdr` without section headers; ELF and MinGW landing pads stay in their
   functions; a jump to the next instruction continues the function. Hostile input: the anchor lookup is iterative and
-  capped, the noreturn walk reuses depth-cut answers (a crafted 800-function call graph: minutes to 0.2 s), and a
-  `.pdata` record that overlaps the next one or ends mid-code no longer bounds a function. *Measured against the
-  previous head:* 275-binary truth corpus 10 mismatches fixed, 1 changed (a record ending mid-instruction no longer
-  cuts); callgrind gate -5.5% instructions.
+  capped, the noreturn walk reuses depth-cut answers within one question (a crafted 800-function call graph: minutes to
+  2 s), and a `.pdata` record that overlaps the next one or ends mid-code no longer bounds a function. *Measured
+  against the previous head:* 275-binary truth corpus 9 mismatches fixed, none new; 30 Malpedia x64 PEs 1 fixed,
+  2 changed (a record that starts mid-instruction is no longer taken as a start); callgrind gate -5.5%
+  instructions.
 
 ### Security
 
