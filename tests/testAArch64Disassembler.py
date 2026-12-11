@@ -1937,9 +1937,11 @@ class TestAArch64StaticFixture(unittest.TestCase):
         self.assertEqual(self.report.bitness, 64)
         self.assertEqual(self.report.base_addr, 0x400000)
         self.assertEqual(self.report.oep, 0x534)
-        self.assertEqual(len(self.report.xcfg), 276)
-        self.assertEqual(sum(1 for f in self.report.getFunctions() for _ in f.getInstructions()), 19735)
-        self.assertEqual(sum(1 for f in self.report.getFunctions() for _ in f.getBlocks()), 3476)
+        # 279 since .eh_frame FDE starts seed candidates by default: 0x40caec (a syscall
+        # wrapper behind a ret), 0x411f50 and 0x411f70 (setjmp's entries) each open an FDE
+        self.assertEqual(len(self.report.xcfg), 279)
+        self.assertEqual(sum(1 for f in self.report.getFunctions() for _ in f.getInstructions()), 19737)
+        self.assertEqual(sum(1 for f in self.report.getFunctions() for _ in f.getBlocks()), 3477)
         self.assertIsNotNone(self.report.getFunction(0x400534))
 
     def test_real_fixture_gap_scan_recovery(self):
@@ -2006,7 +2008,7 @@ class TestAArch64StaticFixture(unittest.TestCase):
         self.assertEqual(roundtrip.architecture, "aarch64")
         self.assertEqual(roundtrip.bitness, 64)
         self.assertEqual(roundtrip.oep, 0x534)
-        self.assertEqual(len(roundtrip.xcfg), 276)
+        self.assertEqual(len(roundtrip.xcfg), 279)
 
 
 class TestAArch64Analyzers(unittest.TestCase):
@@ -2781,7 +2783,7 @@ class TestAArch64Analyzers(unittest.TestCase):
 
         baseline = Disassembler(SmdaConfig()).disassembleUnmappedBuffer(binary)
         self.assertEqual(baseline.confidence_threshold, 0.0)
-        self.assertEqual(baseline.num_functions, 276)
+        self.assertEqual(baseline.num_functions, 279)
         self.assertTrue(all(f.tfidf is not None for f in baseline.getFunctions()))
         self.assertTrue(any(f.tfidf < 0 for f in baseline.getFunctions()))
         self.assertTrue(any(f.confidence == 0.0 for f in baseline.getFunctions()))

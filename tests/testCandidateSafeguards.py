@@ -281,7 +281,7 @@ class PushPairPrologueOffsetTest(unittest.TestCase):
         manager = FunctionCandidateManager(SmdaConfig())
         manager.bitness = 64
         manager._code_areas = []
-        binary_info = types.SimpleNamespace(bitness=64, base_addr=self.BASE, binary=binary)
+        binary_info = types.SimpleNamespace(bitness=64, base_addr=self.BASE, binary=binary, getLiefBinary=lambda: None)
         manager.disassembly = types.SimpleNamespace(binary_info=binary_info, analysis_timeout=False)
         manager._seedPrologueMatches(re.escape(pattern))
         return sorted(manager.candidates)
@@ -303,7 +303,7 @@ class PushPairPrologueOffsetTest(unittest.TestCase):
         manager = FunctionCandidateManager(SmdaConfig())
         manager.bitness = 64
         manager._code_areas = []
-        binary_info = types.SimpleNamespace(bitness=64, base_addr=self.BASE, binary=binary)
+        binary_info = types.SimpleNamespace(bitness=64, base_addr=self.BASE, binary=binary, getLiefBinary=lambda: None)
         manager.disassembly = types.SimpleNamespace(binary_info=binary_info, analysis_timeout=False)
         for addr in declared:
             manager.ensureCandidate(addr)

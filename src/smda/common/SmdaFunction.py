@@ -19,7 +19,7 @@ from smda.arm.definitions import CALL_BASES as ARM_CALL_BASES
 from smda.arm.definitions import is_return_instruction as arm_is_return_instruction
 from smda.arm.definitions import split_mnemonic as arm_split_mnemonic
 from smda.common.CodeXref import CodeXref
-from smda.common.DominatorTree import build_dominator_tree, get_nesting_depth
+from smda.common.DominatorTree import nesting_depth as compute_nesting_depth
 from smda.common.ExceptionHandling import reraise_non_operational_exception
 from smda.common.SmdaBasicBlock import SmdaBasicBlock
 from smda.common.Tarjan import Tarjan
@@ -501,9 +501,7 @@ class SmdaFunction:
                 # a one-node graph dominates only itself, so the tree is empty and the depth 0
                 if len(normalized_blockrefs) == 1:
                     return 0
-                tree = build_dominator_tree(normalized_blockrefs, root)
-                if tree:
-                    nesting_depth = get_nesting_depth(normalized_blockrefs, tree, root)
+                nesting_depth = compute_nesting_depth(normalized_blockrefs, root) or 0
         except Exception as exc:
             reraise_non_operational_exception(exc)
         return nesting_depth

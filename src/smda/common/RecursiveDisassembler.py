@@ -22,13 +22,20 @@ from smda.common.labelprovider.PeSymbolProvider import PeSymbolProvider
 from smda.common.labelprovider.RustSymbolProvider import RustSymbolProvider
 from smda.common.labelprovider.WinApiResolver import WinApiResolver
 from smda.common.TailcallAnalyzer import TailcallAnalyzer
-from smda.DisassemblyResult import DisassemblyResult, rangeBooker
+from smda.DisassemblyResult import _MISSING, _PAGE_BITS, _PAGE_MASK, CodeOwners, DisassemblyResult, rangeBooker
 
 LOGGER = logging.getLogger(__name__)
 
 # a leading sign is preserved so that negative displacements ("[rip - 0x20]") resolve correctly
 _REFERENCED_ADDR_RE = re.compile(r"(?P<sign>[+-])?\s*0x(?P<value>[a-fA-F0-9]+)")
 _TIMEOUT_POLL_BLOCKS = 256
+
+
+def _replayDecoded(decoded, instruction):
+    """The run of already decoded instructions from `instruction` on, as disasm_lite yields it."""
+    while instruction is not None:
+        yield instruction
+        instruction = decoded.get(instruction[0] + instruction[1])
 
 
 class RecursiveDisassembler:
@@ -236,7 +243,8 @@ class RecursiveDisassembler:
         candidate = self.fc_manager.candidates.get(owner_fn)
         if candidate is None or not candidate.is_gap_candidate:
             return False
-        if candidate.isLandingPadEntry():
+        if candidate.isLandingPadEntry() or candidate.is_symbol:
+            # a start the image declares (a symbol, LC_FUNCTION_STARTS) is not a guess either
             return False
         if owner_fn not in self.disassembly.functions:
             return False
@@ -270,6 +278,32 @@ class RecursiveDisassembler:
                 for addr_to in data_refs_from.get(instruction[0], ()):
                     owner_state.data_refs.add((instruction[0], addr_to))
         owner_state.revertAnalysis()
+
+    def _isLocalCallFunclet(self, addr, state, as_gap=False):
+        """Whether the function at `addr`, which the code being analyzed runs into, is a block
+        of it: one it also calls (MSVC calls a `__finally` block from inside the function that
+        holds it), or one only undecoded e8 bytes name. Nothing but those calls says a
+        function starts there."""
+        candidate = self.fc_manager.candidates.get(addr)
+        if candidate is None or not candidate.call_ref_sources:
+            return False
+        if candidate.is_symbol or candidate.is_exception_handler or candidate.lang_spec is not None:
+            return False
+        if candidate.is_stub or candidate.is_tailcall or candidate.is_loader_entry or candidate.isLandingPadEntry():
+            return False
+        if all(source in state.instruction_start_bytes for source in candidate.call_ref_sources):
+            return True
+        if as_gap and not all(state.start_addr < source < addr for source in candidate.call_ref_sources):
+            # a gap start is a guess itself: running into a function some e8 bytes further on
+            # name says nothing against that function. Bytes inside the guess's own stretch,
+            # ahead of the function, are a misread part of the same code
+            return False
+        # or no decoded call names it, only e8 bytes nothing decoded as an instruction, and
+        # it does not open like a function either
+        instructions = self.disassembly.instructions
+        return not candidate.found_by_prologue and not any(
+            source in instructions or source in state.instruction_start_bytes for source in candidate.call_ref_sources
+        )
 
     def absorbFunction(self, function_addr, state):
         """Undo a function so the one being analyzed decodes its blocks as its own.
@@ -352,6 +386,8 @@ class RecursiveDisassembler:
             # the change is behavior-neutral (output stays byte-for-byte identical).
             return state
         declared_owner = self.fc_manager.declaredInteriorOwner(start_addr)
+        if declared_owner is None:
+            declared_owner = self.fc_manager.declaredRoutineInterior(start_addr)
         if declared_owner is not None:
             self.fc_manager.updateAnalysisAborted(
                 start_addr,
@@ -366,6 +402,10 @@ class RecursiveDisassembler:
         object_image = getattr(binary_info, "object_image", None)
         declared_size = object_image.function_sizes.get(start_addr, 0) if object_image is not None else 0
         declared_end = start_addr + declared_size if declared_size else None
+        for landing_pad in self.fc_manager.declaredLandingPadsOf(start_addr):
+            state.addUnreferencedBlock(landing_pad)
+        # a split-off part (gcc's `.cold`) carries pads of its own, taken in with the part
+        fragment_pads = self.fc_manager.fragmentLandingPads()
         blocks_processed = 0
         reverted_gap_functions = []
         # a window decodes past the end of most blocks, and the block that starts right there is
@@ -374,6 +414,8 @@ class RecursiveDisassembler:
         open_windows = {} if self.backend.resumes_decode_windows else None
         window_guard = self.backend.decodeWindowGuard(self)
         lite_capstone = self._lite_capstone if self._lite_capstone is not None else self.capstone
+        decoded_instructions = self.backend.decodedInstructions
+        decoded = None
         while state.hasUnprocessedBlocks():
             blocks_processed += 1
             if blocks_processed % _TIMEOUT_POLL_BLOCKS == 0 and self._analysisTimeoutTripped():
@@ -385,6 +427,9 @@ class RecursiveDisassembler:
                     ", ".join([f"0x{addr:x}" for addr in state.block_queue]),
                 )
             state.chooseNextBlock()
+            if fragment_pads and state.block_start in fragment_pads and state.block_start != start_addr:
+                for landing_pad in fragment_pads[state.block_start]:
+                    state.addUnreferencedBlock(landing_pad)
             if debug_logging:
                 LOGGER.debug("  analyzeFunction() now processing block @0x%08x", state.block_start)
             cache = open_windows.pop(state.block_start, None) if open_windows else None
@@ -392,6 +437,12 @@ class RecursiveDisassembler:
                 cache = None
             # a guarded decoder is told when a block outruns the window it took over
             continues_guarded = cache is not None and window_guard is not None
+            if cache is None:
+                if decoded is None:
+                    decoded = decoded_instructions(self)
+                first_decoded = decoded.get(state.block_start) if decoded is not None else None
+                if first_decoded is not None:
+                    cache = _replayDecoded(decoded, first_decoded)
             if cache is None:
                 cache = iter(
                     lite_capstone.disasm_lite(
@@ -405,6 +456,9 @@ class RecursiveDisassembler:
             # per-instruction locals: the maps are only ever mutated in place during
             # analysis, so aliasing them here stays identity-safe through the whole loop
             code_map = self.disassembly.code_map
+            # CodeOwners membership read off its pages right here: a method call per
+            # instruction costs more than the lookup
+            code_pages = code_map._pages if code_map.__class__ is CodeOwners else None
             data_map = self.disassembly.data_map
             ins2fn = self.disassembly.ins2fn
             operand_strings = self.disassembly.operand_strings
@@ -465,7 +519,12 @@ class RecursiveDisassembler:
                     if analyze_instruction(self, i, state, previous_i, start_addr):
                         break
                     previous_i = i
-                    if i_address not in code_map and i_address not in data_map and i_address not in processed_bytes:
+                    if code_pages is not None:
+                        code_page = code_pages.get(i_address >> _PAGE_BITS)
+                        in_code = code_page is not None and code_page[i_address & _PAGE_MASK] is not _MISSING
+                    else:
+                        in_code = i_address in code_map
+                    if not in_code and i_address not in data_map and i_address not in processed_bytes:
                         if debug_logging:
                             LOGGER.debug(
                                 "  analyzeFunction() booked instruction @0x%08x: %s for processed state",
@@ -473,7 +532,7 @@ class RecursiveDisassembler:
                                 i_mnemonic + " " + i_op_str,
                             )
                         add_instruction(i_address, i_size, i_mnemonic, i_op_str, i_bytes)
-                    elif i_address in code_map:
+                    elif in_code:
                         if debug_logging:
                             LOGGER.debug(
                                 "  analyzeFunction() was already present?! instruction @0x%08x: %s (function: 0x%08x)",
@@ -489,6 +548,12 @@ class RecursiveDisassembler:
                         gap_owner = ins2fn.get(i_address)
                         if not as_gap and self._revertGapFunction(i_address, start_addr):
                             reverted_gap_functions.append(gap_owner)
+                            add_instruction(i_address, i_size, i_mnemonic, i_op_str, i_bytes)
+                        elif (
+                            i_address != state.block_start
+                            and self._isLocalCallFunclet(i_address, state, as_gap)
+                            and self.absorbFunction(i_address, state)
+                        ):
                             add_instruction(i_address, i_size, i_mnemonic, i_op_str, i_bytes)
                         else:
                             state.setBlockEndingInstruction(True)
@@ -581,6 +646,71 @@ class RecursiveDisassembler:
         self.fc_manager.updateCandidates(state)
         return state
 
+    def _deadCodeIslandEnd(self, addr):
+        """Where unreferenced code ends that a function runs up to and continues after, or None.
+
+        The instruction ending right at `addr` belongs to a function that also owns code within
+        the next 4 KiB: the bytes are a stretch inside that function nothing branches to (code
+        after a trap that only a debugger or the runtime resumes, an unreferenced landing pad),
+        not the entry of another function.
+        """
+        ins2fn = self.disassembly.ins2fn
+        if (addr - 1) not in ins2fn:
+            return None
+        owner = ins2fn[addr - 1]
+        if self.disassembly.code_refs_to.get(addr):
+            return None
+        teardown_end = self._frameTeardownEnd(addr)
+        if teardown_end is not None:
+            return teardown_end
+        # the first decoded byte behind the island has to be the same function's again
+        first_booked = getattr(ins2fn, "firstBooked", None)
+        if first_booked is not None:
+            booked = first_booked(addr + 1, addr + 0x1000)
+            return booked[0] if booked is not None and booked[1] == owner else None
+        for offset in range(addr + 1, addr + 0x1000):
+            if offset in ins2fn:
+                return offset if ins2fn[offset] == owner else None
+        return None
+
+    _FRAME_TEARDOWNS = frozenset(("leave", "mov esp, ebp", "mov rsp, rbp"))
+    _TEARDOWN_STEPS = frozenset(("pop", "add", "leave", "mov"))
+    _ENDING_CALLS = frozenset(("call", "syscall", "sysenter", "int"))
+
+    def _frameTeardownEnd(self, addr):
+        """Where a frame teardown ends that sits right behind a call and nothing reaches, or None.
+
+        `mov esp, ebp; pop ebp; ret` behind a call to ExitProcess, or `pop rax; ret` behind an
+        exit syscall, is the epilogue the compiler kept for a call it did not know never
+        returns; `pop eax; ud2` behind a panic call is the argument cleanup LLVM keeps ahead of
+        its trap. No function opens by tearing down a frame it never built, so the run is the
+        caller's dead tail rather than an entry.
+        """
+        instructions = self.disassembly.instructions
+        caller = next(
+            (start for start in range(addr - 1, max(addr - 16, -1), -1) if start in instructions),
+            None,
+        )
+        if (
+            caller is None
+            or caller + instructions[caller][1] != addr
+            or instructions[caller][0] not in self._ENDING_CALLS
+        ):
+            return None
+        window = self._getDisasmWindowBuffer(addr, 48)
+        for position, (i_address, i_size, mnemonic, op_str) in enumerate(self.capstone.disasm_lite(window, addr)):
+            if position == 0:
+                # popping into a register first is no entry either: it takes the return address
+                if f"{mnemonic} {op_str}".strip() not in self._FRAME_TEARDOWNS and mnemonic != "pop":
+                    return None
+                continue
+            # LLVM ends the dead tail behind a call it knows never returns with a trap instead
+            if mnemonic in ("ret", "retn", "ud2"):
+                return i_address + i_size
+            if mnemonic not in self._TEARDOWN_STEPS or position > 6:
+                return None
+        return None
+
     def analyzeBuffer(self, binary_info, cbAnalysisTimeout=None):
         try:
             return self._analyzeBuffer(binary_info, cbAnalysisTimeout)
@@ -598,6 +728,9 @@ class RecursiveDisassembler:
         self._cb_analysis_timeout = None
         if self.fc_manager is not None:
             self.fc_manager._cb_analysis_timeout = None
+            # the x86 noreturn analyzer points back here and keeps the decode of every address
+            # it walked, which the collector would otherwise walk after every file
+            self.fc_manager.__dict__.pop("_x86_noreturn_analyzer", None)
         self.indcall_analyzer = None
         self.jumptable_analyzer = None
 
@@ -673,6 +806,11 @@ class RecursiveDisassembler:
             if self._analysisTimeoutTripped(cbAnalysisTimeout):
                 break
             LOGGER.debug("based on gap, performing function analysis of 0x%08x", gap_candidate)
+            island_end = self._deadCodeIslandEnd(gap_candidate)
+            if island_end is not None:
+                self.fc_manager.updateAnalysisAborted(gap_candidate, "Gap candidate is dead code inside a function.")
+                gap_candidate = self.fc_manager.nextGapCandidate(island_end)
+                continue
             state = self.analyzeFunction(gap_candidate, as_gap=True)
             function_blocks = state.getBlocks()
             if function_blocks:
@@ -781,6 +919,11 @@ class RecursiveDisassembler:
         for candidate in self.fc_manager.getNextFunctionStartCandidate():
             if self._analysisTimeoutTripped(cbAnalysisTimeout):
                 break
+            if self.fc_manager.isRefutedCallCandidate(candidate):
+                self.fc_manager.updateAnalysisAborted(
+                    candidate.addr, "Only call evidence lies inside its own instructions."
+                )
+                continue
             self.analyzeFunction(candidate.addr)
 
     def _analysisTimeoutTripped(self, cbAnalysisTimeout=None):

@@ -51,6 +51,12 @@ class ArchBackend:
         del disassembler
         return None
 
+    def decodedInstructions(self, disassembler):
+        """Instructions decoded ahead of the traversal, {address: tuple as disasm_lite yields
+        it}, or None. A block starting at one of them takes them in place of a fresh window."""
+        del disassembler
+        return None
+
     def createLiteCapstone(self, bitness):
         """An engine for the traversal's ``disasm_lite`` calls, or None to use createCapstone's.
 

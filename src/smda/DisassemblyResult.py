@@ -1,4 +1,6 @@
 import datetime
+import itertools
+import operator
 import struct
 from collections.abc import MutableMapping
 
@@ -155,6 +157,26 @@ class CodeOwners(MutableMapping):
 
     def copy(self):
         return self.__class__(self)
+
+    def firstBooked(self, start, end):
+        """The first booked address in [start, end) and its owner, or None."""
+        pages = self._pages
+        while start < end:
+            page = pages.get(start >> _PAGE_BITS)
+            offset = start & _PAGE_MASK
+            stop = min(_PAGE_SIZE, offset + end - start)
+            if page is not None:
+                # the scan stays in C: map/compress find the first booked slot
+                index = next(
+                    itertools.compress(
+                        itertools.count(offset), map(operator.is_not, page[offset:stop], itertools.repeat(_MISSING))
+                    ),
+                    None,
+                )
+                if index is not None:
+                    return start - offset + index, page[index]
+            start += stop - offset
+        return None
 
     def runs(self):
         """The booked addresses as a list of [start, end) stretches, in address order."""

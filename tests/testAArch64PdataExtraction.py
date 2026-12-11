@@ -495,17 +495,17 @@ class AArch64PdataInteriorGapTestSuite(unittest.TestCase):
 
         self.assertIn(IMAGE_BASE + TEXT_RVA + 0x0C, starts)
 
-    def test_an_extent_whose_function_was_not_recovered_suppresses_nothing(self):
-        """A record can name an address the analysis never recovered -- a fragment start it
-        declined, or a begin that is not an entry. Until the function it names exists, the
-        record says nothing about what covers an address inside it."""
+    def test_an_extent_whose_function_was_not_recovered_still_refuses(self):
+        """A record whose begin no pass books (here a mid-body word) still says its extent is one
+        routine's code. MSVC ARM64 images carry such records for parts of a larger function, and
+        a gap start inside one is an interior address, not an entry."""
         # the record begins at +0x04, a mid-instruction word no pass books as a function
         records = _record(TEXT_RVA + 4, (0x5 << 2) | 1)
 
         starts = self._starts(records)
 
         self.assertNotIn(IMAGE_BASE + TEXT_RVA + 4, starts)
-        self.assertIn(IMAGE_BASE + TEXT_RVA + 0x0C, starts)
+        self.assertNotIn(IMAGE_BASE + TEXT_RVA + 0x0C, starts)
 
 
 if __name__ == "__main__":

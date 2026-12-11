@@ -75,7 +75,8 @@ class PeOrdinalExportsTestSuite(unittest.TestCase):
         offsets = {function.offset for function in report.getFunctions()}
         self.assertNotIn(IMAGE_BASE + 0x3004, offsets)
         self.assertNotIn(IMAGE_BASE + 0x3000, offsets)
-        self.assertEqual(offsets, {IMAGE_BASE + 0x1000, IMAGE_BASE + 0x1010, IMAGE_BASE + 0x1020})
+        # 0x1030 (`mov eax, 1; ret`) is the last routine in .text, reached only by the tail gap
+        self.assertEqual(offsets, {IMAGE_BASE + 0x1000, IMAGE_BASE + 0x1010, IMAGE_BASE + 0x1020, IMAGE_BASE + 0x1030})
 
     def testOrdinalDataExportIsNotNamed(self):
         exports = PeSymbolProvider(SmdaConfig()).parseExports(lief.PE.parse(list(PE_DLL)), IMAGE_BASE)

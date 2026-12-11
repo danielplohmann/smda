@@ -35,6 +35,8 @@ class FunctionCandidate:
         # set, not list: addCallRef / removeCallRefs do membership tests in the inner
         # CFG-recovery loop. Order is never read externally (only len + truthiness).
         self.call_ref_sources = set()
+        self.lost_call_refs = False
+        self.found_by_prologue = False
         self.finished = False
         self.is_symbol = False
         self.is_gap_candidate = False
@@ -53,6 +55,10 @@ class FunctionCandidate:
         self.is_stub = False
         self.is_initial_candidate = False
         self.is_exception_handler = False
+        # a compiler wrote a per-function prefix (clang -fsanitize=function) right before it
+        self.is_sanitizer_entry = False
+        # DT_INIT / DT_FINI: the loader runs it, nothing in the image calls it
+        self.is_loader_entry = False
 
     def setTfIdf(self, tfidf_score):
         self._tfidf_score = tfidf_score
@@ -111,6 +117,8 @@ class FunctionCandidate:
         return bool(
             self.is_symbol
             or self.is_exception_handler
+            or self.is_sanitizer_entry
+            or self.is_loader_entry
             or self.call_ref_sources
             or self.lang_spec is not None
             or self.is_stub
@@ -132,6 +140,8 @@ class FunctionCandidate:
         changed = len(self.call_ref_sources) != previous_size
         if changed:
             self._score = None
+            # decoding showed every call that named it to be the inside of an instruction
+            self.lost_call_refs = not self.call_ref_sources
         return changed
 
     def setIsTailcallCandidate(self, is_tailcall):

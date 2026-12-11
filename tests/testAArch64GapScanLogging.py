@@ -38,7 +38,9 @@ EXPECTED = (
     "nextGapCandidate() found padding word - gap_ptr += %d: 0x%08x",
     "nextGapCandidate() gap_ptr is already inside code map: 0x%08x",
     "nextGapCandidate() gap_ptr is inside a declared FDE range: 0x%08x",
-    "nextGapCandidate() gap run flows into the interior of a mapped function: 0x%08x",
+    # "gap run flows into the interior of a mapped function" is no longer reached here: the
+    # only two addresses that hit it, 0x411f50/0x411f54, were a real FDE-backed function
+    # that is now recovered before the gap scan gets to it
     "nextGapCandidate() using 0x%08x as candidate",
 )
 
@@ -69,6 +71,9 @@ class AArch64GapScanLoggingTest(unittest.TestCase):
         config.CALCULATE_SCC = False
         config.CALCULATE_NESTING = False
         config.CALCULATE_HASHING = False
+        # with .eh_frame starts seeded, every start this fixture has is booked before the gap
+        # scan runs and it never proposes one; the scan is what this file is about
+        config.USE_ELF_EH_FRAME_CANDIDATES = False
         with tempfile.NamedTemporaryFile(suffix=".elf", delete=False) as handle:
             handle.write(self.data)
             temp_path = handle.name

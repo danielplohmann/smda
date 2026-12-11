@@ -330,10 +330,15 @@ class LateCandidateOrchestrationTestSuite(unittest.TestCase):
         image[CALLEE_RVA : CALLEE_RVA + 3] = b"\x31\xc0\xc3"  # xor eax, eax ; ret
         areas = [(BASE + CODE_RVA, BASE + CODE_RVA + 0x10), (LATE_ADDR, CALLEE_ADDR + 4)]
 
-        # control: neither body is reachable without the late pass
-        self.assertEqual(_offsets(bytes(image), areas), {BASE + CODE_RVA})
-        with mock.patch.object(IntelFunctionCandidateManager, "locateLateCandidates", lambda self: iter([LATE_ADDR])):
-            recovered = _offsets(bytes(image), areas)
+        # the gap scan would reach the second area's code on its own; it is held back so the
+        # only route left is the one under test
+        with mock.patch.object(IntelFunctionCandidateManager, "nextGapCandidate", lambda self, *args: None):
+            # control: neither body is reachable without the late pass
+            self.assertEqual(_offsets(bytes(image), areas), {BASE + CODE_RVA})
+            with mock.patch.object(
+                IntelFunctionCandidateManager, "locateLateCandidates", lambda self: iter([LATE_ADDR])
+            ):
+                recovered = _offsets(bytes(image), areas)
 
         self.assertLessEqual({LATE_ADDR, CALLEE_ADDR}, recovered)
 

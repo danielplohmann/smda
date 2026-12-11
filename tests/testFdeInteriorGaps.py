@@ -7,6 +7,7 @@ block sits under a single FDE, and an FDE that begins in the alignment padding a
 function.
 """
 
+import itertools
 import logging
 import os
 import tempfile
@@ -220,6 +221,7 @@ def declaredOwnerOf(
     manager.disassembly = _RecoveredDisassembly(dict.fromkeys(functions), dict(borders))
     manager._eh_frame_fde_ranges = list(ranges)
     manager._eh_frame_fde_starts = [start for start, _ in ranges]
+    manager._eh_frame_fde_reach = list(itertools.accumulate((end for _, end in ranges), max))
     manager._plt_ranges = list(plt)
     manager._pdata_ranges = list(pdata)
     manager._pdata_range_starts = None
@@ -302,8 +304,10 @@ class DeclaredInteriorOwnerPeTest(unittest.TestCase):
     def testAnExtentWhoseOwnerWasNotRecoveredRefusesNothing(self):
         self.assertIsNone(self.ownerOf(0x1500, functions=[]))
 
-    def testAnAddressPastTheOwnersRecoveredExtentIsKept(self):
-        self.assertIsNone(self.ownerOf(0x1500, borders={0x1000: (0x1000, 0x1100)}))
+    def testAPrimaryRecordOwnsPastTheRecoveredExtent(self):
+        # unlike an FDE, a primary record's length is the function's own to the byte: bytes
+        # behind the last decoded instruction (MSVC's security cookie after a ret) are its own
+        self.assertEqual(self.ownerOf(0x1500, borders={0x1000: (0x1000, 0x1100)}), 0x1000)
 
     def testAFragmentRecordDeclinesRatherThanRefusing(self):
         # the gap scan takes a fragment as evidence on its own; here the record's own start is

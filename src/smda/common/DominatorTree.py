@@ -124,20 +124,98 @@ def fix_graph(graph):
 # Implementation by Steffen Enders and Daniel Plohmann
 
 
-def build_dominator_tree(G, r):
+def _immediate_dominators(G, r):
+    """(post order, immediate dominator per post-order number, the other nodes in reverse post
+    order) for the part of G reachable from r, or None when r is not in G.
+
+    Iterative dominance (Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm"):
+    on graphs the size of one function's CFG it settles in one or two passes over the nodes in
+    reverse post order, with a fraction of the bookkeeping Lengauer-Tarjan needs. The dominator
+    tree is unique, so the result is the same; `DominatorTree` stays for callers that use it."""
     expanded_graph = fix_graph(G)
     if r not in expanded_graph:
-        # print("r not in G:", r, G)
         LOGGER.debug("r not in G: %s %s", r, G)
         return None
-    domtree = DominatorTree(expanded_graph, r)
-    domtree.compute()
+    postorder = []
+    visited = {r}
+    stack = [(r, iter(expanded_graph[r]))]
+    while stack:
+        node, successors = stack[-1]
+        for successor in successors:
+            if successor not in visited:
+                visited.add(successor)
+                stack.append((successor, iter(expanded_graph[successor])))
+                break
+        else:
+            stack.pop()
+            postorder.append(node)
+    number = {node: index for index, node in enumerate(postorder)}
+    order = postorder[::-1]
+    predecessors = {node: [] for node in order}
+    for node in order:
+        for successor in expanded_graph[node]:
+            predecessors[successor].append(number[node])
+    # nodes as their post-order numbers from here on; the root has the highest
+    root = number[r]
+    idom = [-1] * len(postorder)
+    idom[root] = root
+    walk = [number[node] for node in order[1:]]
+    preds = [predecessors[postorder[index]] for index in range(len(postorder))]
+    changed = True
+    while changed:
+        changed = False
+        for node in walk:
+            new = -1
+            for pred in preds[node]:
+                if idom[pred] < 0:
+                    continue
+                if new < 0:
+                    new = pred
+                    continue
+                a, b = pred, new
+                while a != b:
+                    while a < b:
+                        a = idom[a]
+                    while b < a:
+                        b = idom[b]
+                new = a
+            if idom[node] != new:
+                idom[node] = new
+                changed = True
+    return postorder, idom, walk
+
+
+def build_dominator_tree(G, r):
+    """The dominator tree of the part of G reachable from r, as {idom: [nodes]}; root left out."""
+    dominators = _immediate_dominators(G, r)
+    if dominators is None:
+        return None
+    postorder, idom, walk = dominators
     inverted = {}
-    for key, value in domtree.dom.items():
-        if value not in inverted:
-            inverted[value] = []
-        inverted[value].append(key)
+    for node in walk:
+        inverted.setdefault(postorder[idom[node]], []).append(postorder[node])
     return inverted
+
+
+def nesting_depth(G, r):
+    """`get_nesting_depth(G, build_dominator_tree(G, r), r)`, 0 where that tree is empty, and
+    None where r is not in G: the most branch targets on one path down the dominator tree."""
+    dominators = _immediate_dominators(G, r)
+    if dominators is None:
+        return None
+    postorder, idom, walk = dominators
+    if not walk:
+        return 0
+    significant = {target for v in G.values() if len(v) > 1 for target in v}
+    depth = [0] * len(postorder)
+    # the root is the last node the depth-first search finishes
+    root = len(postorder) - 1
+    deepest = depth[root] = 1 if postorder[root] in significant else 0
+    for node in walk:
+        node_depth = depth[node] = depth[idom[node]] + (1 if postorder[node] in significant else 0)
+        if node_depth > deepest:
+            deepest = node_depth
+    return deepest
 
 
 def get_nesting_depth(graph, domtree, root):

@@ -45,6 +45,12 @@ from .FunctionCandidateManager import FunctionCandidateManager
 
 LOGGER = logging.getLogger(__name__)
 
+# `ret`
+_RET_BYTES = b"\xc0\x03\x5f\xd6"
+# `ldr <reg>, #<address>`: a pc-relative literal load, its size by register class
+_LITERAL_LOAD = re.compile(r"^([xwsdq]\d+), #(0x[0-9a-f]+)$")
+_LITERAL_SIZES = {"x": 8, "w": 4, "s": 4, "d": 8, "q": 16}
+
 # capstone renders AArch64 immediates as "#0x....": match the hex operands.
 _HEX_OPERAND = re.compile(r"0x[0-9a-fA-F]+")
 
@@ -203,6 +209,29 @@ class AArch64Backend(ArchBackend):
         return int.from_bytes(data, "little")
 
     @classmethod
+    def _jumpsIntoPadding(cls, d, addr):
+        """Whether nops from `addr` lead to a forward `b` that lands on nops running up to a
+        16-byte boundary: alignment padding, which no compiled branch targets."""
+        if d.fc_manager.isGoImage():
+            return False
+        cursor = addr
+        while cls._wordAt(d, cursor) == NOP:
+            cursor += INSTRUCTION_SIZE
+        if cursor == addr:
+            return False
+        word = cls._wordAt(d, cursor)
+        if word is None or word >> 26 != 0x05:
+            return False
+        offset = word & 0x3FFFFFF
+        offset -= (offset & 0x2000000) << 1
+        target = cursor + offset * INSTRUCTION_SIZE
+        if target <= cursor + INSTRUCTION_SIZE or cls._wordAt(d, target) != NOP:
+            return False
+        while cls._wordAt(d, target) == NOP:
+            target += INSTRUCTION_SIZE
+        return target % 16 == 0
+
+    @classmethod
     def _isFunctionPrologueAt(cls, d, addr):
         word = cls._wordAt(d, addr)
         if word is None:
@@ -237,7 +266,8 @@ class AArch64Backend(ArchBackend):
 
     @classmethod
     def _callFallthroughFunctionStart(cls, d, addr):
-        if cls._isKnownFunctionStart(d, addr):
+        if cls._isKnownFunctionStart(d, addr) or d.fc_manager.isDeclaredRoutineStart(addr):
+            # an FDE opening right behind the call: the callee does not return
             return addr
 
         cursor = addr
@@ -250,7 +280,9 @@ class AArch64Backend(ArchBackend):
                 return cursor
         if skipped_nop and cls._isKnownFunctionStart(d, cursor):
             return cursor
-        if skipped_nop and cursor % 16 == 0:
+        if skipped_nop and cursor % 16 == 0 and not d.fc_manager.isGoImage():
+            # Go emits a nop after a call for inline marks, and every Go entry is a candidate
+            # from the pclntab already, so an aligned word behind one is no evidence there
             word = cls._wordAt(d, cursor)
             if word in (None, 0, NOP):
                 return None
@@ -286,6 +318,11 @@ class AArch64Backend(ArchBackend):
                 # boundaries): a conditional tailcall edge, leave the target for its
                 # own analysis instead of absorbing it.
                 state.setSanelyEnding(True)
+            elif self._entersOtherDeclaredRoutine(d, state.start_addr, target):
+                # into the body of a routine the unwind records declare whole (hand-written
+                # string routines share a `mov x0, #0; ret` tail): not this function's code
+                d.tailcall_analyzer.dropJump(i_address, target)
+                state.setSanelyEnding(True)
             else:
                 # AArch64 conditional branches are ordinary intra-function CFG edges.
                 # Prologue-like slow paths can sit behind guards; do not split them
@@ -304,7 +341,11 @@ class AArch64Backend(ArchBackend):
         if candidate is None or not candidate.is_exception_handler:
             return False
         word = cls._wordAt(d, addr)
-        return word is not None and is_exception_record_entry(word)
+        if word is not None and is_exception_record_entry(word):
+            return True
+        # a full record whose unwind codes do not continue a parent's is a routine of its
+        # own, which is the only kind seeded from a record opening with ordinary work
+        return d.fc_manager.primaryExceptionExtent(addr) is not None
 
     @staticmethod
     def _isBackwardTailcallTarget(target, state):
@@ -316,7 +357,32 @@ class AArch64Backend(ArchBackend):
             and len(state.instructions) <= 4
             and abs(target - state.start_addr) >= 0x40
             and not self._isFunctionPrologueAt(d, state.start_addr)
+            and not any(self._lowersStack(ins[2], ins[3]) for ins in state.instructions)
         )
+
+    @staticmethod
+    def _entersOtherDeclaredRoutine(d, start_addr, target):
+        """Whether `target` is interior to an FDE or a primary exception record that does not
+        hold `start_addr`."""
+        fcm = d.fc_manager
+        declared = None
+        if fcm.config.USE_ELF_FDE_INTERIOR_GAPS:
+            declared = fcm.declaredFdeRangeContaining(target)
+            if declared is not None and not fcm.isDeclaredRoutineStart(declared[0]):
+                declared = None
+        if declared is None and fcm._pdata_ranges and fcm._pdataInteriorRefusalEnabled():
+            record = fcm.declaredExceptionRangeContaining(target)
+            if record is not None and not record[2]:
+                declared = record[:2]
+        return declared is not None and not declared[0] <= start_addr < declared[1]
+
+    @staticmethod
+    def _lowersStack(mnemonic, op_str):
+        # A tail-call stub leaves sp as it found it; one that has opened a frame
+        # (`sub sp, sp, #n`, `stp ..., [sp, #-n]!`) branches inside its own body.
+        if mnemonic == "sub" and op_str.startswith("sp, sp,"):
+            return True
+        return mnemonic in ("stp", "str") and op_str.endswith("]!") and "[sp, #-" in op_str
 
     def _analyzeUncondBranch(self, d, instruction, state):
         i_address, _i_size, _i_mnemonic, i_op_str = instruction
@@ -336,12 +402,18 @@ class AArch64Backend(ArchBackend):
                 pass
             else:
                 got_slot = self._resolvePltGotSlot(d, target)
-                if got_slot is not None and d._handleApiTarget(i_address, got_slot, got_slot, slot=got_slot):
-                    # case = "STUB-TAILCALL-API!"
+                if got_slot is not None:
+                    # case = "STUB-TAILCALL-API!": a PLT stub, named or not (a weak
+                    # __gmon_start__ the loader may leave unbound), is no block of this function
+                    d._handleApiTarget(i_address, got_slot, got_slot, slot=got_slot)
                     state.setSanelyEnding(True)
                 elif state.isFirstInstruction():
                     # case = "STUB-TAILCALL!" — a lone branch stub to another function
                     pass
+                elif target != state.start_addr and d.fc_manager.isDeclaredRoutineStart(target):
+                    # case = "TAILCALL-DECLARED!": the unwind records open a routine of its own there
+                    d.fc_manager.addTailcallCandidate(target)
+                    state.setSanelyEnding(True)
                 else:
                     state.addBlockToQueue(target)
             state.addCodeRef(i_address, target, by_jump=True)
@@ -364,6 +436,16 @@ class AArch64Backend(ArchBackend):
             return
 
         binary_info = d.disassembly.binary_info
+        literal = _LITERAL_LOAD.match(i_op_str) if i_mnemonic in ("ldr", "ldrsw") else None
+        if literal is not None:
+            value = int(literal.group(2), 16)
+            if binary_info.isInCodeAreas(value):
+                # a literal the function keeps in its own code (MSVC's default security
+                # cookie behind __security_init_cookie): data, not a place to look for code
+                state.addDataRef(
+                    i_address, value, size=4 if i_mnemonic == "ldrsw" else _LITERAL_SIZES.get(literal.group(1)[0], 4)
+                )
+                return
         base_addr = binary_info.base_addr
         upper_addr = base_addr + binary_info.binary_size
         if not _hasDataRefImmediate(i_op_str, base_addr, upper_addr, binary_info.isInCodeAreas):
@@ -462,16 +544,31 @@ class AArch64Backend(ArchBackend):
 
         self._recordDataRefs(d, instruction, state)
 
-        if previous_instruction and previous_instruction[2] == "bl":
-            boundary = self._callFallthroughFunctionStart(d, i_address)
-            if boundary is not None:
-                if d.config.RESOLVE_TAILCALLS:
-                    # the cut below is what recovers the next function: it ends the caller
-                    # here, and the ordinary candidate machinery then reaches the entry with
-                    # better extents than a tailcall-flagged candidate does. Seeding one as
-                    # well measured worse on both AArch64 corpora, so it follows the flag the
-                    # shared engine gates its own tailcall work behind.
-                    d.fc_manager.addTailcallCandidate(boundary)
+        previous_mnemonic = previous_instruction[2] if previous_instruction else None
+        if previous_mnemonic in ("bl", "blr"):
+            # an indirect call followed by nop padding: the handler it calls does not return
+            # (gnulib's obstack_alloc_failed_handler), and the padding aligns the next entry
+            if previous_mnemonic == "bl" or self._wordAt(d, i_address) == NOP:
+                boundary = self._callFallthroughFunctionStart(d, i_address)
+                if boundary is not None:
+                    if d.config.RESOLVE_TAILCALLS:
+                        # the cut below is what recovers the next function: it ends the caller
+                        # here, and the ordinary candidate machinery then reaches the entry with
+                        # better extents than a tailcall-flagged candidate does. Seeding one as
+                        # well measured worse on both AArch64 corpora, so it follows the flag
+                        # the shared engine gates its own tailcall work behind.
+                        d.fc_manager.addTailcallCandidate(boundary)
+                    self._cutFunctionBeforeInstruction(state, previous_instruction[0], i_address)
+                    return True
+            if previous_mnemonic == "bl" and self._jumpsIntoPadding(d, i_address):
+                # GNU ld's erratum 843419 stub section behind a call that does not return: it
+                # opens with a `b` over its veneers into the next function's alignment padding
+                self._cutFunctionBeforeInstruction(state, previous_instruction[0], i_address)
+                return True
+            extent = d.fc_manager.primaryExceptionExtent(state.start_addr)
+            if extent is not None and i_address == extent[1]:
+                # the function's own .pdata record ends at the call: the callee does not
+                # return, and what follows (MSVC's `udf #0`, the next function) is no part
                 self._cutFunctionBeforeInstruction(state, previous_instruction[0], i_address)
                 return True
 
@@ -496,6 +593,9 @@ class AArch64Backend(ArchBackend):
                 state.call_register_ins.append(i_address)
             # a call falls through: not block-ending, next instruction stays reachable
         elif i_mnemonic in END_INS:
+            if i_mnemonic == "brk" and i_op_str == "#0xf003" and d.disassembly.getBytes(i_address + 4, 4) == _RET_BYTES:
+                # __fastfail: MSVC still emits the dead `ret` of the function behind it
+                state.addUnreferencedBlock(i_address + 4)
             self._endFunction(state)
             LOGGER.debug("  analyzeFunction() found trap terminator @0x%08x", i_address)
         elif i_mnemonic in ALWAYS_BRANCH_INS:

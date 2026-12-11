@@ -1,7 +1,7 @@
 import random
 import unittest
 
-from smda.common.DominatorTree import build_dominator_tree, fix_graph
+from smda.common.DominatorTree import build_dominator_tree, fix_graph, get_nesting_depth, nesting_depth
 
 
 def _bruteforce_idoms(G, r):
@@ -114,6 +114,16 @@ class TestDominatorTree(unittest.TestCase):
         self.assertEqual(inv[0], [1])
         self.assertEqual(inv[size - 1], [size])
         self.assertNotIn(size, inv)
+
+    def test_nesting_depth_matches_the_tree_walk(self):
+        rng = random.Random(4321)
+        for _ in range(3000):
+            size = rng.randint(2, 12)
+            G = {i: [j for j in range(size) if rng.random() < 0.3] for i in range(size) if rng.random() < 0.9}
+            r = rng.randrange(size)
+            tree = build_dominator_tree(G, r)
+            expected = get_nesting_depth(G, tree, r) if tree else 0
+            self.assertEqual(expected, nesting_depth(G, r) or 0, (G, r))
 
 
 if __name__ == "__main__":

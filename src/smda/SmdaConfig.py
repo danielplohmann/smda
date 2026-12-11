@@ -175,10 +175,10 @@ class SmdaConfig:
     # definition - .eh_frame also covers ranges that are not independent functions. Measured
     # against symbol-table boundaries over 50 locally built gcc/clang ELF binaries (11384
     # labelled functions, analysed stripped): recall 93.79% -> 94.68%, so 101 more real starts,
-    # against 56 more addresses landing strictly inside a labelled function body. Off by
-    # default because that is a deliberate baseline move rather than a free win - one bundled
-    # fixture changes - so enabling it belongs with a corpus run, not with a config edit
-    USE_ELF_EH_FRAME_CANDIDATES = False
+    # against 56 more addresses landing strictly inside a labelled function body. On
+    # since a 185-binary corpus run against symbol/DWARF boundaries showed no regressions once
+    # the interior-gap checks landed; the bundled AArch64 fixture gains three FDE-backed starts.
+    USE_ELF_EH_FRAME_CANDIDATES = True
     # extend the AArch64 adr/adrp address-materialization scan to Mach-O instruction sections,
     # recording targets as weak address evidence. On since the metadata-coverage test that
     # guards the scan landed: the validation this waited for is +21 true starts against 5

@@ -73,16 +73,44 @@ past roughly six lines it belongs in the PR the entry links.
 ### Added
 
 ### Changed
+- **(core)** The new checks cost analysis time. A call into a local function now walks the callee to decide
+  whether it returns, unless the code after the call uses the result; unwind-record checks run per branch where an
+  image has records; ARM reads literal pools and IT blocks around candidate entries. The analysis takes over the
+  instructions the walk decoded, and report building got cheaper (nesting depth from immediate dominators, the
+  moffs64 width read off the bytes), which pays for it outside the analysis. *Measured under callgrind on the gate
+  fixtures:* -1.0% instructions in total, all fixtures within +0.8% but pe_export (+6.3% on a tiny base).
+  *Measured by the Malpedia benchmark (155 files, Python 3.11, same runner), which times the analysis only:*
+  median paired time per file +6.7%.
 
 ### Deprecated
 
 ### Removed
 
 ### Fixed
+- **(core)** Function starts and extents now match symbol, unwind and debug-info tables on every architecture and
+  format in a 185-binary corpus built for it (zlib, lua, lz4, C++, Rust, Go; gcc, clang, mingw, MSVC with PDBs;
+  x86, x64, ARM, Thumb, Thumb-1, AArch64; ELF, PE, Mach-O). Where a mismatch remains it is one the tables cannot
+  see (linker import thunks, Go callback tables, cold parts) and is listed as such. *Measured on `9af62e4` vs this
+  branch, 119,487 truth functions:* unexplained missed 1,340 to 0, extra 3,741 to 0, functions owning code outside
+  their range 1,130 to 0, orphaned code 429 to 0. 26 Malpedia x64 PEs against their `.pdata`: recall 0.963 to
+  0.9997, precision 0.956 to 0.986. *The corpus and the samples are not bundled; the mechanisms are in the PR.*
+- **(core)** Review follow-up on malware and broken input: traps (`int3`, `hlt`, port I/O) leave a callee's
+  return undecided instead of proving it never returns; a `call [slot]` is only followed through read-only memory;
+  Delphi strings, GUIDs and VMT data no longer pass as entries or hide the prologue behind them; switch bounds tied
+  to the case-number read are kept; ARM Go padding, Thumb far jumps and A32 argument setup checks are narrower;
+  `.eh_frame` is found through `.eh_frame_hdr` without section headers; ELF and MinGW landing pads stay in their
+  functions; a jump to the next instruction continues the function. Hostile input: the anchor lookup is iterative and
+  capped, the noreturn walk reuses depth-cut answers within one question (a crafted 800-function call graph: minutes to
+  2 s), and a `.pdata` record that overlaps the next one or ends mid-code no longer bounds a function. *Measured
+  against the previous head:* 275-binary truth corpus 9 mismatches fixed, none new; 30 Malpedia x64 PEs 1 fixed,
+  2 changed (a record that starts mid-instruction is no longer taken as a start); callgrind gate -5.5%
+  instructions.
 
 ### Security
 
 ### Compatibility
+- Recovery output moves on most binaries: functions start, end and split where the image's tables say they do.
+  The Malpedia benchmark diff is expected to be non-empty for that reason. No compatibility constant moved.
 
 ## [v5.1.1] - 2026-12-08
 

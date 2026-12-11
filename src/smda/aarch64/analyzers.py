@@ -27,6 +27,7 @@ from .dataflow import (
     propagateConstantsHistory,
     propagateConstantsTrace,
 )
+from .definitions import INSTRUCTION_SIZE
 
 LOGGER = logging.getLogger(__name__)
 
@@ -531,6 +532,142 @@ class AArch64IndirectCallAnalyzer:
                     d.fc_manager.addCandidate(candidate, reference_source=calling_addr)
 
 
+_MAX_MASK_BOUND = 0x400
+_SPILL_LOADS = frozenset(("ldr", "ldur"))
+_SPILL_STORES = frozenset(("str", "stur", "stp"))
+_REGISTER_WIDTH = 8
+
+
+def _spOffset(op):
+    """The displacement of a plain [sp, #imm] memory operand, or None."""
+    if op.type != 3 or op.mem.index:
+        return None
+    return op.mem.disp
+
+
+def _spilledConstant(detailed_insns, constants_before, idx, base_reg):
+    """The constant base_reg holds before detailed_insns[idx] when it was reloaded from the stack.
+
+    gcc -Os keeps a table base in a stack slot across the calls of a big function (Lua's opcode
+    table in luaV_execute: "ldr x1, [sp, #32]; ldr x0, [x1, x0, lsl #3]; br x0"), so the
+    register is unknown at the dispatch and the constant is in the store to that slot.
+    """
+    offset = None
+    start = None
+    for position in range(idx - 1, -1, -1):
+        ins = detailed_insns[position]
+        if _mutatesStackPointer(ins):
+            return None
+        if not ins.operands or ins.operands[0].type != 1:
+            continue
+        if norm_reg(ins.reg_name(ins.operands[0].reg)) != base_reg:
+            continue
+        mnemonic = ins.mnemonic.lower()
+        if mnemonic.startswith(_READS_FIRST_OPERAND):
+            continue
+        if mnemonic not in _SPILL_LOADS or len(ins.operands) < 2 or ins.reg_name(ins.operands[1].mem.base) != "sp":
+            return None
+        offset = _spOffset(ins.operands[1])
+        start = position
+        break
+    if offset is None or start is None:
+        return None
+    for position in range(start - 1, -1, -1):
+        ins = detailed_insns[position]
+        mnemonic = ins.mnemonic.lower()
+        if mnemonic in _SPILL_STORES and ins.operands and ins.operands[-1].type == 3:
+            memory = ins.operands[-1]
+            if ins.reg_name(memory.mem.base) == "sp" and not _isSpWriteback(ins.op_str):
+                slots = [memory.mem.disp] if mnemonic != "stp" else [memory.mem.disp, memory.mem.disp + _REGISTER_WIDTH]
+                if offset in slots:
+                    source = ins.operands[slots.index(offset)]
+                    if source.type != 1:
+                        return None
+                    return constants_before[position].get(norm_reg(ins.reg_name(source.reg)))
+        if _mutatesStackPointer(ins):
+            return None
+    return None
+
+
+def _indexedEntryAddress(detailed_insns, constants_before, idx, base_reg):
+    """(table base, index register) when base_reg was last written as `add base_reg, <const>, <idx>`."""
+    for position in range(idx - 1, -1, -1):
+        ins = detailed_insns[position]
+        if not ins.operands or ins.operands[0].type != 1:
+            continue
+        if norm_reg(ins.reg_name(ins.operands[0].reg)) != base_reg:
+            continue
+        if ins.mnemonic.lower().startswith(_READS_FIRST_OPERAND):
+            continue
+        if ins.mnemonic.lower() != "add" or len(ins.operands) != 3:
+            return None
+        first, second = ins.operands[1], ins.operands[2]
+        if first.type != 1 or second.type != 1:
+            return None
+        constants = constants_before[position]
+        first_reg = norm_reg(ins.reg_name(first.reg))
+        second_reg = norm_reg(ins.reg_name(second.reg))
+        if first_reg in constants and second_reg not in constants:
+            return constants[first_reg], second_reg
+        return None
+    return None
+
+
+_ENDS_BLOCK = frozenset(("b", "br", "ret", "braa", "brab", "retaa", "retab"))
+_READS_FIRST_OPERAND = ("cmp", "cmn", "tst", "ccmp", "ccmn", "st", "cb", "tb", "b", "prfm")
+
+
+def _maskedIndexBound(detailed_insns, index_regs):
+    """(position, entry count) for an `and`/`ubfx` mask that last wrote the index, or None.
+
+    Go 1.22+ dispatches type switches on bits of the type hash and bounds the index with such a
+    mask alone ("and x2, x2, #0x3f" or "ubfx x2, x2, #21, #3", then "ldr x27, [x3, x2, lsl #3];
+    br x27"), so without it the default of 32 entries misread every table of another size. A
+    compare further back tests the value before the mask, not the index.
+    """
+    for position in range(len(detailed_insns) - 1, -1, -1):
+        ins = detailed_insns[position]
+        if not ins.operands or ins.operands[0].type != 1:
+            continue
+        if ins.mnemonic.lower() in _ENDS_BLOCK:
+            # the window is address-ordered, not a path: before a jump or return the code that
+            # runs is somewhere else
+            return None
+        if ins.mnemonic.lower().startswith(_READS_FIRST_OPERAND):
+            # compares, stores and register branches read the operand they name first
+            continue
+        if ins.reg_name(ins.operands[0].reg).lower() not in index_regs:
+            continue
+        if any(
+            op.type == 3 and op.mem.index and ins.reg_name(op.mem.index).lower() in index_regs for op in ins.operands
+        ):
+            # the table read itself, which may reuse the index register for the entry it loads
+            continue
+        mnemonic = ins.mnemonic.lower()
+        if (
+            mnemonic == "mov"
+            and len(ins.operands) == 2
+            and ins.operands[1].type == 1
+            and ins.reg_name(ins.operands[1].reg).lower() in index_regs
+        ):
+            # "mov w1, w1" only zero-extends the index (gcc -O0), the bound is further back
+            continue
+        if mnemonic == "ubfx" and len(ins.operands) == 4 and ins.operands[3].type == 2:
+            # "ubfx x5, x5, #1, #7" extracts a 7-bit field: the index is below 1 << 7
+            width = ins.operands[3].imm
+            if 0 < width <= _MAX_MASK_BOUND.bit_length() - 1:
+                return position, 1 << width
+            return None
+        if mnemonic != "and" or len(ins.operands) < 3 or ins.operands[2].type != 2:
+            return None
+        mask = ins.operands[2].imm
+        if mask <= 0 or mask & (mask + 1) or mask >= _MAX_MASK_BOUND or mask == 0xFF:
+            # 0xff is a zero-extension of a byte the compare already bounded, not a bound
+            return None
+        return position, mask + 1
+    return None
+
+
 class AArch64JumpTableAnalyzer:
     """Perform jump table analysis by tracing register values back to their load sites."""
 
@@ -561,6 +698,17 @@ class AArch64JumpTableAnalyzer:
             return candidate_boundary
         return border_boundary
 
+    def _declaredFunctionEnd(self, start_addr):
+        """Where the unwind records say the function at start_addr ends, or None."""
+        fc_manager = getattr(self.disassembler, "fc_manager", None)
+        lookup = getattr(fc_manager, "declaredFdeRangeContaining", None)
+        if lookup is None:
+            return None
+        declared = lookup(start_addr + INSTRUCTION_SIZE)
+        if declared is None or declared[0] != start_addr:
+            return None
+        return declared[1]
+
     def getJumpTargets(self, jump_instruction, state):
         jump_instruction_address = jump_instruction[0]
         jump_instruction_size = jump_instruction[1]
@@ -585,7 +733,20 @@ class AArch64JumpTableAnalyzer:
         detailed_insns = gatherContextInstructions(d, state, jump_instruction_address, JUMPTABLE_PREDECESSOR_DEPTH)
         if not detailed_insns:
             return []
+        # The window is address-ordered, so a predecessor block that sits after the dispatch is
+        # read as if it ran last, and a write to the target register there hides the table read
+        # right in front of the branch. The prefix ahead of the dispatch is asked first; the
+        # whole window only when it resolves nothing (a computed goto's shared `br` holds no
+        # table read of its own).
+        prefix = [ins for ins in detailed_insns if ins.address < jump_instruction_address]
+        if 0 < len(prefix) < len(detailed_insns):
+            targets = self._targetsFromContext(prefix, target_reg, jump_instruction_address, state, require_bound=True)
+            if targets:
+                return targets
+        return self._targetsFromContext(detailed_insns, target_reg, jump_instruction_address, state)
 
+    def _targetsFromContext(self, detailed_insns, target_reg, jump_instruction_address, state, require_bound=False):
+        d = self.disassembler
         # A per-instruction history (not one trailing dict) is required here: the reverse
         # scan below inspects an instruction's *source* operands, but that same
         # instruction may also write an unresolved value to the register it reads (e.g.
@@ -652,10 +813,19 @@ class AArch64JumpTableAnalyzer:
                 op1 = ins.operands[1]
                 if op1.type == 3:  # MEM
                     base_reg = norm_reg(ins.reg_name(op1.mem.base))
-                    if base_reg in constants:
-                        table_base = constants[base_reg]
+                    # an unknown base leaves the table unknown; keeping the relative anchor
+                    # the add named would read the code after the branch as the table
+                    table_base = constants.get(base_reg)
+                    if table_base is None:
+                        table_base = _spilledConstant(detailed_insns, constants_before, idx, base_reg)
                     if op1.mem.index:
                         index_reg = norm_reg(ins.reg_name(op1.mem.index))
+                    elif table_base is None:
+                        # "add x11, x9, x1, lsl #2; ldr w10, [x11]": the entry address was
+                        # formed ahead of the load from a known base and the index
+                        formed = _indexedEntryAddress(detailed_insns, constants_before, idx, base_reg)
+                        if formed is not None:
+                            table_base, index_reg = formed
 
                     if mnemonic == "ldrsw":
                         entry_size = 4
@@ -665,11 +835,12 @@ class AArch64JumpTableAnalyzer:
                         entry_size = 4 if ins.reg_name(dest_op.reg).lower().startswith("w") else 8
                     elif mnemonic in ("ldrh", "ldrsh"):
                         entry_size = 2
-                        is_signed = mnemonic == "ldrsh"
+                        # a sign-extending add after the load (", sxth #2") already said signed
+                        is_signed = is_signed or mnemonic == "ldrsh"
                         is_relative = True
                     elif mnemonic in ("ldrb", "ldrsb"):
                         entry_size = 1
-                        is_signed = mnemonic == "ldrsb"
+                        is_signed = is_signed or mnemonic == "ldrsb"
                         is_relative = True
             elif mnemonic in ("mov", "movz", "movk", "movn") and len(ins.operands) >= 2:
                 op1 = ins.operands[1]
@@ -705,6 +876,7 @@ class AArch64JumpTableAnalyzer:
 
         # Try to find table size from a bounds check (cmp <idx>, #imm or subs <dst>, <idx>, #imm)
         table_size = 0
+        masked = None
         if index_reg:
             index_regs_to_match = {index_reg}
             if index_reg.startswith("x"):
@@ -712,8 +884,12 @@ class AArch64JumpTableAnalyzer:
             elif index_reg.startswith("w"):
                 index_regs_to_match.add("x" + index_reg[1:])
 
-            for ins in reversed(detailed_insns):
+            masked = _maskedIndexBound(detailed_insns, index_regs_to_match)
+            compare_window = detailed_insns[masked[0] + 1 :] if masked else detailed_insns
+            for ins in reversed(compare_window):
                 mnemonic = ins.mnemonic.lower()
+                if require_bound and mnemonic in _ENDS_BLOCK:
+                    break
                 cmp_reg_op, cmp_imm_op = None, None
                 if mnemonic == "cmp" and len(ins.operands) >= 2:
                     cmp_reg_op, cmp_imm_op = ins.operands[0], ins.operands[1]
@@ -725,11 +901,25 @@ class AArch64JumpTableAnalyzer:
                 if reg_name in index_regs_to_match:
                     table_size = cmp_imm_op.imm + 1
                     break
+            if not table_size and masked:
+                table_size = masked[1]
 
         if not table_base or (not is_relative and not index_reg):
             return []
 
+        # A mask bounds the index by its bit width, not by the case count, so the table can be
+        # shorter than the mask and be followed by other pointers into code (Lua's 83-entry
+        # opcode table under a 0x7f mask runs into a luaL_Reg array). Case bodies lie in the
+        # dispatching function, so for such a table an entry outside it ends the table.
+        mask_bounded = bool(index_reg) and table_size and masked is not None and table_size == masked[1]
+        function_end = self._declaredFunctionEnd(state.start_addr) if mask_bounded else None
+        if function_end is not None and not state.start_addr <= jump_instruction_address < function_end:
+            # the dispatch is not in the declared function: this decode has run into another one
+            function_end = None
         if not table_size:
+            if require_bound:
+                # the prefix alone is a guess at the path; without a bound in it, it says nothing
+                return []
             table_size = 32
 
         next_boundary = self._nextKnownBoundary(table_base)
@@ -766,6 +956,11 @@ class AArch64JumpTableAnalyzer:
             if not d.disassembly.isAddrWithinMemoryImage(target):
                 break
 
+            if mask_bounded and (
+                (function_end is not None and not state.start_addr <= target < function_end)
+                or (function_end is None and target < state.start_addr <= jump_instruction_address)
+            ):
+                break
             if d.disassembly.binary_info.isInCodeAreas(target):
                 targets.append(target)
                 state.addDataRef(jump_instruction_address, entry_addr, size=entry_size, is_table=True)

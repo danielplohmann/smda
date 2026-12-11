@@ -19,6 +19,17 @@ LOGGER = logging.getLogger(__name__)
 _INSTRUCTION_SHAPES = {}
 
 
+def _popsOddByteCount(instruction):
+    """Whether an x86 `ret imm16` releases an odd number of bytes, which only data decodes to."""
+    if instruction[2].split(" ")[-1] not in ("ret", "retn") or not instruction[3][:1].isdigit():
+        return False
+    try:
+        # capstone writes immediates below 10 in decimal
+        return int(instruction[3], 0) % 2 == 1
+    except ValueError:
+        return False
+
+
 class FunctionAnalysisState:
     # Mnemonic sets consulted by getBlocks() for basic-block boundary decisions.
     # Subclasses (smda.intel / smda.aarch64) set these to their architecture's
@@ -32,6 +43,8 @@ class FunctionAnalysisState:
     def __init__(self, start_addr, disassembly):
         self.start_addr = start_addr
         self.disassembly = disassembly
+        # (declared routine starts, end of the own unwind record), set by the x86 backend
+        self.declared_watch = None
         self.block_queue = [start_addr]
         self._queued_blocks = {start_addr}
         self.current_block = []
@@ -54,6 +67,9 @@ class FunctionAnalysisState:
         self.data_refs = set()
         self.code_refs_from = {}
         self.code_refs_to = {}
+        # every address code_refs_to has held more than one source for, so getBlocks() need not
+        # scan the whole map for them
+        self._multi_sourced = set()
         self.suspicious_ins_count = 0
         self.is_jmp = False
         self.is_next_instruction_reachable = True
@@ -85,6 +101,12 @@ class FunctionAnalysisState:
         self._queued_blocks.discard(self.block_start)
         self.processed_blocks.add(self.block_start)
         return self.block_start
+
+    def addUnreferencedBlock(self, block_start):
+        """Queue a block that no edge inside the function leads to (an SEH handler the
+        runtime enters) and keep it a block start of its own."""
+        self.jump_targets.add(block_start)
+        self.addBlockToQueue(block_start)
 
     def addBlockToQueue(self, block_start):
         if block_start not in self.processed_blocks and block_start not in self._queued_blocks:
@@ -124,6 +146,8 @@ class FunctionAnalysisState:
                 code_refs_to[i_end] = {i_address}
             else:
                 srcs.add(i_address)
+                if len(srcs) > 1:
+                    self._multi_sourced.add(i_end)
             if self.is_jmp:
                 self.jump_refs.add((i_address, i_end))
                 self.jump_targets.add(i_end)
@@ -142,6 +166,7 @@ class FunctionAnalysisState:
         for addr_from, addr_to in value:
             self.code_refs_from.setdefault(addr_from, set()).add(addr_to)
             self.code_refs_to.setdefault(addr_to, set()).add(addr_from)
+        self._multi_sourced = {addr for addr, sources in self.code_refs_to.items() if len(sources) > 1}
 
     def addCodeRef(self, addr_from, addr_to, by_jump=False):
         # addInstruction() carries its own copy of this for the fall-through ref; keep the two alike
@@ -157,6 +182,8 @@ class FunctionAnalysisState:
             code_refs_to[addr_to] = {addr_from}
         else:
             srcs.add(addr_from)
+            if len(srcs) > 1:
+                self._multi_sourced.add(addr_to)
         if by_jump:
             self.is_jmp = True
             self.jump_refs.add((addr_from, addr_to))
@@ -241,7 +268,10 @@ class FunctionAnalysisState:
         book_run(run_start, run_end, start_addr)
         self.disassembly.function_borders[start_addr] = (fn_min, fn_max)
         self.disassembly.data_map.update(self.data_bytes)
-        self.disassembly.functions[self.start_addr] = self.getBlocks()
+        blocks = self.getBlocks()
+        self.disassembly.functions[self.start_addr] = blocks
+        if sum(map(len, blocks)) != len(instructions):
+            self._releaseUnblockedInstructions(blocks)
         self.disassembly.mergeCodeRefs(self.code_refs_from)
         for dref in self.data_refs:
             self.disassembly.addDataRefs(dref[0], dref[1])
@@ -251,6 +281,24 @@ class FunctionAnalysisState:
             self.disassembly.leaf_functions.add(self.start_addr)
         if self.is_thunk_call:
             self.disassembly.thunk_functions.add(self.start_addr)
+
+    def _releaseUnblockedInstructions(self, blocks):
+        """Give back the instructions decoded here that no block of the function holds.
+
+        Block derivation only walks from the entry and the jump targets, so code reached by a
+        path it does not follow (a fall-through it cut) stays out of every block. Left booked,
+        those bytes belong to no function yet keep every other analysis from claiming them.
+        """
+        in_blocks = {instruction[0] for block in blocks for instruction in block}
+        ins2fn = self.disassembly.ins2fn
+        instructions_map = self.disassembly.instructions
+        for address, size, *_rest in self.instructions:
+            if address in in_blocks:
+                continue
+            instructions_map.pop(address, None)
+            for byte in range(address, address + size):
+                if ins2fn.get(byte) == self.start_addr:
+                    del ins2fn[byte]
 
     def finalizeAnalysis(self, as_gap=False):
         if as_gap:
@@ -263,6 +311,9 @@ class FunctionAnalysisState:
             )
             # for instruction in sorted(self.instructions):
             #    print("0x%08x: %s %s" % (instruction[0], instruction[2], instruction[3]))
+        if as_gap and any(_popsOddByteCount(instruction) for instruction in self.instructions):
+            # `ret 0x4d` is no return a compiler emits: arguments come off the stack in words
+            return False
         if as_gap and not self.is_sanely_ending:
             # capstone prepends mandatory prefixes (bnd/rep/lock/...) to the mnemonic string
             if len(self.instructions) == 1 and self.instructions[0][2].split(" ")[-1] == "jmp":
@@ -336,6 +387,12 @@ class FunctionAnalysisState:
         ins = {i[0]: ind for ind, i in enumerate(instructions)}
         potential_starts = {self.start_addr}
         potential_starts.update(self.jump_targets)
+        # the walk below breaks a block in front of an instruction with more than one inbound
+        # ref; one that no jump targets (fall-through plus a call into the function's own code)
+        # still opens the block after the break, or the rest of the run is lost
+        potential_starts.update(
+            [addr for addr in self._multi_sourced if addr in ins and len(code_refs_to.get(addr, ())) > 1]
+        )
         blocks = []
         for start in sorted(potential_starts):
             if start not in ins:
@@ -388,6 +445,9 @@ class FunctionAnalysisState:
         # chooseNextBlock() moves every pop straight into processed_blocks and
         # addBlockToQueue() refuses processed blocks, so the two sets stay disjoint
         return bool(self._queued_blocks)
+
+    def isQueued(self, addr):
+        return addr in self._queued_blocks
 
     def isProcessed(self, addr):
         return addr in self.processed_bytes

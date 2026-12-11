@@ -4,11 +4,13 @@ TF-IDF mnemonic scoring, register-indirect call resolution, jump-table recovery 
 import-stub decoding, all built on the straight-line tracker in :mod:`smda.arm.dataflow`.
 """
 
+import bisect
 import logging
 import math
+import re
 from collections import Counter
 
-from capstone.arm_const import ARM_OP_IMM, ARM_OP_MEM, ARM_OP_REG, ARM_SFT_INVALID
+from capstone.arm_const import ARM_OP_IMM, ARM_OP_MEM, ARM_OP_REG, ARM_SFT_INVALID, ARM_SFT_LSL
 
 from .dataflow import RegisterTracker, decode, norm_reg, pc_value, precedingInstructions, track, written_registers
 from .definitions import CALL_BASES, split_mnemonic
@@ -21,6 +23,8 @@ CONTEXT_INSTRUCTIONS = 24
 MAX_UNBOUNDED_ENTRIES = 512
 #: most entries read from any table (TBH indexes 16 bits; nothing real comes close)
 MAX_TABLE_ENTRIES = 4096
+_SP_STORE = re.compile(r"\[sp(?:, #((?:0x)?[0-9a-f]+))?\](!)?")
+_PC_LITERAL_OPERAND = re.compile(r"\[pc(?:, #(-?(?:0x)?[0-9a-f]+))?\]")
 #: instructions an import stub may take before its branch
 MAX_STUB_INSTRUCTIONS = 6
 _STUB_BASES = frozenset({"add", "sub", "adr", "ldr", "movw", "movt", "mov", "nop", "bx"})
@@ -554,6 +558,14 @@ class ArmJumpTableAnalyzer:
         writer = self._lastWriter(context, register)
         if writer is None:
             return []
+        # a Thumb `mov pc, rN` does not interwork, so its entries need no Thumb bit
+        interworking = split_mnemonic(ins.mnemonic)[0] != "mov"
+        if _setsThumbBit(writer, register):
+            # gcc: ldr rN, [table, ri, lsl #2] ; orr rN, rN, #1 ; bx rN
+            writer = self._lastWriter(context[: context.index(writer)], register)
+            if writer is None or split_mnemonic(writer[0][2])[0] != "ldr":
+                return []
+            interworking = False
         writer_base = split_mnemonic(writer[0][2])[0]
         detailed = writer[1]
         if writer_base in _SIGNED_OFFSET_LOADS and len(operands) == 2:
@@ -571,21 +583,200 @@ class ArmJumpTableAnalyzer:
                 track(self.disassembler, prefix, _thumbOf(self.disassembler)),
                 _thumbOf(self.disassembler),
             )
+            if table is None:
+                base_reg = norm_reg(detailed.reg_name(memory.mem.base))
+                table = self._slotReload(state, prefix, base_reg)
+                if table is None:
+                    table = self._functionConstant(state, base_reg)
             index = norm_reg(detailed.reg_name(memory.mem.index))
             return self._absoluteTable(
-                state, ins.address, table, self._bound(prefix, index), _thumbOf(self.disassembler)
+                state,
+                ins.address,
+                table,
+                self._bound(prefix, index),
+                _thumbOf(self.disassembler),
+                interworking=interworking,
             )
         if writer_base == "add" and len(detailed.operands) in (2, 3):
             prefix = context[: context.index(writer)]
-            return self._relativeTable(
+            tracker = track(self.disassembler, prefix, _thumbOf(self.disassembler))
+            targets = self._relativeTable(
                 state,
                 detailed,
                 prefix,
-                track(self.disassembler, prefix, _thumbOf(self.disassembler)),
+                tracker,
                 _thumbOf(self.disassembler),
                 jump_address=ins.address,
             )
+            if not targets and not interworking:
+                targets = self._unrolledEntry(ins.address, detailed, tracker)
+            return targets
         return []
+
+    def _unrolledEntry(self, jump_address, detailed, tracker):
+        """The first step of an unrolled sequence a `mov pc` jumps into: [label] or [].
+
+        libgcc's division (`adr rB, 1f; add rT, rB, rI, lsl #k; mov pc, rT`) enters a run of
+        equal-sized steps that each fall through to the next, right behind the jump. Index
+        zero lands on the label, and from there every other step is reached in order."""
+        operands = detailed.operands
+        if len(operands) != 3 or any(op.type != ARM_OP_REG for op in operands):
+            return []
+        if operands[2].shift.type != ARM_SFT_LSL or not 1 <= operands[2].shift.value <= 5:
+            return []
+        label = tracker.get(norm_reg(detailed.reg_name(operands[1].reg)))
+        if label is None or not jump_address < label <= jump_address + 16:
+            return []
+        if not self.disassembler.disassembly.binary_info.isInCodeAreas(label):
+            return []
+        return [label]
+
+    def _nextReferencedStart(self, start, table):
+        """The lowest candidate above `start` referenced from outside the table at `table`."""
+        span = table + 4 * MAX_TABLE_ENTRIES
+        barrier = 1 << 32
+        for address, candidate in self.disassembler.fc_manager.candidates.items():
+            if start < address < barrier and any(not table <= source < span for source in candidate.call_ref_sources):
+                barrier = address
+        return barrier
+
+    def _declaredExtent(self, state):
+        """[start, next .ARM.exidx entry) for a function that .ARM.exidx lists, else (None, None)."""
+        starts = getattr(self.disassembler.fc_manager, "_exidx_starts", None)
+        if not starts:
+            return None, None
+        index = bisect.bisect_left(starts, state.start_addr)
+        if index + 1 >= len(starts) or starts[index] != state.start_addr:
+            return None, None
+        return state.start_addr, starts[index + 1]
+
+    def _slotReload(self, state, prefix, register):
+        """The value of `register` when it was last reloaded from a stack slot written once."""
+        writer = self._lastWriter(prefix, register)
+        if writer is None:
+            return None
+        base = split_mnemonic(writer[0][2])[0]
+        operands = writer[1].operands
+        if base not in ("ldr", "ldrd") or writer[1].writeback or operands[-1].type != ARM_OP_MEM:
+            return None
+        memory = operands[-1]
+        if memory.mem.index or norm_reg(writer[1].reg_name(memory.mem.base)) != "sp":
+            return None
+        offset = memory.mem.disp
+        if base == "ldrd":
+            if norm_reg(writer[1].reg_name(operands[1].reg)) == register:
+                offset += 4
+            elif norm_reg(writer[1].reg_name(operands[0].reg)) != register:
+                return None
+        return self._slotConstant(state, offset)
+
+    def _slotConstant(self, state, offset):
+        """The constant stored to [sp, #offset] by the only store in the function that writes it.
+
+        clang and gcc spill an interpreter's dispatch table base in the prologue and reload it
+        in every handler. The stored value has to follow from the straight-line code in front
+        of the store, and no instruction after the store may move sp down."""
+        stores = []
+        for ins in state.instructions:
+            base = split_mnemonic(ins[2])[0]
+            op_str = ins[3]
+            if base == "sub" and op_str.startswith("sp,"):
+                stores.append((ins, None))
+                continue
+            if base in ("push", "vpush") or (base in ("stmdb", "stm", "stmia") and op_str.startswith("sp")):
+                stores.append((ins, None))
+                continue
+            if not base.startswith("str") or "[sp" not in op_str:
+                continue
+            match = _SP_STORE.search(op_str)
+            if match is None or match.group(2):
+                stores.append((ins, None))
+                continue
+            start = int(match.group(1) or "0", 0)
+            size = {"strd": 8, "strh": 2, "strb": 1}.get(base, 4)
+            if start < offset + 4 and offset < start + size:
+                stores.append((ins, start))
+        slot = [(ins, start) for ins, start in stores if start is not None]
+        if len(slot) != 1:
+            return None
+        store, start = slot[0]
+        if any(ins[0] > store[0] for ins, start in stores if start is None):
+            return None
+        decoded = decode(self.disassembler, [store])
+        if not decoded:
+            return None
+        detailed = decoded[0][1]
+        position = 0 if offset == start else 1
+        if offset - start not in (0, 4) or position >= len(detailed.operands) - 1:
+            return None
+        source = norm_reg(detailed.reg_name(detailed.operands[position].reg))
+        context = decode(self.disassembler, precedingInstructions(state, store[0], CONTEXT_INSTRUCTIONS))
+        return track(self.disassembler, context, _thumbOf(self.disassembler)).get(source)
+
+    def _functionConstant(self, state, register):
+        """The address a function loads once into a callee-saved register and keeps there.
+
+        clang's threaded interpreter loops set the dispatch table base in the prologue
+        (``ldr rN, [pc, #imm]; add rN, pc``) and index it far from there, beyond any
+        straight-line context. Only that pair may write the register among the decoded
+        instructions; the epilogue's restore from the stack does not count."""
+        if register in ("pc", "sp", "lr", "r0", "r1", "r2", "r3", "r12", "ip"):
+            return None
+        thumb = _thumbOf(self.disassembler)
+        writers = []
+        for ins in state.instructions:
+            base = split_mnemonic(ins[2])[0]
+            operands = [operand.strip() for operand in ins[3].split(",")]
+            if base in ("pop", "ldm", "ldmia") and (base == "pop" or operands[0] == "sp!"):
+                continue
+            if base in (
+                "push",
+                "stmdb",
+                "stm",
+                "str",
+                "strd",
+                "cmp",
+                "cmn",
+                "tst",
+                "teq",
+                "b",
+                "bx",
+                "bl",
+                "blx",
+                "cbz",
+                "cbnz",
+                "it",
+                "ite",
+                "itt",
+                "itet",
+                "itte",
+                "ittt",
+                "itee",
+                "vpush",
+                "vpop",
+                "vstr",
+                "vldr",
+            ):
+                continue
+            if operands and operands[0] == register:
+                writers.append((ins, base, operands))
+                if len(writers) > 2:
+                    return None
+            elif base in ("ldrd", "ldm", "ldmia", "ldmdb") and register in ins[3]:
+                return None
+        if len(writers) != 2:
+            return None
+        (load, load_base, load_ops), (add, add_base, add_ops) = writers
+        literal = _PC_LITERAL_OPERAND.fullmatch(", ".join(load_ops[1:]))
+        if load_base != "ldr" or literal is None or add_base != "add" or add_ops[1:] != ["pc"]:
+            return None
+        if not 0 < add[0] - load[0] <= 16:
+            return None
+        pool = pc_value(load[0], thumb, aligned=True) + int(literal.group(1) or "0", 0)
+        data = self.disassembler.disassembly.getBytes(pool, 4)
+        if not data or len(data) != 4:
+            return None
+        return (int.from_bytes(data, "little") + pc_value(add[0], thumb)) & 0xFFFFFFFF
 
     def _offsetTable(self, state, ins, context, writer):
         # MSVC: adr rt, table ; ldrsb rt, [rt, ri] (ldrsh.w ..., lsl #1) ; add pc, rt
@@ -714,12 +905,21 @@ class ArmJumpTableAnalyzer:
             )
         return []
 
-    def _absoluteTable(self, state, address, table, bound, thumb):
+    def _absoluteTable(self, state, address, table, bound, thumb, interworking=True):
         if table is None:
             return []
 
+        if not bound:
+            # no comparison bounds the table: it ends where the entries leave the function,
+            # below its start or at the next routine that something other than this table names
+            low, high = self._declaredExtent(state)
+            if high is None:
+                high = self._nextReferencedStart(state.start_addr, table)
+
         def target(entry):
-            if thumb and not entry & 1:
+            if thumb and interworking and not entry & 1:
+                return None
+            if not bound and not state.start_addr <= entry & ~1 < high:
                 return None
             return entry & ~1
 
@@ -791,7 +991,16 @@ class ArmJumpTableAnalyzer:
             state.addDataRef(address, entry_addr, size=entry_size, is_table=True)
             if inline and target > table and (lowest_target is None or target < lowest_target):
                 lowest_target = target
-        return targets
+        # clang points the unreachable cases of a switch at whatever follows the function: the
+        # entry of the next one, which code elsewhere calls, named by many entries at once
+        repeated = {target for target in targets if targets.count(target) > 1}
+        return [target for target in targets if target not in repeated or not self._isCalledEntry(target, state)]
+
+    def _isCalledEntry(self, target, state):
+        candidate = self.disassembler.fc_manager.candidates.get(target)
+        if candidate is None or not candidate.call_ref_sources or target == state.start_addr:
+            return False
+        return any(source not in state.instruction_start_bytes for source in candidate.call_ref_sources)
 
     @staticmethod
     def _bound(context, index, condition=None):
@@ -883,3 +1092,13 @@ class ArmJumpTableAnalyzer:
             if not tracked and not slots:
                 return 0
         return 0
+
+
+def _setsThumbBit(writer, register):
+    """Whether `writer` is `orr register, register, #1`."""
+    if split_mnemonic(writer[0][2])[0] != "orr":
+        return False
+    operands = writer[1].operands
+    regs = [norm_reg(writer[1].reg_name(op.reg)) for op in operands if op.type == ARM_OP_REG]
+    imms = [op.imm for op in operands if op.type == ARM_OP_IMM]
+    return imms == [1] and regs and all(reg == register for reg in regs)

@@ -12,10 +12,13 @@ import logging
 import re
 import struct
 
+import lief
 from capstone import CS_ARCH_X86, CS_MODE_32, CS_MODE_64, Cs
 
 from smda.common.ExceptionHandling import reraise_non_operational_exception
 from smda.common.FunctionCandidateManager import FunctionCandidateManager as _CommonFunctionCandidateManager
+from smda.common.FunctionCandidateManager import relocationTypeName as _relocationTypeName
+from smda.utility.ElfFileLoader import ElfFileLoader
 
 from .definitions import (
     COMMON_PROLOGUES,
@@ -30,9 +33,20 @@ from .FunctionCandidate import FunctionCandidate
 
 LOGGER = logging.getLogger(__name__)
 
+# a run of adjacent relocated slots this long, its targets within this span, reads as a switch table
+_SWITCH_TABLE_MIN_SLOTS = 4
+_SWITCH_TABLE_SPAN = 0x4000
+# how far behind a candidate a call into it is checked against decoding from the candidate
+_SELF_CALL_WINDOW = 0x100
+
 # bytes.lstrip() can skip long runs of one-byte padding in C instead of
 # crawling them byte-by-byte in the gap scanner.
 _PADDING_STRIP_BYTES = bytes(sorted(seq[0] for seq in GAP_SEQUENCES[1]))
+# the nop encodings `.p2align` pads code with; `66 90` stays out, it is a hotpatch entry
+_ALIGNMENT_NOPS = {
+    size: frozenset(seq for seq in sequences if seq == b"\x90" or b"\x0f\x1f" in seq)
+    for size, sequences in GAP_SEQUENCES.items()
+}
 # first bytes of encodings capstone spells `nop` (0x90 is already consumed as
 # one-byte padding above). anything else cannot be a nop, so the 15-byte
 # disasm_lite probe is skippable.
@@ -94,6 +108,15 @@ _PDATA_ENTRY_SIZE = 12
 _TIMEOUT_POLL_INTERVAL = 4096
 _PUSH_RBP = 0x55
 _PUSH_PAIR_PROLOGUE = b"\x41\x57\x41\x56"  # push r15; push r14
+_PUSH_RETURN_ADDRESS_COPY = b"\xff\x71\xfc"  # push dword [ecx-4]
+_UBSAN_FUNCTION_SIGNATURE = b"\xfe\xca\x05\xc1"  # 0xc105cafe
+_UBSAN_FUNCTION_PREFIX_SIZE = 8
+_ENDBR_INSTRUCTIONS = (b"\xf3\x0f\x1e\xfa", b"\xf3\x0f\x1e\xfb")
+# a ret, int3 or nop right before a match reads as the end of the previous routine
+_FUNCTION_END_BYTES = frozenset((0xC3, 0xCC, 0x90))
+# how long a failed gap candidate's straight run may be for the scan to resume right behind it
+_SHORT_FAILED_RUN = 16
+_FLAG_SETTERS = frozenset(("test", "cmp", "and", "or", "xor", "sub", "add", "dec", "inc", "bt", "neg"))
 # How far back a declared entry has to sit for the byte in question to be inside it rather
 # than an entry itself: one instruction's worth of the openings this pattern appears behind.
 _DECLARED_START_WINDOW = 8
@@ -118,7 +141,32 @@ _ENTRY_ALIGNMENT = 16
 _STRAIGHT_LINE_TERMINATORS = END_INS | JMP_INS
 
 
+def _endsEpilogue(body, position):
+    """Whether the bytes before `position` end an x64 epilogue: a pop of a callee-saved register
+    or the `add rsp` that frees the frame."""
+    if position >= 1 and body[position - 1] in (0x5B, 0x5D, 0x5E, 0x5F):
+        return True
+    if position >= 2 and body[position - 2] == 0x41 and 0x5C <= body[position - 1] <= 0x5F:
+        return True
+    if position >= 4 and body[position - 4 : position - 1] == b"\x48\x83\xc4":
+        return True
+    return position >= 7 and body[position - 7 : position - 4] == b"\x48\x81\xc4"
+
+
+def _lastAlignedWord(raw, word, size):
+    """Offset of the last `size`-aligned occurrence of `word` in `raw`, or -1."""
+    end = len(raw)
+    while True:
+        found = raw.rfind(word, 0, end)
+        if found < 0 or not found % size:
+            return found
+        # a match that starts off the word grid can hide an aligned one that overlaps it
+        end = found + size - 1
+
+
 class FunctionCandidateManager(_CommonFunctionCandidateManager):
+    RESUME_AFTER_LEADING_RUN = True
+
     CANDIDATE_CLASS = FunctionCandidate
 
     def __init__(self, config):
@@ -131,6 +179,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         self._retained_pad = None
         #: where the straight-line code of the last gap candidate that failed ends, if it did
         self.failed_gap_extent_end = None
+        self.failed_gap_is_stub = False
 
     def init(self, disassembly, cbAnalysisTimeout=None):
         self._retained_pad = None
@@ -151,6 +200,23 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         # function's true entry. Recognizing the 5-byte prologue lets callers avoid
         # skipping/rounding past that leading NOP and mislocating the start two bytes late.
         return byte_window in COMMON_PROLOGUES["5"].get(self.bitness, {})
+
+    def _isAlignedHotpatchPad(self, gap_offset, get_window_slice):
+        """Whether the `xchg ax, ax` at this gap offset is a function's hotpatch pad.
+
+        clang's -fms-hotpatch opens a function whose first instruction is shorter than two bytes
+        with `66 90`. Alignment filler ends at the 16-byte boundary a function starts on, so a
+        two-byte NOP that starts on that boundary, behind filler, with no more filler after it,
+        is the first instruction of the function there.
+        """
+        if self.gap_pointer is None or self.gap_pointer % _CODE_ALIGNMENT:
+            return False
+        if get_window_slice(gap_offset, 2) != b"\x66\x90":
+            return False
+        following = get_window_slice(gap_offset + 2, max(GAP_SEQUENCES.keys()))
+        if not following or following[:1] in (b"\x90", b"\xcc", b"\x00"):
+            return False
+        return not any(following[:length] in sequences for length, sequences in GAP_SEQUENCES.items())
 
     def isUnalignedEntryPad(self, byte_sequence, next_addr, next_bytes):
         # Filler exists only to reach the next 16-byte boundary and is always the tail of the
@@ -218,12 +284,25 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         """
         decoded = {ins[0]: ins for ins in state.instructions} if state is not None else {}
         end = start_addr
-        last_mnemonic = None
+        last_mnemonic, last_operands, count = None, "", 0
         while end in decoded:
-            _, size, mnemonic, *_ = decoded[end]
+            _, size, mnemonic, last_operands, *_ = decoded[end]
             end += size
+            count += 1
             last_mnemonic = mnemonic.split(" ")[-1]
         self.failed_gap_extent_end = end if last_mnemonic in _STRAIGHT_LINE_TERMINATORS else None
+        # a stub ends in a ret or in a jmp away from it: a tail call, or a landing pad's return
+        # to its body; a jmp back into the same gap (around an exit syscall, say) is a loop, and
+        # a lone jmp into a body is that body's dead back edge
+        target = int(last_operands, 16) if last_mnemonic == "jmp" and last_operands.startswith("0x") else None
+        gaps = self.function_gaps
+        index = bisect.bisect_right(gaps, start_addr, key=lambda gap: gap[0]) - 1
+        gap_start = gaps[index][0] if index >= 0 else start_addr
+        self.failed_gap_is_stub = (
+            target is None
+            or target in self.disassembly.functions
+            or (count > 1 and not gap_start <= target < start_addr)
+        )
 
     def _skipCodeInGap(self, address):
         """The next address past the code at `address`, while still inside the gap it sits in.
@@ -267,10 +346,17 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         if start < 0:
             # a slice from a negative offset reads the tail of the image instead of failing
             return None
-        targets = [
-            self._paddedExtentEnd(extent_end, gap_pointer, binary_info.base_addr),
-            self._int3ResumeTarget(gap_pointer, start),
-        ]
+        padded_end = self._paddedExtentEnd(extent_end, gap_pointer, binary_info.base_addr)
+        targets = [padded_end, self._int3ResumeTarget(gap_pointer, start)]
+        if (
+            padded_end is None
+            and extent_end is not None
+            and self.failed_gap_is_stub
+            and gap_pointer < extent_end <= gap_pointer + _SHORT_FAILED_RUN
+        ):
+            # a short run that ends in a jmp or ret is a stub of its own (mingw's landing pads,
+            # `mov ebx, eax; jmp`, sit back to back with no padding); what follows it is next
+            targets.append(extent_end)
         targets = [target for target in targets if target is not None]
         return min(targets) if targets else None
 
@@ -392,8 +478,15 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                 )
                 self.gap_pointer += run if run else 1
                 continue
+            if byte == b"\xfe" and get_window_slice(gap_offset, 4) == _UBSAN_FUNCTION_SIGNATURE:
+                # clang's -fsanitize=function puts a signature word and a type hash in front of
+                # each function; the entry is the byte after them
+                self.gap_pointer += _UBSAN_FUNCTION_PREFIX_SIZE
+                continue
             # try to find instructions that directly encode as NOP and skip them
-            if byte and byte[0] in nop_start_bytes:
+            if byte == b"\x66" and self._isAlignedHotpatchPad(gap_offset, get_window_slice):
+                unskipped_pad = True
+            elif byte and byte[0] in nop_start_bytes:
                 ins_buf = list(self.capstone.disasm_lite(get_window_slice(gap_offset, 15), gap_offset))
                 if ins_buf:
                     i_address, i_size, i_mnemonic, i_op_str = ins_buf[0]
@@ -410,7 +503,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                         continue
             # try to find effective NOPs and skip them.
             found_multi_byte_nop = False
-            for gap_length in range(max(GAP_SEQUENCES.keys()), 1, -1):
+            for gap_length in range(max(GAP_SEQUENCES.keys()) if not unskipped_pad else 1, 1, -1):
                 sequence = get_window_slice(gap_offset, gap_length)
                 if sequence in GAP_SEQUENCES[gap_length]:
                     # Do not skip a `mov edi, edi` effective NOP when it is the landing pad of
@@ -503,6 +596,19 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                     )
                     self.gap_pointer = containing[1]
                     continue
+            go_next = self._insideGoFunction(self.gap_pointer)
+            if go_next is not None:
+                # pclntab lists every Go function: a gap behind a recovered entry and before the
+                # next one is an unreached block of that function, not a function of its own
+                LOGGER.debug("nextGapCandidate() gap_ptr is inside a pclntab function: 0x%08x", self.gap_pointer)
+                self.gap_pointer = go_next
+                continue
+            if not self._passesCodeFilter(self.gap_pointer):
+                # a padding run can carry the pointer past the end of the code area, into the
+                # data section behind it: resume at the next gap rather than book data
+                LOGGER.debug("nextGapCandidate() gap_ptr left the code areas: 0x%08x", self.gap_pointer)
+                self.gap_pointer = self.getNextGap()
+                continue
             # we may have a candidate here
             LOGGER.debug("nextGapCandidate() using 0x%08x as candidate", self.gap_pointer)
             start_byte = byte[0] if byte else 0
@@ -701,6 +807,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         self.locateExceptionHandlerCandidates()
         if self._candidateTimeoutTripped():
             return
+        self.locateEpilogueTailJumpCandidates()
         self.locateLangSpecCandidates()
         if self._candidateTimeoutTripped():
             return
@@ -708,6 +815,8 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         if self._candidateTimeoutTripped():
             return
         self.locateStubChainCandidates()
+        self.locateSanitizerPrefixCandidates()
+        self.locateRelocatedPointerCandidates()
         self.identified_alignment = self._identifyAlignment()
 
     def locateReferenceCandidates(self):
@@ -797,16 +906,53 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                 return True
         return False
 
-    def _seedPrologueMatches(self, pattern, refuse_declared_interior=False):
+    def _followsPicBaseLoad(self, binary, offset):
+        """Whether `offset` follows `call __x86.get_pc_thunk.<reg>; add <reg>, imm32`.
+
+        32-bit position-independent code loads its GOT base first thing, so a frame opened
+        right after that pair is the body of the function the pair begins."""
+        if self.bitness != 32 or offset < 11:
+            return False
+        if binary[offset - 11] != 0xE8 or binary[offset - 6] != 0x81 or binary[offset - 5] & 0xF8 != 0xC0:
+            return False
+        thunk = offset - 6 + struct.unpack("<i", binary[offset - 10 : offset - 6])[0]
+        head = binary[thunk : thunk + 4] if thunk >= 0 else b""
+        return len(head) == 4 and head[0] == 0x8B and head[1] & 0xC7 == 0x04 and head[2:] == b"\x24\xc3"
+
+    def _followsShortConditionalJump(self, binary, offset):
+        """Whether the match is the fall-through of a `jcc rel8` right in front of it.
+
+        No function ends in a conditional jump, since its fall-through would run on into the
+        next one, so a frame opened right behind one is opened on that path of the function
+        (gcc's crtstuff deregister_tm_clones: "test eax, eax; je; push ebp"). A preceding byte
+        that is itself a ret or padding reads the other way, as the end of the previous routine.
+        The two bytes alone are as often the tail of data kept in front of a function (Delphi
+        puts strings and GUIDs there, and ASCII `p` to `~` are the jcc opcodes), so the jcc has to
+        follow an instruction that sets the flags it tests.
+        """
+        if offset < 2 or binary[offset - 1] in _FUNCTION_END_BYTES or not 0x70 <= binary[offset - 2] <= 0x7F:
+            return False
+        jcc = offset - 2
+        for length in range(2, 7):
+            if jcc < length:
+                break
+            decoded = next(self.capstone.disasm_lite(binary[jcc - length : jcc], 0, 1), None)
+            if decoded is not None and decoded[1] == length and decoded[2] in _FLAG_SETTERS:
+                return True
+        return False
+
+    def _seedPrologueMatches(self, pattern):
         """returns True once the analysis timeout trips, so callers can stop scanning
         further patterns instead of each one re-discovering the timeout on its own first match.
 
-        `refuse_declared_interior` declines a match that begins inside a range the image's own
-        `.eh_frame` declares; see `locatePrologueCandidates` for why only one pattern sets it."""
+        A match that begins inside a range the image's own `.eh_frame` declares is declined: an
+        FDE covers one routine, so only its range's start opens a function. That holds for a
+        frame opener as much as for a landing pad - a shrink-wrapped function sets up its frame
+        after an early-out check, and the opener then sits a few bytes into the routine."""
         binary = self.disassembly.binary_info.binary
         # Resolved once rather than per match: an image with no readable `.eh_frame` declares no
         # ranges, so the test below has no work to do on any of them and should cost nothing.
-        refuse_declared_interior = refuse_declared_interior and bool(self.ehFrameFdeRanges())
+        refuse_declared_interior = bool(self.ehFrameFdeRanges())
         for match_count, prologue_match in enumerate(re.finditer(pattern, binary)):
             if match_count % _TIMEOUT_POLL_INTERVAL == 0 and self._candidateTimeoutTripped():
                 return True
@@ -834,10 +980,21 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                     # address inside a function the image already names.
                     continue
                 offset -= 1
+            if offset >= 4 and binary[offset - 4 : offset] in _ENDBR_INSTRUCTIONS:
+                # a CET landing pad in front of the frame opener is the entry, the opener is not
+                offset -= 4
             candidate_addr = (self.disassembly.binary_info.base_addr + offset) & self.getBitMask()
             if not self._passesCodeFilter(candidate_addr):
                 continue
             if self._opensInsideAnEarlierPrologue(binary, offset, candidate_addr):
+                continue
+            # gcc's stack-realigning `main` copies the return address with `push [ecx-4]` and only
+            # then opens its frame, so a prologue right after that push is the body of `main`.
+            if offset >= 3 and binary[offset - 3 : offset] == _PUSH_RETURN_ADDRESS_COPY:
+                continue
+            if self._followsPicBaseLoad(binary, offset):
+                continue
+            if self._followsShortConditionalJump(binary, offset):
                 continue
             if refuse_declared_interior and self.opensInsideDeclaredFdeRange(candidate_addr):
                 continue
@@ -870,16 +1027,312 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             # extended GCC/Clang/MSVC AMD64 prologue family: a CET landing pad (endbr64) that may
             # prefix the real prologue, plus exact stack-frame openers.
             # A landing pad marks every indirect-branch target, not every function, so gcc emits
-            # one at each jump-table destination and each exception landing pad inside a body.
-            # The image says which is which: an FDE covers one routine, so a pad that is not its
-            # range's own start is inside that routine. This is the only seeded pattern that
-            # names a place a branch can arrive rather than a way a function opens, so it is the
-            # only one the interior test applies to.
-            if self._seedPrologueMatches(re.escape(ENDBR64_BYTES), refuse_declared_interior=True):
+            # one at each jump-table destination and each exception landing pad inside a body;
+            # the FDE interior test in `_seedPrologueMatches` tells them apart.
+            if self._seedPrologueMatches(re.escape(ENDBR64_BYTES)):
                 return
             for re_prologue in DEFAULT_PROLOGUES_64:
                 if self._seedPrologueMatches(re.escape(re_prologue)):
                     return
+
+    def _ehFrameFunctionStarts(self):
+        """FDE starts, moved past the alignment nops an FDE can open with.
+
+        Hand-written assembly (glibc's TLS descriptor stubs) emits the FDE at the label, which
+        sits in front of the `.p2align` padding rather than behind it."""
+        starts = set()
+        binary = self.disassembly.binary_info.binary
+        base_addr = self.disassembly.binary_info.base_addr
+        for start in super()._ehFrameFunctionStarts():
+            offset = start - base_addr
+            while 0 <= offset < len(binary):
+                length = next(
+                    (
+                        size
+                        for size in sorted(GAP_SEQUENCES, reverse=True)
+                        if binary[offset : offset + size] in _ALIGNMENT_NOPS.get(size, ())
+                    ),
+                    0,
+                )
+                if not length:
+                    break
+                offset += length
+            starts.add(base_addr + offset)
+        return starts
+
+    def locateEpilogueTailJumpCandidates(self):
+        """Seed the targets of `pop ...; jmp rel32` tail calls that leave a RUNTIME_FUNCTION.
+
+        A primary record spans all of its function but split-off parts, which have records of
+        their own; an epilogue jump past its end reaches another function. clang tail-calls
+        leaves that carry no record that way, and the leaf is otherwise only found by whatever
+        reaches it first, which may be another function's jump that then absorbs it."""
+        if self.bitness != 64 or not self._pdata_ranges or not self.config.USE_PE_X64_PDATA_INTERIOR_GAPS:
+            return
+        base_addr = self.disassembly.binary_info.base_addr
+        binary = self.disassembly.binary_info.binary
+        for start, end, is_fragment in list(self._pdata_ranges):
+            if is_fragment:
+                continue
+            body = binary[start - base_addr : end - base_addr]
+            for match in re.finditer(b"\xe9", body):
+                position = match.start()
+                if position + 5 > len(body) or not _endsEpilogue(body, position):
+                    continue
+                source = start + position
+                target = (source + 5 + struct.unpack_from("<i", body, position + 1)[0]) & self.getBitMask()
+                if start <= target < end or not self._passesCodeFilter(target):
+                    continue
+                if self.declaredExceptionRangeContaining(target) is not None or self.isPdataFragmentStart(target):
+                    continue
+                if target % 16:
+                    continue
+                self.addTailcallCandidate(target)
+
+    def locateRelocatedPointerCandidates(self):
+        """Seed the code addresses a position-independent image's RELATIVE relocations store.
+
+        Such an image keeps its vtables and function pointer tables zero on disk and has the
+        loader fill each slot, so a function reached only through one has no reference in the
+        bytes. A computed-goto table stores addresses inside a function the same way, so a
+        target the image's own unwind records place inside a routine is left alone."""
+        binary_info = self.disassembly.binary_info
+        lief_binary = binary_info.getLiefBinary()
+        if isinstance(lief_binary, lief.PE.Binary):
+            self._locatePeRelocatedPointerCandidates(lief_binary)
+            return
+        targets = set(ElfFileLoader.getRelativeRelocationTargets(lief_binary, binary_info.base_addr).values())
+        loader_entries = ElfFileLoader.getInitFiniEntries(lief_binary, binary_info.base_addr)
+        for target in sorted(targets | loader_entries):
+            if not self._passesCodeFilter(target) or self.declaredFdeRangeContaining(target):
+                continue
+            if self.ensureCandidate(target) or target in self.candidates:
+                self.setInitialCandidate(target)
+                if target in loader_entries:
+                    self.candidates[target].is_loader_entry = True
+
+    def _locatePeRelocatedPointerCandidates(self, lief_binary):
+        """Seed code addresses that relocated slots in a PE's data sections hold.
+
+        A callback table (`luaL_Reg`, a vtable) is the only reference to many functions, and
+        the base relocations name its slots exactly. A slot can also hold a label inside a
+        function (an SEH scope table's filter), so a target only counts where a function can
+        open: right behind a return or fill, or on an entry-shaped first instruction."""
+        binary_info = self.disassembly.binary_info
+        pointer_size = 8 if binary_info.bitness == 64 else 4
+        wanted = {"HIGHLOW"} if pointer_size == 4 else {"DIR64"}
+        image_base = binary_info.base_addr
+        slot_targets = {}
+        try:
+            relocations = list(lief_binary.relocations)
+        except Exception:  # a damaged directory yields nothing to seed
+            return
+        slots = [
+            image_base + entry.address
+            for block in relocations
+            for entry in block.entries
+            if _relocationTypeName(entry) in wanted
+        ]
+        for slot in slots:
+            if binary_info.isInCodeAreas(slot) and not self._inMingwConstructorList(slot, pointer_size):
+                continue
+            raw = self.disassembly.getBytes(slot, pointer_size)
+            if raw is None or len(raw) != pointer_size:
+                continue
+            target = int.from_bytes(raw, "little") - lief_binary.optional_header.imagebase + image_base
+            if self._passesCodeFilter(target) and binary_info.isInCodeAreas(target):
+                slot_targets[slot] = target & self.getBitMask()
+        targets = set(slot_targets.values()) - self._switchTableTargets(slot_targets, pointer_size)
+        for target in sorted(targets):
+            if not self._opensLikeFunction(target):
+                continue
+            if self.ensureCandidate(target) or target in self.candidates:
+                self.setInitialCandidate(target)
+
+    def isRefutedCallCandidate(self, candidate):
+        """Whether the calls that made the candidate are e8 bytes that are no calls, with
+        nothing else saying a function starts there: it opens inside the fill between
+        functions, or decoding shows each e8 byte sits inside an instruction - decoding the
+        exception record that covers it, or, a little behind the candidate, decoding from the
+        candidate itself (a real call back to the own entry is recursion and sits on an
+        instruction start)."""
+        sources = candidate.call_ref_sources
+        if not sources and not candidate.lost_call_refs:
+            return False
+        if candidate.is_symbol or candidate.is_exception_handler or candidate.lang_spec is not None:
+            return False
+        if candidate.is_stub or candidate.is_tailcall or candidate.is_loader_entry or candidate.is_sanitizer_entry:
+            return False
+        if candidate.isLandingPadEntry():
+            return False
+        if not sources:
+            # every call that named it was refuted already; unless the prologue scan found
+            # it too, nothing is left
+            return not candidate.found_by_prologue
+        instructions = self.disassembly.instructions
+        if any(source in instructions for source in sources):
+            # a decoded call
+            return False
+        addr = candidate.addr
+        if (
+            self._pdata_ranges
+            and self.primaryExceptionExtent(addr) is None
+            and all(self._insideRecordInstruction(source) for source in sources)
+        ):
+            return True
+        if candidate.alignment:
+            return False
+        if self._opensInsideFill(addr):
+            # an e8 byte that names a spot inside the fill between two functions
+            return True
+        if not all(addr < source < addr + _SELF_CALL_WINDOW for source in sources):
+            return False
+        window = self.disassembly.getBytes(addr, max(sources) - addr + 1)
+        if not window:
+            return False
+        boundaries = set()
+        for ins_addr, _size, _mnemonic, _op_str in self.capstone.disasm_lite(window, addr):
+            boundaries.add(ins_addr)
+        return max(boundaries, default=addr) >= max(sources) - 15 and not boundaries & sources
+
+    def _insideRecordInstruction(self, address):
+        """Whether decoding the primary exception record that covers `address` from its start
+        steps over `address`: the byte there is inside an instruction."""
+        declared = self.declaredExceptionRangeContaining(address)
+        if declared is None or declared[2]:
+            return False
+        start, end = declared[0], declared[1]
+        cache = getattr(self, "_record_boundaries", None)
+        if cache is None:
+            cache = self._record_boundaries = {}
+        decoded = cache.get(start)
+        if decoded is None:
+            window = self.disassembly.getBytes(start, end - start) or b""
+            boundaries = set()
+            reached = start
+            for ins_addr, ins_size, _mnemonic, _op_str in self.capstone.disasm_lite(window, start):
+                boundaries.add(ins_addr)
+                reached = ins_addr + ins_size
+            decoded = cache[start] = (boundaries, reached)
+        boundaries, reached = decoded
+        return address < reached and address not in boundaries
+
+    def _opensInsideFill(self, addr):
+        """Whether `addr` lies inside a run of one filler byte that reaches the next 16-byte
+        boundary, with the same filler right before it."""
+        boundary = (addr | 0xF) + 1
+        window = self.disassembly.getBytes(addr - 1, boundary - addr + 1)
+        if not window or len(window) != boundary - addr + 1 or window[0] not in (0x90, 0xCC):
+            return False
+        return window.count(window[0]) == len(window)
+
+    def _switchTableTargets(self, slot_targets, pointer_size):
+        """Targets only a switch table holds: a run of adjacent relocated slots whose targets
+        lie close together, most of them not where a function can open. Case labels are
+        inside the function that dispatches through the table; callback tables and vtables
+        name entries, and a few of their slots pointing elsewhere do not make them a table."""
+        table_targets = set()
+        others = set()
+        run = []
+        for slot in sorted(slot_targets) + [None]:
+            if run and slot is not None and slot == run[-1] + pointer_size:
+                run.append(slot)
+                continue
+            values = {slot_targets[entry] for entry in run}
+            if (
+                len(run) >= _SWITCH_TABLE_MIN_SLOTS
+                and max(values) - min(values) <= _SWITCH_TABLE_SPAN
+                and 2 * sum(1 for value in values if self._opensLikeFunction(value)) < len(values)
+            ):
+                table_targets.update(values)
+            else:
+                others.update(values)
+            run = [slot] if slot is not None else []
+        # a target another slot names outside any table keeps its seed
+        return table_targets - others
+
+    def _inMingwConstructorList(self, slot, pointer_size):
+        """Whether a relocated slot in code is an entry of a mingw `__CTOR_LIST__`, which the
+        linker places in .text as -1, the constructor pointers, 0."""
+        sentinel = (1 << (8 * pointer_size)) - 1
+        # Delphi keeps its tables in .text and 32-bit code relocates its absolute operands, so
+        # this is asked for tens of thousands of slots: the 64 words ahead are read at once and
+        # the nearest -1 and 0 among them found by the byte search
+        span = 64 * pointer_size
+        raw = self.disassembly.getBytes(slot - span, span)
+        if raw is not None and len(raw) == span:
+            ones = _lastAlignedWord(raw, b"\xff" * pointer_size, pointer_size)
+            return ones >= 0 and ones > _lastAlignedWord(raw, b"\x00" * pointer_size, pointer_size)
+        position = slot - pointer_size
+        for _ in range(64):
+            raw = self.disassembly.getBytes(position, pointer_size)
+            if raw is None or len(raw) != pointer_size:
+                return False
+            value = int.from_bytes(raw, "little")
+            if value == sentinel:
+                return True
+            if not value:
+                return False
+            position -= pointer_size
+        return False
+
+    def calledEntryBetween(self, low, high):
+        """Whether a recovered function or a called candidate starts in (low, high)."""
+        if high - low <= 4096:
+            # a sorted index costs a pass over every candidate each time one is added, and it is
+            # asked across the span of one function: looking at each address is cheaper there
+            functions = self.disassembly.functions
+            candidates = self.candidates
+            for addr in range(low + 1, high):
+                if addr in functions:
+                    return True
+                candidate = candidates.get(addr)
+                if candidate is not None and candidate.call_ref_sources:
+                    return True
+            return False
+        key = (len(self.candidates), len(self.disassembly.functions))
+        cached = getattr(self, "_called_entries", None)
+        if cached is None or cached[0] != key:
+            entries = {addr for addr, candidate in self.candidates.items() if candidate.call_ref_sources}
+            entries.update(self.disassembly.functions)
+            cached = self._called_entries = (key, sorted(entries))
+        entries = cached[1]
+        index = bisect.bisect_right(entries, low)
+        return index < len(entries) and entries[index] < high
+
+    def _opensLikeFunction(self, target):
+        window = self.disassembly.getBytes(target, 5)
+        if not window:
+            return False
+        if self.isHotpatchPrologue(window) or window[:2] == b"\x66\x90" or self.hasCommonPrologue(target):
+            return True
+        if window[:1] == b"\xe9":
+            # a thunk: mingw's `__register_frame_ctor` is a lone jmp the constructor list names
+            return True
+        before = self.disassembly.getBytes(target - 1, 1)
+        return target % 16 == 0 and bool(before) and before[0] in (0xC3, 0xCC, 0x90)
+
+    def entryBehindSanitizerPrefix(self, addr):
+        """`addr`, or the entry behind it when a -fsanitize=function prefix opens there."""
+        if self.disassembly.getBytes(addr, len(_UBSAN_FUNCTION_SIGNATURE)) == _UBSAN_FUNCTION_SIGNATURE:
+            return (addr + _UBSAN_FUNCTION_PREFIX_SIZE) & self.getBitMask()
+        return addr
+
+    def locateSanitizerPrefixCandidates(self):
+        """Seed the entry behind every clang -fsanitize=function prefix.
+
+        The prefix is a signature word and a type hash the compiler places in front of each
+        function it instruments, so the address right after one is a function's entry."""
+        binary = self.disassembly.binary_info.binary
+        base_addr = self.disassembly.binary_info.base_addr
+        for match in re.finditer(re.escape(_UBSAN_FUNCTION_SIGNATURE), binary):
+            entry = (base_addr + match.start() + _UBSAN_FUNCTION_PREFIX_SIZE) & self.getBitMask()
+            if not self._passesCodeFilter(entry):
+                continue
+            self.addPrologueCandidate(entry)
+            self.setInitialCandidate(entry)
+            if entry in self.candidates:
+                self.candidates[entry].is_sanitizer_entry = True
 
     def locateStubChainCandidates(self):
         # binaries often contain long sequences of stubs, consisting only of jmp dword ptr <offset>, add such chains as candidates
@@ -981,16 +1434,21 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         """
         rva_start = va_start - base_addr
         rva_end = va_end - base_addr
+        first_range = len(self._pdata_ranges)
         # entries are 12 bytes (3 DWORDs): BeginAddress, EndAddress, UnwindInfoAddress
         for index, offset in enumerate(range(rva_start, rva_end - 11, 12)):
             if index and index % _TIMEOUT_POLL_INTERVAL == 0 and self._candidateTimeoutTripped():
-                return
+                break
             packed_entry = self.disassembly.getRawBytes(offset, 12)
             if len(packed_entry) < 12:
                 break
             rva_function_candidate, rva_function_end, rva_unwind_info = struct.unpack("<III", packed_entry)
             if rva_function_candidate == 0:
-                break
+                if rva_function_end == 0 and rva_unwind_info == 0:
+                    break
+                # a record with no begin address but unwind data (some mingw links open the
+                # table with one): skip it, not the whole table behind it
+                continue
             self._admitExceptionRecord(
                 base_addr,
                 rva_function_candidate,
@@ -998,6 +1456,16 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                 rva_unwind_info,
                 record_pdata_ends,
             )
+        # the table is sorted and its records do not overlap: a record running into the next
+        # one is broken (a stretched EndAddress) and stops speaking for the bytes it covers;
+        # a repeated record only differs in how it is chained and stays
+        ranges = sorted(self._pdata_ranges[first_range:])
+        self._pdata_ranges[first_range:] = [
+            record
+            for index, record in enumerate(ranges, 1)
+            if index == len(ranges) or record[1] <= ranges[index][0] or record[:2] == ranges[index][:2]
+        ]
+        self._pdata_range_starts = None
 
     def _admitExceptionRecord(
         self, base_addr, rva_function_candidate, rva_function_end, rva_unwind_info, ends, declared=True

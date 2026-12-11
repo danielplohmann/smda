@@ -27,11 +27,11 @@ from smda.SmdaConfig import SmdaConfig
 
 FIXTURE = "arm64_pe_probe_xored"
 
-#: the eight addresses the rule refuses, each interior to a RUNTIME_FUNCTION extent whose own
+#: the seven addresses the rule refuses, each interior to a RUNTIME_FUNCTION extent whose own
 #: function the analysis recovered. Listed rather than counted so a change that refuses a
 #: different set fails instead of staying green on an unchanged total.
+#: 0x1400014E8, interior to 0x140001460's record, is no longer proposed at all, rule or not.
 REFUSED = {
-    0x1400014E8,
     0x1400015F8,
     0x140001614,
     0x140001628,

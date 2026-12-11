@@ -2,10 +2,12 @@
 
 import logging
 import re
+import struct
 
 from capstone import CS_ARCH_X86, CS_MODE_32, CS_MODE_64, Cs
 
 from smda.common.arch.ArchBackend import ArchBackend
+from smda.common.noreturn import is_noreturn_api
 from smda.utility.ElfFileLoader import ElfFileLoader
 
 from .BitnessAnalyzer import BitnessAnalyzer
@@ -16,12 +18,12 @@ from .definitions import (
     GAP_SEQUENCES,
     JMP_INS,
     LOOP_INS,
-    MAX_GAP_SEQUENCE_LENGTH,
     REGS_32BIT,
     REGS_64BIT,
     RET_INS,
     SYSTEM_RETURN_INS,
     TRAP_INS,
+    canonicalRegister,
     stripFlatSegmentOverride,
 )
 from .FunctionAnalysisState import FunctionAnalysisState
@@ -29,6 +31,7 @@ from .FunctionCandidateManager import FunctionCandidateManager
 from .IndirectCallAnalyzer import IndirectCallAnalyzer
 from .JumpTableAnalyzer import JumpTableAnalyzer
 from .MnemonicTfIdf import MnemonicTfIdf
+from .NoreturnAnalyzer import NoreturnAnalyzer
 
 LOGGER = logging.getLogger(__name__)
 
@@ -36,7 +39,132 @@ LOGGER = logging.getLogger(__name__)
 _ENTRY_ALIGNMENT = 16
 # the filler a compiler pads up to an aligned function entry with
 _ALIGNMENT_PADDING = frozenset((0xCC, 0x90))
+# what sits in front of a function that a tail jump reaches: fill or the return of the one before
+_TAIL_ENTRY_PRECEDERS = frozenset((0xCC, 0x90, 0xC3))
+# a stub that loads arguments and jumps on: how long it may be and what it may do
+_ARGUMENT_STUB_LENGTH = 4
+_ARGUMENT_STUB_MNEMONICS = frozenset(("mov", "movzx", "movsx", "movsxd", "lea", "xor"))
+
+
+def _endsEpilogue(body, position, bitness):
+    """Whether the bytes before `position` end an epilogue: a pop of a callee-saved register,
+    `leave`, or the add that frees the frame."""
+    if position >= 1 and body[position - 1] in (0x5B, 0x5D, 0x5E, 0x5F, 0xC9):
+        return True
+    if bitness == 64:
+        if position >= 2 and body[position - 2] == 0x41 and 0x5C <= body[position - 1] <= 0x5F:
+            return True
+        if position >= 4 and body[position - 4 : position - 1] == b"\x48\x83\xc4":
+            return True
+        return position >= 7 and body[position - 7 : position - 4] == b"\x48\x81\xc4"
+    if position >= 3 and body[position - 3 : position - 1] == b"\x83\xc4":
+        return True
+    return position >= 6 and body[position - 6 : position - 4] == b"\x81\xc4"
+
+
+# the multi-byte nops compilers and assemblers align with, longest first so a shorter
+# form that is the tail of a longer one does not split it
+_MULTI_BYTE_NOPS = tuple(
+    sorted(
+        (
+            b"\x66\x90",
+            b"\x0f\x1f\x00",
+            b"\x0f\x1f\x40\x00",
+            b"\x0f\x1f\x44\x00\x00",
+            b"\x66\x0f\x1f\x44\x00\x00",
+            b"\x0f\x1f\x80\x00\x00\x00\x00",
+            b"\x0f\x1f\x84\x00\x00\x00\x00\x00",
+            b"\x66\x0f\x1f\x84\x00\x00\x00\x00\x00",
+            # gcc pads with up to five more operand-size prefixes on the longest form
+            *(b"\x66" * count + b"\x2e\x0f\x1f\x84\x00\x00\x00\x00\x00" for count in range(6, 0, -1)),
+        ),
+        key=len,
+        reverse=True,
+    )
+)
+_LONGEST_NOP = max(len(nop) for nop in _MULTI_BYTE_NOPS)
+# how far back the fill in front of an entry is followed to the end of the code before it
+_FLOW_END_LOOKBACK = 0x40
+# an MSVC x86 SEH scope table: at most this many records, its blocks this far behind the entry
+_SCOPE_TABLE_MAX_RECORDS = 32
+_SCOPE_BLOCK_REACH = 0x4000
+
+
+def _endsInMultiByteNop(window):
+    return bool(window) and any(window.endswith(nop) for nop in _MULTI_BYTE_NOPS)
+
+
+def _paddingFollowsFlowEnd(d, target):
+    """Whether the fill in front of `target` follows a return or an unconditional jump, as
+    between functions, and not code running on into it, as ahead of an aligned loop head."""
+    window = d.disassembly.getBytes(target - _FLOW_END_LOOKBACK, _FLOW_END_LOOKBACK)
+    if not window or len(window) != _FLOW_END_LOOKBACK:
+        return False
+    end = len(window)
+    while end > 0:
+        if window[end - 1] in (0x90, 0xCC):
+            end -= 1
+            continue
+        nop = next((nop for nop in _MULTI_BYTE_NOPS if window[:end].endswith(nop)), None)
+        if nop is None:
+            break
+        end -= len(nop)
+    if end == len(window):
+        return window[-1] == 0xC3
+    return (
+        (end >= 1 and window[end - 1] == 0xC3)
+        or (end >= 3 and window[end - 3] == 0xC2)
+        or (end >= 5 and window[end - 5] == 0xE9)
+        or (end >= 2 and window[end - 2] == 0xEB)
+    )
+
+
+def _deadReturnFollows(tail):
+    """Whether `tail` opens with an epilogue down to a `ret`: the dead exit MSVC keeps behind
+    a __fastfail, still part of the function."""
+    position = 0
+    while tail and position < len(tail):
+        if tail[position] == 0xC3:
+            return True
+        if 0x58 <= tail[position] <= 0x5F or tail[position] == 0xC9:
+            position += 1
+        elif tail[position] == 0x41 and position + 1 < len(tail) and 0x58 <= tail[position + 1] <= 0x5F:
+            position += 2
+        else:
+            return False
+    return False
+
+
+def _isPaddedEntry(d, target):
+    """Whether `target` sits behind padding or a return and opens by saving registers."""
+    if not _paddingFollowsFlowEnd(d, target):
+        return False
+    head = d.disassembly.getBytes(target, 5)
+    return bool(head) and len(head) == 5 and _savesCalleeRegisters(head)
+
+
+def _savesCalleeRegisters(head):
+    """Whether `head` opens with a push of a callee-saved register or a frame allocation,
+    behind a hotpatch `mov edi, edi` or `xchg ax, ax` if there is one."""
+    if head[:2] in (b"\x8b\xff", b"\x66\x90"):
+        head = head[2:]
+    if head[0] in (0x53, 0x55, 0x56, 0x57):
+        return True
+    if head[0] == 0x41 and 0x54 <= head[1] <= 0x57:
+        return True
+    if head[0] == 0x48:
+        head = head[1:]
+    return head[:2] in (b"\x83\xec", b"\x81\xec")
+
+
 _GAP_SEQUENCE_FIRST_BYTE_VALUES = frozenset(first_byte[0] for first_byte in GAP_SEQUENCE_FIRST_BYTES)
+# how far past a call a Go stack check reloads its spilled arguments before jumping back
+_REENTRY_WINDOW = 128
+_NORETURN_IMPORT = "import"
+_NORETURN_LOCAL = "local"
+_STRAIGHT_RUN_BREAKERS = frozenset(("call", "lcall", "push", "loop", "loope", "loopne", "int"))
+_ZERO_EXTENDING_MOVES = frozenset((b"\x89\xc0", b"\x8b\xc0", b"\x89\xff", b"\x8b\xff", b"\x89\xc9", b"\x8b\xc9"))
+_TRAP_OPCODES = (b"\x0f\x0b", b"\x0f\xb9")
 # how far behind its entry an early-return body is taken back from a function of its own
 _BODY_REACH = 0x100
 _RET = 0xC3
@@ -147,6 +275,8 @@ INT80_EXIT_NUMBERS = {1, 252}  # exit, exit_group
 
 # hoisted membership tables for the per-instruction dispatch in analyzeInstruction()
 _TRAP_TERMINATOR_INS = TRAP_INS | SYSTEM_RETURN_INS
+# `00 00`: what zeroed data decodes to
+_ZERO_FILL_OPERANDS = frozenset(("byte ptr [rax], al", "byte ptr [eax], al"))
 _SYSCALL_INS = frozenset({"syscall"})
 
 _KIND_CALL, _KIND_JMP, _KIND_LOOP, _KIND_CJMP, _KIND_RET, _KIND_TRAP, _KIND_SYSCALL = range(7)
@@ -164,6 +294,36 @@ _KIND_TABLES = (
 _INS_KIND = {mnemonic: kind for table, kind in _KIND_TABLES for mnemonic in table}
 if len(_INS_KIND) != sum(len(table) for table, _ in _KIND_TABLES):
     raise AssertionError("intel control-flow mnemonic tables overlap")
+
+
+_UNSETTLED = object()
+# a function no unwind record or declared routine start can end early
+_UNWATCHED = (None, frozenset())
+
+
+# the filler encodings by their first byte, longest first: the first one a window starts
+# with is the one a step-by-step read takes
+def _gapSequencesByFirstByte():
+    table: dict[int, list[bytes]] = {}
+    for sequence in sorted((s for sequences in GAP_SEQUENCES.values() for s in sequences), key=len, reverse=True):
+        table.setdefault(sequence[0], []).append(sequence)
+    return table
+
+
+_GAP_SEQUENCES_BY_FIRST_BYTE = _gapSequencesByFirstByte()
+# the first two bytes of each filler encoding (one for the single-byte fillers): `mov ecx, [ebp-8]`
+# shares its first byte with `mov edi, edi` but not its second
+_GAP_SEQUENCE_OPENINGS = frozenset(s[:2] for sequences in GAP_SEQUENCES.values() for s in sequences)
+
+
+def _gapSequenceAt(window, offset, end):
+    """Length of the longest filler encoding at `offset` that ends by `end`, or 0."""
+    if offset >= end:
+        return 0
+    for sequence in _GAP_SEQUENCES_BY_FIRST_BYTE.get(window[offset], ()):
+        if window.startswith(sequence, offset, end):
+            return len(sequence)
+    return 0
 
 
 class X86Backend(ArchBackend):
@@ -232,25 +392,81 @@ class X86Backend(ArchBackend):
             return None
         return None
 
+    @staticmethod
+    def _resolvePeImportThunk(d, target):
+        """The IAT slot a PE `jmp dword ptr [slot]` thunk in .text at `target` goes through.
+
+        mingw links one such thunk per CRT import, `_abort` among them, and calls it directly,
+        so the call says no more than the thunk's slot does."""
+        if d.disassembly.binary_info.bitness != 32 or d.disassembly.getBytes(target, 2) != b"\xff\x25":
+            return None
+        raw = d.disassembly.getBytes(target + 2, 4)
+        if not raw or len(raw) != 4:
+            return None
+        slot = int.from_bytes(raw, "little")
+        dll, api = d.resolveApi(slot, slot)
+        return slot if dll or api else None
+
+    @staticmethod
+    def _getElfRelativeSlots(binary_info):
+        if not hasattr(binary_info, "_elf_relative_slots"):
+            binary_info._elf_relative_slots = ElfFileLoader.getRelativeRelocationTargets(
+                binary_info.getLiefBinary(), binary_info.base_addr
+            )
+        return binary_info._elf_relative_slots
+
+    @classmethod
+    def _localSlotTarget(cls, d, slot, pointee):
+        """The in-image function a pointer slot leads to, if any.
+
+        A position-independent image leaves such a slot zero on disk and has the loader fill it
+        from a RELATIVE relocation, so the relocation's addend stands in for the pointer."""
+        if pointee and d.disassembly.isAddrWithinMemoryImage(pointee):
+            return pointee
+        if pointee:
+            return None
+        target = cls._getElfRelativeSlots(d.disassembly.binary_info).get(slot)
+        return target if target is not None and d.disassembly.isAddrWithinMemoryImage(target) else None
+
+    @staticmethod
+    def _noreturnAnalyzer(d):
+        # kept with the candidate manager, which each file gets afresh: the verdicts are
+        # addresses of one image
+        owner = d.fc_manager if getattr(d, "fc_manager", None) is not None else d
+        analyzer = owner.__dict__.get("_x86_noreturn_analyzer")
+        if analyzer is None or analyzer._d is not d:
+            analyzer = owner._x86_noreturn_analyzer = NoreturnAnalyzer(d, X86Backend)
+        return analyzer
+
+    def decodedInstructions(self, disassembler):
+        # what the noreturn walk decoded ahead of the analysis, which reaches the same code later
+        fc_manager = getattr(disassembler, "fc_manager", None)
+        analyzer = fc_manager.__dict__.get("_x86_noreturn_analyzer") if fc_manager is not None else None
+        if analyzer is None or analyzer._d is not disassembler:
+            return None
+        return analyzer.decoded_instructions
+
     # --- per-kind instruction analysis -----------------------------------
     def _analyzeCallInstruction(self, d, i, state):
         i_address, i_size, i_mnemonic, i_op_str = i
         state.setLeaf(False)
+        resolved = None
         # case = "FALLTHROUGH"
         # case = "LONG-CALL": a far call names a segment and an offset. capstone separates
         # the pair with a comma for lcall (a colon only for ljmp), so the operand string
         # still starts with "0x" and the direct-call arm below would book a code ref to the
         # segment selector. There is no in-image target to book, so drop it like _analyzeJmp.
         if i_mnemonic.split(" ")[-1] == "lcall":
-            return
+            return False
         i_op_str = stripFlatSegmentOverride(i_op_str)
         # case = "LONG-CALL-INDIRECT": FF /3 loads a seg:offset pair from memory. capstone
         # renders it with a bare "ptr " where a near indirect call (FF /2) always names its
         # width, and that is the only difference between them once a segment override is
         # normalized away. No arm below claims it today; saying so keeps it that way.
         if i_op_str.startswith("ptr "):
-            return
+            return False
         call_destination = d.getReferencedAddr(i_op_str)
+        local_target = None
         if i_op_str.startswith("dword ptr ["):
             if i_op_str.startswith("dword ptr [0x"):
                 # case = "DWORD-PTR"
@@ -258,12 +474,13 @@ class X86Backend(ArchBackend):
                 if dereferenced and d.disassembly.isAddrWithinMemoryImage(dereferenced):
                     state.addCodeRef(i_address, dereferenced)
                     d._handleCallTarget(state, i_address, dereferenced)
-                    d._handleApiTarget(i_address, call_destination, dereferenced, slot=call_destination)
+                    resolved = d._handleApiTarget(i_address, call_destination, dereferenced, slot=call_destination)
+                    local_target = dereferenced
                 else:
                     # import-like case: keep the reference on the slot itself
                     state.addCodeRef(i_address, call_destination)
                     if dereferenced is not None:
-                        d._handleApiTarget(i_address, call_destination, dereferenced, slot=call_destination)
+                        resolved = d._handleApiTarget(i_address, call_destination, dereferenced, slot=call_destination)
             else:
                 # case = "DWORD-PTR-REG"
                 self._collectMemRegSlot(state, i_address, i_op_str)
@@ -271,25 +488,32 @@ class X86Backend(ArchBackend):
             rip = i_address + i_size
             call_destination = rip + d.getReferencedAddr(i_op_str)
             dereferenced = d.disassembly.dereferenceQword(call_destination)
-            if dereferenced and d.disassembly.isAddrWithinMemoryImage(dereferenced):
+            local_target = self._localSlotTarget(d, call_destination, dereferenced)
+            if local_target is not None:
                 # the slot holds an in-image target (thunk/local function): book the call
                 # against the real destination, like the 32-bit dword-ptr path does
-                state.addCodeRef(i_address, dereferenced)
-                d._handleCallTarget(state, i_address, dereferenced)
-                d._handleApiTarget(i_address, call_destination, dereferenced, slot=call_destination)
+                state.addCodeRef(i_address, local_target)
+                d._handleCallTarget(state, i_address, local_target)
+                resolved = d._handleApiTarget(i_address, call_destination, local_target, slot=call_destination)
             else:
                 # import-like case: keep the reference on the slot itself
                 state.addCodeRef(i_address, call_destination)
                 if dereferenced is not None:
-                    d._handleApiTarget(i_address, call_destination, dereferenced, slot=call_destination)
+                    resolved = d._handleApiTarget(i_address, call_destination, dereferenced, slot=call_destination)
         elif i_op_str.startswith("0x"):
             # case = "DIRECT"
             import_slot = self._resolveImportSlot(d, call_destination)
-            if import_slot is not None and d._handleApiTarget(i_address, import_slot, import_slot, slot=import_slot):
+            resolved = (
+                d._handleApiTarget(i_address, import_slot, import_slot, slot=import_slot)
+                if import_slot is not None
+                else None
+            )
+            if resolved:
                 state.addCodeRef(i_address, call_destination)
             else:
                 d._handleCallTarget(state, i_address, call_destination)
-                d._handleApiTarget(i_address, call_destination, call_destination)
+                resolved = d._handleApiTarget(i_address, call_destination, call_destination)
+                local_target = call_destination
         elif i_op_str.lower() in REGS_32BIT or i_op_str.lower() in REGS_64BIT:
             # case = "REG"
             # this is resolved by backtracking at the end of function analysis.
@@ -297,6 +521,80 @@ class X86Backend(ArchBackend):
         elif i_op_str.startswith("qword ptr ["):
             # case = "QWORD-PTR-REG"
             self._collectMemRegSlot(state, i_address, i_op_str)
+        if resolved:
+            return _NORETURN_IMPORT if is_noreturn_api(resolved[1]) else None
+        if local_target is not None:
+            analyzer = self._noreturnAnalyzer(d)
+            # functions are called many times over: what a target is gets settled once
+            thunk = analyzer.thunk_verdicts.get(local_target, _UNSETTLED)
+            if thunk is _UNSETTLED:
+                thunk = False
+                thunk_slot = self._resolvePeImportThunk(d, local_target)
+                if thunk_slot is not None:
+                    thunk = _NORETURN_IMPORT if is_noreturn_api(d.resolveApi(thunk_slot, thunk_slot)[1]) else None
+                analyzer.thunk_verdicts[local_target] = thunk
+            if thunk is not False:
+                return thunk
+            if (
+                not analyzer.isSettledReturning(local_target)
+                and not self._returnHandledAfterCall(d, i_address + i_size)
+                and analyzer.isNoreturn(local_target)
+            ):
+                return _NORETURN_LOCAL
+        return None
+
+    @staticmethod
+    def _straightRunReturns(d, address):
+        """Whether the code at `address`, decoded straight on, returns before it jumps."""
+        window = d._getDisasmWindowBuffer(address, 0x200)
+        for _i_address, _i_size, mnemonic, _op_str in d.capstone.disasm_lite(window, address):
+            mnemonic = mnemonic.split(" ")[-1]
+            if mnemonic in ("ret", "retn"):
+                return True
+            if mnemonic in ("jmp", "int3", "hlt", "ud2"):
+                return False
+        return False
+
+    @staticmethod
+    def _returnHandledAfterCall(d, following):
+        """Whether the code right behind a call takes the callee's result or its arguments back.
+
+        `test eax, eax`, a store of eax or `add esp, n` there is code the compiler emitted for
+        a call it expected to return, so it is the caller's own code whatever the callee does,
+        and there is no need to walk the callee to find out."""
+        head = d.disassembly.getBytes(following, 3)
+        if not head or len(head) < 3:
+            return False
+        if head[0] == 0x48 and d.disassembly.binary_info.bitness == 64:
+            head = head[1:]
+        first, second = head[0], head[1]
+        if first in (0x85, 0x84):
+            # test eax, eax / test al, al
+            return second == 0xC0
+        if first == 0x89:
+            # mov r/m, eax
+            return (second >> 3) & 7 == 0
+        if first == 0x8B:
+            # mov r32, eax
+            return second & 0xC7 == 0xC0
+        if first == 0x3B:
+            # cmp eax, r32
+            return second & 0xF8 == 0xC0
+        if first == 0x83:
+            # add esp, imm8 / cmp eax, imm8
+            return second in (0xC4, 0xF8)
+        if first == 0x0F:
+            # movzx eax, al
+            return second == 0xB6 and len(head) > 2 and head[2] == 0xC0
+        if first == 0x88:
+            # mov r/m8, al
+            return (second >> 3) & 7 == 0
+        if first in (0x24, 0xA8, 0x3C, 0x3D, 0xE9):
+            # and al, imm8 / test al, imm8 / cmp al, imm8 / cmp eax, imm32, or a jump on to
+            # where the caller goes after the call
+            return True
+        # pop ecx: a cdecl caller taking its one argument back
+        return first == 0x59 and d.disassembly.binary_info.bitness == 32
 
     @staticmethod
     def _opensWithFillerByte(d, addr):
@@ -310,7 +608,99 @@ class X86Backend(ArchBackend):
             return False
         offset = addr - binary_info.base_addr
         binary = binary_info.binary
-        return 0 <= offset < len(binary) and binary[offset] in _GAP_SEQUENCE_FIRST_BYTE_VALUES
+        return (
+            0 <= offset < len(binary)
+            and binary[offset] in _GAP_SEQUENCE_FIRST_BYTE_VALUES
+            and (
+                binary[offset : offset + 1] in _GAP_SEQUENCE_OPENINGS
+                or binary[offset : offset + 2] in _GAP_SEQUENCE_OPENINGS
+            )
+        )
+
+    def _keepsCodeAfterNoreturnCall(self, d, state, addr, noreturn_kind):
+        """Whether the code after a call that never returns still belongs to the function.
+
+        A compiler can plant a trap there, which ends the block by itself. Past an import the
+        compiler knew never returns, that is all. Past a local callee it may not have known, and
+        then it emitted the caller's own continuation there, which the function owns though no
+        branch reaches it: Go's stack check calls `runtime.morestack`, which re-enters the
+        function instead of returning, and follows the call with a straight run that reloads
+        spilled arguments and jumps back to the entry; `runtime.mcall` and a deferred call's
+        recovery point resume after the call; a call into a local fatal routine is followed by
+        the caller's epilogue. A compiler that knew leaves padding there, or the next function or
+        cold block, which the straight-run test below does not accept."""
+        if self._opensWithTrap(d, addr):
+            return True
+        if noreturn_kind != _NORETURN_LOCAL:
+            return False
+        candidates = d.fc_manager.getFunctionStartCandidates()
+        # Go aligns the deferred-return call it plants behind a panic with multi-byte nops
+        filler_ends_run = getattr(d.disassembly, "language_guess", None) != "go"
+        window = d._getDisasmWindowBuffer(addr, _REENTRY_WINDOW)
+        for ins_addr, ins_size, mnemonic, op_str in d.capstone.disasm_lite(window, addr):
+            mnemonic = mnemonic.split(" ")[-1]
+            if mnemonic == "add" and op_str.startswith("esp, ") and d.disassembly.binary_info.bitness == 32:
+                # the caller pops the arguments it pushed: the compiler expected a return
+                return True
+            if mnemonic == "jmp":
+                if not op_str.startswith("0x"):
+                    return False
+                destination = d.getReferencedAddr(op_str)
+                # back to the entry, or back into code the function already ran, as to the
+                # shared epilogue the caller would have reached had the call returned
+                return destination == state.start_addr or (
+                    state.start_addr < destination < addr
+                    and (
+                        destination in state.instruction_start_bytes
+                        or state.isQueued(destination)
+                        or not d.fc_manager.calledEntryBetween(state.start_addr, addr)
+                    )
+                )
+            if (
+                filler_ends_run
+                and ins_size >= 3
+                and window[ins_addr - addr : ins_addr - addr + ins_size] in GAP_SEQUENCES.get(ins_size, ())
+            ):
+                # a multi-byte filler is alignment in front of the next function; the nop the
+                # x64 Windows unwinder wants after a call is a single byte
+                return False
+            if any(address in candidates for address in range(ins_addr, ins_addr + ins_size)):
+                # the run has reached the next function, or decodes across its entry (clang's
+                # sanitizer signature in front of a function reads as instructions)
+                return False
+            if mnemonic == "nop" or (mnemonic == "xchg" and op_str == "ax, ax"):
+                # Go places a nop in front of its re-entry jump, and an x64 Windows epilogue
+                # after a call carries one for the unwinder
+                continue
+            if mnemonic in RET_INS:
+                return True
+            if mnemonic == "call":
+                if not op_str.startswith("0x") or self._callsNoreturn(d, d.getReferencedAddr(op_str)):
+                    return False
+                continue
+            if mnemonic in _STRAIGHT_RUN_BREAKERS or mnemonic.startswith("j") or mnemonic in TRAP_INS:
+                return False
+        return False
+
+    def _callsNoreturn(self, d, target):
+        slot = self._resolveImportSlot(d, target)
+        if slot is not None:
+            dll, api = d.resolveApi(slot, slot)
+            return bool(dll or api) and is_noreturn_api(api)
+        slot = self._resolvePeImportThunk(d, target)
+        if slot is not None:
+            return is_noreturn_api(d.resolveApi(slot, slot)[1])
+        return self._noreturnAnalyzer(d).isNoreturn(target)
+
+    @staticmethod
+    def _opensWithTrap(d, addr):
+        """Whether a `ud2` or `ud1` opens at `addr`."""
+        binary_info = d.disassembly.binary_info
+        if binary_info is None:
+            return False
+        offset = addr - binary_info.base_addr
+        head = binary_info.binary[offset : offset + 3] if offset >= 0 else b""
+        return head[:2] in _TRAP_OPCODES or (head[:1] == b"\x67" and head[1:3] in _TRAP_OPCODES)
 
     @staticmethod
     def _paddingFillsToAlignment(d, addr):
@@ -335,15 +725,89 @@ class X86Backend(ArchBackend):
             return False
         # more filler at the boundary means the run did not end there, so the boundary aligns
         # nothing and cutting on it would seed an entry in the middle of the padding
-        if window[distance : distance + 1] in GAP_SEQUENCE_FIRST_BYTES:
+        if _gapSequenceAt(window, distance, len(window)):
             return False
         offset = 0
         while offset < distance:
-            for size in range(min(MAX_GAP_SEQUENCE_LENGTH, distance - offset), 0, -1):
-                if window[offset : offset + size] in GAP_SEQUENCES[size]:
-                    offset += size
-                    break
-            else:
+            size = _gapSequenceAt(window, offset, distance)
+            if not size:
+                return False
+            offset += size
+        return True
+
+    @staticmethod
+    def _seedAddressTakenCode(d, target, state):
+        """Seed code whose address a function takes, such as a continuation it passes on.
+
+        Without it, a function that also tail-jumps there absorbs the target when no other
+        reference has made it a candidate yet. A target inside the function being decoded, or
+        inside a routine the image's unwind records declare, is a label, not an entry. Code
+        passed on this way is an aligned entry in the code it was taken from; Go marks its
+        read-only data executable, and the type descriptors there are taken the same way."""
+        fc_manager = d.fc_manager
+        if (
+            target % 16
+            or target in d.disassembly.ins2fn
+            or target in state.instruction_start_bytes
+            or fc_manager.isFunctionCandidate(target)
+            or fc_manager.declaredFdeRangeContaining(target)
+            or X86Backend._looksLikeRelativeTable(d, target, state.start_addr)
+            or not fc_manager.sharesSection(state.start_addr, target)
+            or X86Backend._looksLikeStringLiteral(d, target)
+            or not X86Backend._decodesAsEntry(d, target)
+        ):
+            return
+        fc_manager.addCandidate(target)
+
+    @staticmethod
+    def _decodesAsEntry(d, target):
+        """Whether the first instructions at target read as code: no zero-byte filler, no trap
+        and no decode failure before the first few instructions are through."""
+        decoded = 0
+        for _address, _size, mnemonic, op_str in d.capstone.disasm_lite(
+            d._getDisasmWindowBuffer(target, 24), target, 4
+        ):
+            if mnemonic in TRAP_INS or (mnemonic == "add" and op_str in _ZERO_FILL_OPERANDS):
+                return False
+            decoded += 1
+            if mnemonic in RET_INS or mnemonic in ("jmp", "call"):
+                # a trap may follow a call that does not return
+                return True
+        return decoded == 4
+
+    @staticmethod
+    def _looksLikeStringLiteral(d, target):
+        """Whether target is the payload of a string constant kept in the code.
+
+        Delphi x64 keeps its string literals in the code section behind a 16-byte header, which
+        makes every payload 16-aligned; the header's reference count of -1 marks a constant. Text
+        reads as ASCII, or as UTF-16 with every second byte zero."""
+        around = d.disassembly.getBytes(target - 8, 16)
+        if not around or len(around) < 16:
+            return False
+        if around[:4] == b"\xff\xff\xff\xff" and 0 < int.from_bytes(around[4:8], "little") < 0x10000:
+            return True
+        text = around[8:]
+        if all(0x20 <= byte < 0x7F for byte in text[::2]) and not any(text[1::2]):
+            return True
+        # a register-push prologue (`AWAVAUAT`) is printable too, but has no lowercase or space
+        return all(0x20 <= byte < 0x7F for byte in text) and any(byte == 0x20 or 0x61 <= byte <= 0x7A for byte in text)
+
+    @staticmethod
+    def _looksLikeRelativeTable(d, target, start_addr):
+        """Whether target opens a table of offsets relative to itself, as clang's switches do.
+
+        The table base is loaded with the same `lea` a taken code address is, and clang puts the
+        table right after the function, so its first entries point back between the function's
+        start and the table."""
+        if not start_addr < target:
+            return False
+        head = d.disassembly.getBytes(target, 8)
+        if not head or len(head) < 8:
+            return False
+        for index in (0, 4):
+            case = target + int.from_bytes(head[index : index + 4], "little", signed=True)
+            if not start_addr <= case < target:
                 return False
         return True
 
@@ -439,17 +903,68 @@ class X86Backend(ArchBackend):
                     # case = "BODY-ANALYZED-FIRST": the body's prologue ranked it ahead of this
                     # function in the candidate order; it is undone and decoded here instead
                     state.addBlockToQueue(jump_destination)
-            elif jump_destination in d.fc_manager.getFunctionStartCandidates() and self._isEvidencedEntry(
-                d, jump_destination
+            elif (
+                jump_destination in d.fc_manager.getFunctionStartCandidates()
+                and self._isEvidencedEntry(d, jump_destination)
+                and not self._jumpsBackToEntry(d, jump_destination, state.start_addr)
+                # a candidate inside a declared routine is refused as an entry, so its code is
+                # this function's (Rust's `jne` to a `jmp [got]` in its own FDE)
+                and d.fc_manager.declaredRoutineInterior(jump_destination) is None
             ):
                 # it's tough to decide whether this should be disassembled here or not. topic of "code-sharing functions".
                 # case = "TAILCALL?"
                 pass
+            elif (
+                (declared := d.fc_manager.declaredRoutineStartSet())
+                and jump_destination != state.start_addr
+                and jump_destination in declared
+                and state.start_addr in declared
+            ):
+                # case = "TAILCALL-DECLARED?": a conditional tail call to a routine the FDEs open
+                d.fc_manager.addCandidate(jump_destination)
+                state.setSanelyEnding(True)
+            elif declared and self._entersOtherDeclaredRoutine(d, state.start_addr, jump_destination):
+                # case = "TAILCALL-INTO-BODY?": a conditional branch past the entry of another
+                # routine the FDEs declare whole
+                d.tailcall_analyzer.dropJump(i_address, jump_destination)
+            elif (declared or d.fc_manager._pdata_ranges) and self._leavesOwnDeclaredRange(
+                d, state.start_addr, i_address, jump_destination
+            ):
+                # case = "TAILCALL-OUT-OF-RANGE?": the function's own unwind record ends before
+                # the target, so the branch leaves it. Without a record of its own, the branch
+                # only crosses another routine's start, which nearly any forward branch does in an
+                # image with records: that says nothing about whether this is code at all
+                d.fc_manager.addCandidate(jump_destination)
+                if self._ownDeclaredExtent(d, state.start_addr) is not None:
+                    state.setSanelyEnding(True)
+            elif jump_destination != state.start_addr and self._leavesForPaddedEntry(
+                d, state, i_address, jump_destination
+            ):
+                # case = "TAILCALL-PADDED-ENTRY?": MSVC's `__security_check_cookie` jumps to
+                # `__report_gsfailure` this way
+                d.fc_manager.addCandidate(jump_destination)
+                state.setSanelyEnding(True)
             else:
                 # case = "OFFSET-QUEUE"
                 state.addBlockToQueue(jump_destination)
             state.addCodeRef(i_address, jump_destination, by_jump=True)
         state.setBlockEndingInstruction(True)
+
+    @staticmethod
+    def _jumpsBackToEntry(d, addr, start_addr):
+        """Whether the straight run at `addr` ends in a jump to `start_addr`.
+
+        Go's stack check branches from the entry to a block that calls `runtime.morestack` and
+        jumps back to the entry. A block that returns to this function's entry is this function's
+        own, whatever else (such as a stray e8 byte read as a call) names it as a candidate."""
+        window = d._getDisasmWindowBuffer(addr, _REENTRY_WINDOW)
+        for _, _, mnemonic, op_str in d.capstone.disasm_lite(window, addr):
+            mnemonic = mnemonic.split(" ")[-1]
+            if mnemonic == "jmp":
+                return op_str.startswith("0x") and d.getReferencedAddr(op_str) == start_addr
+            if mnemonic in RET_INS or mnemonic in TRAP_INS or mnemonic.startswith("j"):
+                return False
+        return False
 
     @staticmethod
     def _isEvidencedEntry(d, addr):
@@ -541,6 +1056,16 @@ class X86Backend(ArchBackend):
             d.tailcall_analyzer.addJump(i_address, jump_destination)
             if dereferenced is not None:
                 self._handleApiJumpTarget(d, state, i_address, jump_destination, dereferenced)
+        elif (
+            i_op_str.startswith("0x")
+            and self._jumpsOntoOwnCode(d, i_address + i_size, int(i_op_str, 16))
+            and not (state.isFirstInstruction() and self._straightRunReturns(d, i_address + i_size))
+        ):
+            # case = "JUMP-TO-NEXT": `jmp $+N` onto the next instruction (MSVC's delay-load
+            # thunks end their unwind record right behind one) only continues the code; as the
+            # first instruction in front of code that returns, it tail-calls the function behind
+            state.addBlockToQueue(i_address + i_size)
+            state.addCodeRef(i_address, i_address + i_size, by_jump=True)
         elif i_op_str.startswith("0x"):
             jump_destination = int(i_op_str, 16)
             d.tailcall_analyzer.addJump(i_address, jump_destination)
@@ -555,9 +1080,40 @@ class X86Backend(ArchBackend):
                 if import_slot is not None and self._handleApiJumpTarget(d, state, i_address, import_slot, import_slot):
                     # case = "STUB-TAILCALL-API!"
                     state.setSanelyEnding(True)
-                elif state.isFirstInstruction():
+                elif state.isFirstInstruction() or self._followsEntryLandingPad(d, state, i_address):
                     # case = "STUB-TAILCALL!"
                     pass
+                elif jump_destination != state.start_addr and d.fc_manager.isDeclaredRoutineStart(jump_destination):
+                    # case = "TAILCALL-DECLARED!": the unwind records open a routine of its own there
+                    d.fc_manager.addCandidate(jump_destination)
+                    state.setSanelyEnding(True)
+                elif self._isUnrelaxedTailJump(d, i, jump_destination):
+                    # case = "TAILCALL-UNRELAXED!"
+                    d.fc_manager.addCandidate(jump_destination)
+                    state.setSanelyEnding(True)
+                elif jump_destination != state.start_addr and (
+                    self._isEpilogueTailJump(d, i, state, jump_destination)
+                    or self._leavesForPaddedEntry(d, state, i_address, jump_destination)
+                ):
+                    # case = "TAILCALL-EPILOGUE!": the frame is torn down and the jump lands on
+                    # an aligned entry that saves registers of its own
+                    d.fc_manager.addCandidate(jump_destination)
+                    state.setSanelyEnding(True)
+                elif self._entersOtherDeclaredRoutine(d, state.start_addr, jump_destination):
+                    # case = "TAILCALL-INTO-BODY!": glibc's mempcpy variants jump past the entry
+                    # of the memmove they share a body with; the FDEs keep the two apart, and
+                    # the target is no new function either
+                    d.tailcall_analyzer.dropJump(i_address, jump_destination)
+                    state.setSanelyEnding(True)
+                elif self._leavesOwnDeclaredRange(d, state.start_addr, i_address, jump_destination):
+                    # case = "TAILCALL-OUT-OF-RANGE!": clang's epilogue `pop; jmp` to a leaf
+                    # that carries no unwind record of its own
+                    d.fc_manager.addCandidate(jump_destination)
+                    state.setSanelyEnding(True)
+                elif jump_destination != state.start_addr and self._isImportThunk(d, jump_destination):
+                    # case = "TAILCALL-IMPORT-THUNK!": a linker-made `jmp [iat slot]` in .text
+                    d.fc_manager.addCandidate(jump_destination)
+                    state.setSanelyEnding(True)
                 else:
                     # case = "OFFSET-QUEUE"
                     state.addBlockToQueue(jump_destination)
@@ -572,12 +1128,254 @@ class X86Backend(ArchBackend):
                 return
             self._collectMemRegSlot(state, i_address, i_op_str)
             jumptable_targets = d.jumptable_analyzer.getJumpTargets(i, state)
+            if not jumptable_targets and canonicalRegister(i_op_str):
+                jumptable_targets = self._sharedDispatchTargets(d, i, state)
             for target in jumptable_targets:
+                if self._landsOnTrailingPadding(d, target):
+                    # clang points an unreachable default at the end of the function: the
+                    # padding there leads into the next function, not to a case
+                    continue
                 if d.disassembly.isAddrWithinMemoryImage(target):
                     state.addBlockToQueue(target)
                     state.addCodeRef(i_address, target, by_jump=True)
         state.setNextInstructionReachable(False)
         state.setBlockEndingInstruction(True)
+
+    def _landsOnTrailingPadding(self, d, target):
+        """Whether `target` is alignment filler that runs up to the next function's entry."""
+        if not self._opensWithFillerByte(d, target):
+            return False
+        if d.disassembly.binary_info.bitness == 64 and d.disassembly.getByte(target) in (0x89, 0x8B):
+            # `mov eax, eax` clears the upper half on x64: a case that does it is code
+            return False
+        if self._paddingFillsToAlignment(d, target):
+            return True
+        distance = -target % 16
+        if not distance:
+            return False
+        window = d._getDisasmWindowBuffer(target, distance + 5)
+        run = window[:distance]
+        return (
+            len(window) >= distance + 5
+            and run[:1] in (b"\x90", b"\xcc")
+            and run == run[:1] * distance
+            and (
+                window[distance : distance + 2] == b"\x66\x90"
+                or d.fc_manager.isHotpatchPrologue(window[distance : distance + 5])
+            )
+        )
+
+    @staticmethod
+    def _int3RunReachesAlignment(d, address):
+        """Whether int3 bytes run from `address` up to a 16-byte boundary."""
+        distance = -address % 16 or 16
+        run = d.disassembly.getBytes(address, distance)
+        return bool(run) and run == b"\xcc" * distance
+
+    @staticmethod
+    def _entersOtherDeclaredRoutine(d, start_addr, target):
+        """Whether `target` is interior to an FDE range that does not hold the function itself,
+        while the function opens an FDE of its own."""
+        fcm = d.fc_manager
+        if not fcm.config.USE_ELF_FDE_INTERIOR_GAPS or not fcm.isDeclaredRoutineStart(start_addr):
+            return False
+        declared = fcm.declaredFdeRangeContaining(target)
+        return (
+            declared is not None
+            and not declared[0] <= start_addr < declared[1]
+            and fcm.isDeclaredRoutineStart(declared[0])
+        )
+
+    @staticmethod
+    def _jumpsOntoOwnCode(d, next_address, target):
+        """Whether a jump to the very next instruction just continues the function: it does
+        unless something says a function starts there (clang -Os tail-jumps to the one behind)."""
+        fcm = d.fc_manager
+        return (
+            target == next_address
+            and next_address not in d.disassembly.functions
+            and next_address not in fcm.getFunctionStartCandidates()
+            and not fcm.isDeclaredRoutineStart(next_address)
+            and (not fcm._pdata_ranges or fcm.primaryExceptionExtent(next_address) is None)
+        )
+
+    @staticmethod
+    def _ownDeclaredExtent(d, start_addr):
+        """The range the function's own unwind record declares, or None."""
+        fcm = d.fc_manager
+        own = None
+        if fcm.config.USE_ELF_FDE_INTERIOR_GAPS and fcm.isDeclaredRoutineStart(start_addr):
+            own = fcm.declaredRoutineExtent(start_addr)
+        if own is None and fcm._pdata_ranges and fcm._pdataInteriorRefusalEnabled():
+            own = fcm.primaryExceptionExtent(start_addr)
+        return own
+
+    @staticmethod
+    def _leavesOwnDeclaredRange(d, start_addr, source, target):
+        """Whether a branch from `source` to `target` leaves the function at `start_addr`.
+
+        An FDE or a primary RUNTIME_FUNCTION spans all of its function's code but split-off
+        parts, which carry records of their own; a branch out of it goes to another function.
+        A function without a record of its own (a leaf on x64) still cannot reach past one
+        that opens another routine between the branch and its target."""
+        fcm = d.fc_manager
+        if not fcm._pdata_ranges and not fcm.sortedDeclaredRoutineStarts():
+            # no unwind records: nothing below can find a range to leave
+            return False
+        own = X86Backend._ownDeclaredExtent(d, start_addr)
+        if own is not None and not own[0] <= source < own[1]:
+            # the branch is already outside the record: the record is too short (a function
+            # patched longer than its unwind data) and says nothing about where it may go
+            own = None
+        if own is not None and own[0] <= target < own[1]:
+            return False
+        if own is None and not fcm.declaredRoutineStartBetween(min(source, target), max(source, target), start_addr):
+            return False
+        if target in fcm.ehFrameFragmentStarts():
+            return False
+        fragment = fcm.declaredFdeRangeContaining(target)
+        if fragment is not None and (
+            fragment[0] in fcm.ehFrameFragmentStarts()
+            # inside an FDE that opens no routine of its own: a split-off part, not an entry
+            or (fragment[0] < target and not fcm.isDeclaredRoutineStart(fragment[0]))
+        ):
+            return False
+        if fcm._pdata_ranges:
+            record = fcm.declaredExceptionRangeContaining(target)
+            if record is not None and record[2]:
+                return False
+            if fcm.isPdataFragmentStart(target):
+                return False
+        return True
+
+    @staticmethod
+    def _isImportThunk(d, address):
+        """Whether `address` holds a lone `jmp [slot]` through an import address table entry."""
+        imported = d.disassembly.binary_info.getImportedFunctions() or {}
+        if not imported:
+            return False
+        head = d.disassembly.getBytes(address, 6)
+        if not head or len(head) != 6 or head[:2] != b"\xff\x25":
+            return False
+        displacement = int.from_bytes(head[2:6], "little", signed=d.disassembly.binary_info.bitness == 64)
+        slot = address + 6 + displacement if d.disassembly.binary_info.bitness == 64 else displacement
+        return slot in imported
+
+    @staticmethod
+    def _insideOwnDeclaredRange(d, start_addr, address):
+        """Whether the unwind data declares `address` part of the function at `start_addr`.
+
+        An FDE or a primary RUNTIME_FUNCTION that begins at or before the function and runs past
+        `address` says the padding after a call aligns a loop head, not the next function."""
+        fcm = d.fc_manager
+        declared = None
+        if fcm.config.USE_ELF_FDE_INTERIOR_GAPS:
+            declared = fcm.declaredFdeRangeContaining(address)
+        if declared is None and fcm._pdata_ranges:
+            pdata = fcm.declaredExceptionRangeContaining(address)
+            if pdata is not None and not pdata[2]:
+                declared = pdata[:2]
+        return declared is not None and declared[0] <= start_addr < declared[1]
+
+    @staticmethod
+    def _followsEntryLandingPad(d, state, address):
+        """Whether only the function's endbr precedes this instruction: a CET stub's jump."""
+        return address - state.start_addr == 4 and d.disassembly.getBytes(state.start_addr, 4) in (
+            b"\xf3\x0f\x1e\xfa",
+            b"\xf3\x0f\x1e\xfb",
+        )
+
+    @staticmethod
+    def _isUnrelaxedTailJump(d, instruction, jump_destination):
+        """Whether a near jmp went to a symbol rather than a label of its own function.
+
+        Assemblers shrink a jump to a local label to the 2-byte form when the distance fits, but
+        leave a jump to a function symbol at 5 bytes, since the linker resolves it. A 5-byte
+        jump that would have fit, landing on an aligned address behind padding, is a tail call.
+        """
+        address, size, _, _ = instruction
+        if size != 5 or not address < jump_destination <= address + size + 127:
+            return False
+        if d.disassembly.getByte(address) != 0xE9 or jump_destination % _ENTRY_ALIGNMENT:
+            return False
+        return d.disassembly.getByte(jump_destination - 1) in _ALIGNMENT_PADDING
+
+    @staticmethod
+    def _isEpilogueTailJump(d, instruction, state, jump_destination):
+        """Whether a `jmp rel32` with no frame of its own reaches the entry of another function.
+
+        clang tail-calls a callee that way after popping the registers it saved, or from a
+        stub that only loads arguments. The callee is often reached by nothing else, and
+        following the jump would absorb it. A label of the own function is no entry: it does
+        not sit aligned behind padding or a return and save callee-saved registers again
+        with the caller's frame already gone."""
+        address, size, _, _ = instruction
+        if size != 5 or d.disassembly.getByte(address) != 0xE9 or jump_destination % _ENTRY_ALIGNMENT:
+            return False
+        before = d.disassembly.getBytes(address - 7, 7)
+        if not before or len(before) != 7:
+            return False
+        if d.disassembly.getByte(jump_destination - 1) not in _TAIL_ENTRY_PRECEDERS and not _endsInMultiByteNop(
+            d.disassembly.getBytes(jump_destination - _LONGEST_NOP, _LONGEST_NOP)
+        ):
+            return False
+        if jump_destination < state.start_addr and _paddingFollowsFlowEnd(d, jump_destination):
+            # a function's code does not sit ahead of its entry, aligned behind padding that
+            # follows a return: a jump back there has left the function
+            return True
+        if not _endsEpilogue(before, 7, d.disassembly.binary_info.bitness) and not X86Backend._isArgumentStub(
+            state, address
+        ):
+            return False
+        head = d.disassembly.getBytes(jump_destination, 5)
+        return bool(head) and len(head) == 5 and _savesCalleeRegisters(head)
+
+    @staticmethod
+    def _leavesForPaddedEntry(d, state, source, target):
+        """Whether a direct branch reaches an entry of another function: an aligned address
+        behind padding or a return that saves callee-saved registers, with the own entry or
+        an entry something calls lying between the branch and it."""
+        if target % _ENTRY_ALIGNMENT or not _isPaddedEntry(d, target):
+            return False
+        if target < state.start_addr:
+            return True
+        return d.fc_manager.calledEntryBetween(min(source, target), max(source, target))
+
+    @staticmethod
+    def _isArgumentStub(state, address):
+        """Whether the function so far is a straight run of at most four moves and loads
+        from its entry up to `address`, touching neither the stack pointer nor control flow."""
+        run = state.backtrackInstructions(address, _ARGUMENT_STUB_LENGTH + 1)
+        if not run or len(run) > _ARGUMENT_STUB_LENGTH or run[0][0] != state.start_addr:
+            return False
+        cursor = state.start_addr
+        for i_address, i_size, i_mnemonic, i_op_str, *_rest in run:
+            if i_address != cursor or i_mnemonic not in _ARGUMENT_STUB_MNEMONICS:
+                return False
+            if i_op_str.split(",", 1)[0].strip() in ("esp", "rsp"):
+                return False
+            cursor += i_size
+        return cursor == address
+
+    @staticmethod
+    def _sharedDispatchTargets(d, instruction, state):
+        """Targets of a `jmp reg` that every case reaches by a jump, as gcc -O0 emits computed gotos.
+
+        Each dispatch site loads the target ("mov eax, [eax*4 + table]") and jumps to one shared
+        `jmp eax`, so the table read sits in front of the jumps leading here and not in front of
+        this instruction. Each of those windows is read as if the jump were the dispatch.
+        """
+        address, _, mnemonic, operand = instruction
+        targets = set()
+        for source in sorted(state.code_refs_to.get(address, ())):
+            if (source, address) not in state.jump_refs:
+                continue
+            preceding = state.backtrackInstructions(source + 1, 1)
+            if not preceding or preceding[-1][0] != source or preceding[-1][2] != "jmp":
+                continue
+            jump = (source, preceding[-1][1], mnemonic, operand)
+            targets.update(d.jumptable_analyzer.getJumpTargets(jump, state))
+        return sorted(targets)
 
     @staticmethod
     def _resolveDelphiFinallyContinuation(d, instruction, state):
@@ -711,6 +1509,192 @@ class X86Backend(ArchBackend):
             return None
         return None
 
+    @staticmethod
+    def _scopeTableBlocks(d, start_addr, table):
+        """The filter and handler blocks an MSVC x86 SEH scope table at `table` names, or ().
+
+        The function pushes the table (with `push -2` for `_except_handler4`, `push -1` for
+        `_except_handler3`, or ahead of a call to `__SEH_prolog4`). The blocks are part of that
+        function: `__try` bodies run inside its frame, and it calls its own `__finally` blocks.
+        SEH4 tables open with four cookie offsets ahead of the records; each record holds the
+        enclosing level, the filter (0 for a `__finally`) and the handler."""
+        binary_info = d.disassembly.binary_info
+        # without known code areas every address counts as code, which says nothing here
+        if (binary_info.code_areas and binary_info.isInCodeAreas(table)) or not d.disassembly.isAddrWithinMemoryImage(
+            table
+        ):
+            return ()
+        for records, top_level in ((table + 16, 0xFFFFFFFE), (table, 0xFFFFFFFF)):
+            blocks = []
+            for index in range(_SCOPE_TABLE_MAX_RECORDS):
+                record = d.disassembly.getBytes(records + 12 * index, 12)
+                if not record or len(record) != 12:
+                    break
+                enclosing, filter_block, handler = struct.unpack("<III", record)
+                if enclosing != top_level and enclosing >= index:
+                    break
+                if not start_addr < handler < start_addr + _SCOPE_BLOCK_REACH:
+                    break
+                if filter_block and not start_addr < filter_block < start_addr + _SCOPE_BLOCK_REACH:
+                    break
+                blocks.append(handler)
+                if filter_block:
+                    blocks.append(filter_block)
+            if blocks:
+                return blocks
+        return ()
+
+    def _queueScopeTableBlocks(self, d, state, table):
+        for block in self._scopeTableBlocks(d, state.start_addr, table):
+            state.addUnreferencedBlock(block)
+
+    @staticmethod
+    def _frameHandlerBlocks(d, push_address, handler):
+        """The blocks of a Delphi exception frame whose handler `push_address` pushes, or ().
+
+        `push handler; push dword ptr fs:[reg]; mov fs:[reg], esp` links a frame whose handler
+        is a stub inside the same routine: `jmp` to the runtime's HandleFinally,
+        HandleAnyException or HandleOnException, followed by the `finally` jump, the `except`
+        body, or a table of (class, handler) pairs. The runtime returns into those, nothing
+        branches there, and they belong to the routine that set the frame up."""
+        if not push_address < handler < push_address + _SCOPE_BLOCK_REACH:
+            return ()
+        link = d.disassembly.getBytes(push_address + 5, 3)
+        stub = d.disassembly.getBytes(handler, 17)
+        if (
+            not link
+            or len(link) != 3
+            or link[:2] != b"\x64\xff"
+            or not 0x30 <= link[2] <= 0x37
+            or not stub
+            or len(stub) != 17
+            or stub[0] != 0xE9
+        ):
+            return ()
+        body = handler + 5
+        if stub[5] in (0xEB, 0xE9):
+            # try/finally: `push after` ahead of the finally code, which returns there; the stub
+            # jumps back to that code, and `after` sits right behind the stub
+            if stub[5] == 0xEB:
+                after = body + 2
+                finally_code = after + struct.unpack("<b", stub[6:7])[0]
+            else:
+                after = body + 5
+                finally_code = after + struct.unpack("<i", stub[6:10])[0]
+            if d.disassembly.getBytes(finally_code - 5, 5) == b"\x68" + struct.pack("<I", after):
+                return (handler, body, after)
+        count, _class, first_block = struct.unpack("<III", stub[5:17])
+        if not 0 < count <= _SCOPE_TABLE_MAX_RECORDS or not body < first_block < body + _SCOPE_BLOCK_REACH:
+            return (handler, body)
+        blocks = [handler]
+        for index in range(count):
+            pair = d.disassembly.getBytes(body + 4 + 8 * index, 8)
+            if not pair or len(pair) != 8:
+                return (handler,)
+            block = struct.unpack("<II", pair)[1]
+            if not body < block < body + _SCOPE_BLOCK_REACH:
+                return (handler,)
+            blocks.append(block)
+        return tuple(blocks)
+
+    @staticmethod
+    def _declaredWatch(fcm, start_addr):
+        """What `_endsAtDeclaredBoundary` can act on for one function, so that the instructions
+        it cannot act on are passed over without a call: the end of the function's own primary
+        RUNTIME_FUNCTION and the declared routine starts."""
+        if not fcm.has_declared_layout:
+            return _UNWATCHED
+        own_extent = fcm.primaryExceptionExtent(start_addr) if fcm._pdata_ranges else None
+        own_end = own_extent[1] if own_extent is not None else None
+        declared = fcm.declaredRoutineStartSet()
+        if own_end is None and not declared:
+            return _UNWATCHED
+        return own_end, declared
+
+    @staticmethod
+    def _endsAtDeclaredBoundary(
+        d, state, i_address, i_size, i_mnemonic, previous_address, previous_mnemonic, start_addr
+    ):
+        """Whether the unwind records end the function in front of this instruction.
+
+        Most images declare no routines at all, so the per-instruction checks are skipped
+        for them with one test."""
+        fcm = d.fc_manager
+        declared = fcm.declaredRoutineStartSet()
+        if declared:
+            if previous_mnemonic == "call" and i_address in declared and start_addr in declared:
+                # the FDEs open another routine right behind the call, so the callee does not
+                # return (clang -Os packs functions with no padding in between)
+                state.removeCodeRef(previous_address, i_address)
+                state.setBlockEndingInstruction(True)
+                state.endBlock()
+                state.setSanelyEnding(True)
+                fcm.addCandidate(i_address)
+                return True
+            if (
+                i_size >= 2
+                and i_mnemonic.endswith("nop")
+                and i_address + i_size in declared
+                and d.disassembly.getBytes(i_address, i_size) in GAP_SEQUENCES.get(i_size, ())
+            ):
+                # alignment fill in front of the routine the FDEs open next: glibc's
+                # `__memcpy_chk` runs on into `__memcpy` through it, but the fill belongs to neither
+                if previous_address is not None:
+                    state.removeCodeRef(previous_address, i_address)
+                state.setBlockEndingInstruction(True)
+                state.endBlock()
+                state.setSanelyEnding(True)
+                return True
+        if previous_address is None or not fcm._pdata_ranges:
+            return False
+        own_extent = fcm.primaryExceptionExtent(start_addr)
+        if (
+            own_extent is not None
+            and own_extent[1] == i_address
+            and not fcm.isPdataFragmentStart(i_address)
+            # only a call that never returns (or mingw -O0's `nop` behind one) runs out of a
+            # function; plain code running on past the record says the record is too short
+            and (previous_mnemonic == "call" or previous_mnemonic.endswith("nop"))
+        ):
+            # running out of the own RUNTIME_FUNCTION: whatever came last (a call that never
+            # returns, mingw -O0's `nop` behind it, MSVC's rethrow in a catch funclet) ended
+            # it, and what follows is the next routine, with or without a record of its own
+            state.removeCodeRef(previous_address, i_address)
+            state.setBlockEndingInstruction(True)
+            state.endBlock()
+            state.setSanelyEnding(True)
+            if fcm.primaryExceptionExtent(i_address) is not None:
+                fcm.addCandidate(i_address)
+            return True
+        return False
+
+    def _analyzeInterrupt(self, d, state, i_address, i_size, i_op_str):
+        """Handle the interrupts that end a function; whether this one was such a gate."""
+        if (
+            i_op_str == "0x29"
+            and d.disassembly.binary_info._getLiefType() == "PE"
+            and not _deadReturnFollows(d.disassembly.getBytes(i_address + i_size, 8))
+        ):
+            # __fastfail: Windows ends the process there, nothing runs after it. MSVC may
+            # still emit the dead `ret` of the function behind it, which stays its own
+            self._analyzeEndInstruction(state)
+            return True
+        if i_op_str != "0x80":
+            return False
+        # int 0x80 is always the 32-bit ABI syscall gate (eax), even from a 64-bit process.
+        # Backtrack with bitness=64 regardless: its register set (rax/eax/ax/al/ah) is a
+        # strict superset of the 32-bit one, so it also catches a full-width "mov rax, N"
+        # write that a 64-bit binary may still use before dropping into int 0x80 -- forcing
+        # 32 here would drop "rax" from the clobber set and silently walk past that write.
+        syscall_number = self._resolveSyscallNumber(state.current_block, 64)
+        # int 0x80 only reads the low 32 bits (eax); truncate in case a full-width
+        # "mov rax, N" write resolved a value wider than that (e.g. mov rax, 0x100000001).
+        if syscall_number is not None and (syscall_number & 0xFFFFFFFF) in INT80_EXIT_NUMBERS:
+            self._analyzeEndInstruction(state)
+            if LOGGER.isEnabledFor(logging.DEBUG):
+                LOGGER.debug("  analyzeFunction() found program ending instruction @0x%08x", i_address)
+        return True
+
     # --- engine entry point ----------------------------------------------
     def analyzeInstruction(self, disassembler, instruction, state, previous_instruction, start_addr):
         d = disassembler
@@ -745,12 +1729,49 @@ class X86Backend(ArchBackend):
             state.endBlock()
             state.setSanelyEnding(True)
             return True
+        if state.declared_watch is not _UNWATCHED and i_address != start_addr:
+            watch = state.declared_watch
+            if watch is None:
+                watch = state.declared_watch = self._declaredWatch(d.fc_manager, start_addr)
+            own_end, declared = watch
+            if (
+                (own_end is not None and previous_address is not None and i_address <= own_end < i_address + i_size)
+                or (declared and (i_address in declared or i_address + i_size in declared))
+            ) and self._endsAtDeclaredBoundary(
+                d, state, i_address, i_size, i_mnemonic, previous_address, previous_mnemonic, start_addr
+            ):
+                return True
         i_kind = _INS_KIND.get(i_mnemonic_noprefix)
         # the engine calls this for every decoded instruction, so the operand is screened for a
         # bracket here rather than paying a call to find out there is nothing to record
         if i_op_str and "[" in i_op_str:
             self._recordAbsoluteDataRefs(d, i_address, i_op_str, state)
+            if i_mnemonic_noprefix == "lea" and "[rip + 0x" in i_op_str:
+                self._seedAddressTakenCode(d, i_address + i_size + d.getReferencedAddr(i_op_str), state)
         if i_kind is None:
+            if (
+                i_mnemonic_noprefix == "push"
+                and i_size == 5
+                and i_op_str.startswith("0x")
+                and d.disassembly.binary_info.bitness == 32
+            ):
+                pushed = int(i_op_str, 16)
+                self._queueScopeTableBlocks(d, state, pushed)
+                frame_blocks = self._frameHandlerBlocks(d, i_address, pushed)
+                if frame_blocks:
+                    # the stub's jump goes to the runtime: a candidate before the stub is
+                    # decoded, or the first frame to reach it absorbs the runtime routine
+                    stub_jump = pushed + 5 + struct.unpack("<i", d.disassembly.getBytes(pushed + 1, 4))[0]
+                    if (
+                        stub_jump not in d.disassembly.ins2fn
+                        and stub_jump not in state.instruction_start_bytes
+                        and d.fc_manager.addCandidate(stub_jump) is not False
+                        and d.fc_manager.isFunctionCandidate(stub_jump)
+                    ):
+                        # the jump analysis reads the start set, which addCandidate leaves alone
+                        d.fc_manager.getFunctionStartCandidates().add(stub_jump)
+                for block in frame_blocks:
+                    state.addUnreferencedBlock(block)
             if i_mnemonic_noprefix.startswith("j"):
                 LOGGER.error(
                     "unsupported jump @0x%08x (0x%08x): %s %s",
@@ -759,22 +1780,8 @@ class X86Backend(ArchBackend):
                     i_mnemonic,
                     i_op_str,
                 )
-            elif i_mnemonic_noprefix == "int" and i_op_str == "0x80":
-                # int 0x80 is always the 32-bit ABI syscall gate (eax), even from a 64-bit process.
-                # Backtrack with bitness=64 regardless: its register set (rax/eax/ax/al/ah) is a
-                # strict superset of the 32-bit one, so it also catches a full-width "mov rax, N"
-                # write that a 64-bit binary may still use before dropping into int 0x80 -- forcing
-                # 32 here would drop "rax" from the clobber set and silently walk past that write.
-                syscall_number = self._resolveSyscallNumber(state.current_block, 64)
-                # int 0x80 only reads the low 32 bits (eax); truncate in case a full-width
-                # "mov rax, N" write resolved a value wider than that (e.g. mov rax, 0x100000001).
-                if syscall_number is not None and (syscall_number & 0xFFFFFFFF) in INT80_EXIT_NUMBERS:
-                    self._analyzeEndInstruction(state)
-                    if LOGGER.isEnabledFor(logging.DEBUG):
-                        LOGGER.debug(
-                            "  analyzeFunction() found program ending instruction @0x%08x",
-                            i_address,
-                        )
+            elif i_mnemonic_noprefix == "int" and self._analyzeInterrupt(d, state, i_address, i_size, i_op_str):
+                pass
             elif (
                 previous_address is not None
                 and i_address != start_addr
@@ -794,7 +1801,11 @@ class X86Backend(ArchBackend):
                 # necessary condition and rejecting on its negation cannot change any outcome.
                 # Measured on the bundled fixtures: rejects 99.0% of 3616 calls with zero false rejects.
                 has_alignment_sequence = False
-                if instruction_bytes[:1] in GAP_SEQUENCE_FIRST_BYTES:
+                if d.disassembly.binary_info.bitness == 64 and instruction_bytes[:2] in _ZERO_EXTENDING_MOVES:
+                    # in 64-bit code `mov r32, r32` clears the upper half, which is how a callee's
+                    # 32-bit result gets widened: an instruction, not padding
+                    pass
+                elif instruction_bytes[:1] in GAP_SEQUENCE_FIRST_BYTES:
                     for size, sequences in GAP_SEQUENCES.items():
                         if instruction_bytes[:size] in sequences:
                             instruction_sequence = list(d.capstone.disasm_lite(instruction_bytes, i_address))
@@ -813,8 +1824,18 @@ class X86Backend(ArchBackend):
                 # one at the padding itself; asking only the padding's address swallowed
                 # prologue-less candidates behind a noreturn call. Padding reached by falling
                 # through can be loop-head alignment, so it keeps the entry-shape gate below.
-                is_candidate_evidence = d.fc_manager.isFunctionCandidate(i_address) or (
-                    has_alignment_sequence and reached_by_call and d.fc_manager.isFunctionCandidate(seed_address)
+                # a candidate inside a whole routine's FDE range is a stray reference, no entry
+                is_candidate_evidence = (
+                    d.fc_manager.isFunctionCandidate(i_address)
+                    and d.fc_manager.declaredRoutineInterior(i_address) is None
+                ) or (
+                    has_alignment_sequence
+                    and reached_by_call
+                    and (
+                        d.fc_manager.isFunctionCandidate(seed_address)
+                        # the FDEs open a routine where the padding ends
+                        or d.fc_manager.isDeclaredRoutineStart(seed_address)
+                    )
                 )
                 # padding reached by falling through carries no prior that the function ended, so it
                 # is gated on every format, not only on PE
@@ -840,6 +1861,12 @@ class X86Backend(ArchBackend):
                             seed_address,
                             i_address,
                         )
+                    return False
+                if (
+                    is_alignment_evidence
+                    and not is_candidate_evidence
+                    and self._insideOwnDeclaredRange(d, start_addr, seed_address)
+                ):
                     return False
                 if is_alignment_evidence or is_candidate_evidence:
                     # LLVM and GCC sometimes tends to produce lots of tailcalls that basically mess with function end detection, we cut whenever we find effective nops after calls
@@ -875,6 +1902,7 @@ class X86Backend(ArchBackend):
                                     "  Adding: 0x%x as candidate.",
                                     next_candidate_address,
                                 )
+                            next_candidate_address = d.fc_manager.entryBehindSanitizerPrefix(next_candidate_address)
                             d.fc_manager.addCandidate(next_candidate_address, is_gap=True)
                         return True
                     elif LOGGER.isEnabledFor(logging.DEBUG):
@@ -884,7 +1912,21 @@ class X86Backend(ArchBackend):
                             i_address,
                         )
         elif i_kind == _KIND_CALL:
-            self._analyzeCallInstruction(d, i, state)
+            following = i_address + i_size
+            noreturn_kind = self._analyzeCallInstruction(d, i, state)
+            if noreturn_kind and not self._keepsCodeAfterNoreturnCall(d, state, following, noreturn_kind):
+                # a call that never returns: what follows the call is not this path's code
+                self._analyzeEndInstruction(state)
+                if (
+                    getattr(d.disassembly, "language_guess", None) != "go"
+                    and self._opensWithFillerByte(d, following)
+                    and self._paddingFillsToAlignment(d, following)
+                ):
+                    # and filler up to the next boundary puts the next function's entry there,
+                    # as the alignment-after-call rule above seeds it
+                    window = d._getDisasmWindowBuffer(following)
+                    entry = following if d.fc_manager.isHotpatchPrologue(window[:5]) else (following + 15) & ~15
+                    d.fc_manager.addCandidate(d.fc_manager.entryBehindSanitizerPrefix(entry), is_gap=True)
         elif i_kind == _KIND_JMP:
             self._analyzeJmpInstruction(d, i, state)
         elif i_kind == _KIND_LOOP:
@@ -909,6 +1951,25 @@ class X86Backend(ArchBackend):
                     state.addBlockToQueue(push_ret_destination)
                     state.addCodeRef(i_address, push_ret_destination, by_jump=True)
         elif i_kind == _KIND_TRAP:
+            if (
+                i_mnemonic_noprefix == "int3"
+                and (
+                    previous_mnemonic in ("nop", "call", "int")
+                    # Go breaks with `int $3` (cd 03) and pads with int3: its crash store
+                    # (`mov dword ptr [0x1005], 0x1234`) is followed by fill alone
+                    or getattr(d.disassembly, "language_guess", None) == "go"
+                )
+                and i_address != start_addr
+                and self._int3RunReachesAlignment(d, i_address)
+            ):
+                # a function that ends in a call that does not return (Go adds a `nop` behind
+                # it, MSVC ends on `int 0x29`) is followed by int3 filler up to the next entry:
+                # the filler is not the function's
+                state.removeCodeRef(previous_address, i_address)
+                state.setBlockEndingInstruction(True)
+                state.endBlock()
+                state.setSanelyEnding(True)
+                return True
             self._analyzeEndInstruction(state)
             if LOGGER.isEnabledFor(logging.DEBUG):
                 LOGGER.debug(

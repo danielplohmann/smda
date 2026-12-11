@@ -53,15 +53,15 @@ class MsvcSmda384CorpusTest(unittest.TestCase):
                 with self.subTest(fixture=fixture["id"], pdb=with_pdb, function=expected[-1]["name"]):
                     self.assertIn(expected[-1]["va"], starts)
 
-    def testArm64GsFailureIsPartOfTheCookieCheckWithoutAPdb(self):
-        # a known trade-off: without a PDB, __gsfailure behind __security_check_cookie's
-        # `ret` reads as that function's early-return body, which changes its hashes
+    def testArm64GsFailureIsItsOwnFunctionWithoutAPdb(self):
+        # __gsfailure sits behind __security_check_cookie's `ret`; it is found without a PDB
+        # and stays out of the cookie check
         fixture = next(fixture for fixture in self.fixtures if fixture["id"] == "msvc/smda384/arm64-O2")
         named = {function.function_name: function.offset for function in self._report(fixture, True).getFunctions()}
         functions = {function.offset: function for function in self._report(fixture, False).getFunctions()}
-        self.assertNotIn(named["__gsfailure"], functions)
+        self.assertIn(named["__gsfailure"], functions)
         cookie_check = functions[named["__security_check_cookie"]]
-        self.assertIn(named["__gsfailure"], {instruction.offset for instruction in cookie_check.getInstructions()})
+        self.assertNotIn(named["__gsfailure"], {instruction.offset for instruction in cookie_check.getInstructions()})
 
 
 if __name__ == "__main__":
