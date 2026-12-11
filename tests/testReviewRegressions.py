@@ -331,6 +331,25 @@ def test_a_jump_onto_the_next_instruction_at_an_entry():
     assert 0x1065 in functions
 
 
+def test_mutually_recursive_undecided_functions_are_walked_once_per_depth():
+    """K functions that each call all the others and end in `jmp eax`: no walk settles them,
+    and walking the group again along every path took 10 s at K=8 and grew 8x per K."""
+    count = 10
+    pieces = {}
+    for index in range(count):
+        offset = 0x1000 + index * 0x40
+        code = b""
+        for other in range(count):
+            if other != index:
+                code += _call(offset + len(code), 0x1000 + other * 0x40)
+        pieces[offset] = code + bytes.fromhex("ffe0")
+    start = time.time()
+    functions = _functions(pieces)
+
+    assert time.time() - start < 10
+    assert set(functions) == set(pieces)
+
+
 def test_a_long_spill_chain_ahead_of_an_anchored_dispatch_does_not_break_the_report():
     """Crafted: a thousand `mov [ebp-0x10], esi; mov esi, [ebp-0x10]` pairs between `call $+5;
     pop esi` and an anchored dispatch made the anchor lookup recurse once per pair."""
@@ -422,3 +441,34 @@ def test_a_register_push_prologue_is_no_string_literal():
 
     assert not X86Backend._looksLikeStringLiteral(stub(b"AWAVAUAT"), 0x1000)
     assert X86Backend._looksLikeStringLiteral(stub(b"Invalid "), 0x1000)
+
+
+def test_a_long_fde_covers_an_address_past_a_short_one_nested_in_it(monkeypatch):
+    import smda.common.FunctionCandidateManager as fcm
+
+    manager = fcm.FunctionCandidateManager(SmdaConfig())
+    monkeypatch.setattr(fcm, "decodeEhFrameFdeRanges", lambda *args, **kwargs: [(0, 100), (10, 10), (30, 10)])
+    monkeypatch.setattr(manager, "_ehFrameSection", lambda: (0x1000, 4))
+    manager.disassembly = type(
+        "D", (), {"binary_info": type("B", (), {"bitness": 64})(), "getBytes": lambda *a: b"x"}
+    )()
+    assert manager.declaredFdeRangeContaining(50) == (0, 100)
+    assert manager.declaredFdeRangeContaining(100) is None
+
+
+def test_only_a_restated_frame_marks_an_fde_as_a_fragment():
+    from smda.common.EhFrameDecoder import decodeEhFrameFragmentStarts
+    from tests.testEhFrameCandidates import _cie, _record
+
+    first_rules = {
+        0x1000: b"\x41",  # advance_loc: a whole function
+        0x2000: b"\x07\x10",  # undefined rip: glibc's clone child path inside `__clone`
+        0x3000: b"\x01" + struct.pack("<Q", 0x3004),  # set_loc
+        0x4000: b"\x0e\x10",  # def_cfa_offset: a .cold part restating its parent's frame
+        0x5000: b"\x86\x02",  # offset rbp
+    }
+    stream = _cie(augmentation=b"")
+    for start, rules in first_rules.items():
+        body = struct.pack("<QQ", start, 0x10) + rules
+        stream += _record(len(stream) + 4, body)
+    assert decodeEhFrameFragmentStarts(stream, 0) == {0x2000, 0x4000, 0x5000}

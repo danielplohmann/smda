@@ -1314,7 +1314,7 @@ class TestIntelDisassembler(unittest.TestCase):
         previous_mnemonic="call",
         padding_fills_line=True,
     ):
-        # lays out: call rel32 @ call_addr; effective-NOP padding ("66 90" x5,
+        # lays out: call rel32 @ call_addr; effective-NOP padding ("mov eax, eax" or "66 90" x5,
         # then a 1-byte "nop") up to the next 16-byte boundary (align_addr); tail_bytes
         # at align_addr. The padding must use a real-mnemonic effective NOP (not
         # int3/hlt) -- an int3 first byte would instead match analyzeInstruction()'s
@@ -1334,9 +1334,10 @@ class TestIntelDisassembler(unittest.TestCase):
         pad_len = align_addr - pad_start
         rel_pad = pad_start - base_addr
         if previous_mnemonic == "call":
-            # `66 90` rather than `mov eax, eax`: on x64 the latter zero-extends the return value,
-            # which compilers emit after a call as real code
-            padding = b"\x66\x90" * ((pad_len - 1) // 2) + b"\x90" * (pad_len - 2 * ((pad_len - 1) // 2))
+            # `mov eax, eax` is MSVC's 32-bit filler, but on x64 it zero-extends the return value,
+            # which compilers emit after a call as real code: that bitness pads with `66 90`
+            filler = b"\x8b\xc0" if bitness == 32 else b"\x66\x90"
+            padding = filler * ((pad_len - 1) // 2) + b"\x90" * (pad_len - 2 * ((pad_len - 1) // 2))
         elif padding_fills_line:
             # a real GAP_SEQUENCES run: only these reach the cut when no call precedes it
             padding = b"\x90" * pad_len
@@ -1368,7 +1369,7 @@ class TestIntelDisassembler(unittest.TestCase):
         )
         state = FunctionAnalysisState(call_addr, SimpleNamespace())
         previous_instruction = (call_addr, 5, previous_mnemonic, "0x407000")
-        current_instruction = (pad_start, 2, "nop", "") if previous_mnemonic == "call" else (pad_start, 1, "nop", "")
+        current_instruction = next(capstone.disasm_lite(binary[rel_pad : rel_pad + 15], pad_start))
 
         backend = X86Backend()
         result = backend.analyzeInstruction(
@@ -1400,6 +1401,15 @@ class TestIntelDisassembler(unittest.TestCase):
         result, state, fc_manager, align_addr = self._analyzeCallAlignmentCut(tail)
         self.assertTrue(result)
         self.assertTrue(state.is_sanely_ending)
+        self.assertTrue(state.is_block_ending_instruction)
+        self.assertEqual(fc_manager.added_candidates, [align_addr])
+
+    def test_pe32_mov_eax_eax_padding_after_a_call_still_cuts(self):
+        # MSVC pads 32-bit code with `mov eax, eax`; ahead of a `push ebp; mov ebp, esp` seed
+        # that filler is still a cut point
+        tail = b"\x55\x8b\xec\x90\x90\x90"
+        result, state, fc_manager, align_addr = self._analyzeCallAlignmentCut(tail, bitness=32)
+        self.assertTrue(result)
         self.assertTrue(state.is_block_ending_instruction)
         self.assertEqual(fc_manager.added_candidates, [align_addr])
 

@@ -249,8 +249,11 @@ def decodeEhFrameFdeRanges(data, section_va, pointer_size=8, max_records=MAX_REC
     return ranges
 
 
-#: call frame instructions that end the first row of an FDE's table: every advance_loc form
-_CFA_ADVANCE_OPCODES = frozenset((0x02, 0x03, 0x04))
+#: call frame instructions that restate a frame built before the range starts: the CFA rules
+#: (def_cfa*) and register rules (offset*, undefined, register, expression, val_*);
+#: DW_CFA_offset itself is the 0x80 high-bits form. `undefined rip` opens glibc's clone child
+#: path, an FDE of its own inside `__clone`; `_start` opens with it too but is the entry point.
+_CFA_RESTATE_OPCODES = frozenset((0x05, 0x07, 0x09, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16))
 #: DW_CFA_nop, the only instruction that leaves the row as the CIE set it up
 _CFA_NOP = 0x00
 
@@ -259,9 +262,8 @@ def decodeEhFrameFragmentStarts(data, section_va, pointer_size=8, max_records=MA
     """The FDE starts whose first row is not a function's entry state.
 
     At a function's entry the CIE's initial instructions describe the frame completely, so an
-    FDE for a whole function opens with an advance_loc (or nothing at all) before its first
-    frame change. gcc gives each block it moves out of line (a `.cold` part) an FDE of its own,
-    and that one has to open by restating the frame its parent had built by then - a CFA
+    FDE for a whole function changes no CFA or register rule before its first advance (set_loc
+    and the like say nothing about a frame built earlier). gcc gives each block it moves out of line (a `.cold` part) an FDE of its own, and that one has to open by restating the frame its parent had built by then - a CFA
     offset, saved registers - before any advance. Those starts are pieces of another routine.
     """
     starts = set()
@@ -283,9 +285,8 @@ def decodeEhFrameFragmentStarts(data, section_va, pointer_size=8, max_records=MA
         if pos >= record_end:
             continue
         opcode = data[pos]
-        if opcode & 0xC0 == 0x40 or opcode in _CFA_ADVANCE_OPCODES:
-            continue
-        starts.add(initial_location)
+        if opcode & 0xC0 == 0x80 or opcode in _CFA_RESTATE_OPCODES:
+            starts.add(initial_location)
     return starts
 
 

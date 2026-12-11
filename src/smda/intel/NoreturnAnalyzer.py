@@ -75,8 +75,9 @@ class NoreturnAnalyzer:
         self._cuts = 0
         # call target -> what a PE import thunk there means for the caller (False: no thunk)
         self.thunk_verdicts = {}
-        # per question: target -> (depth, verdict) for walks a cut left undecided
+        # target -> (depth, noreturn verdicts found by then) of a walk a cut left undecided
         self._open = {}
+        self._noreturn_found = 0
 
     def isSettledReturning(self, target):
         """Whether `target` already has a verdict other than noreturn."""
@@ -84,11 +85,7 @@ class NoreturnAnalyzer:
         return verdict is not True
 
     def isNoreturn(self, target):
-        self._open = {}
-        try:
-            return self._verdict(target, 0, set()) is True
-        finally:
-            self._open = {}
+        return self._verdict(target, 0, set()) is True
 
     def _verdict(self, target, depth, in_progress):
         if target in self._verdicts:
@@ -96,25 +93,31 @@ class NoreturnAnalyzer:
         if depth > MAX_CALL_DEPTH or target in in_progress:
             self._cuts += 1
             return None
-        # an answer left open by a cut is not kept across questions, but within one question a
-        # callee reached again no deeper than before gets the same walk: without this, call
-        # graphs that fan out and stay undecided (Zig's ReleaseSafe std) take exponential time
-        reused = self._open.get(target)
-        if reused is not None and reused[0] <= depth:
-            self._cuts += 1
-            return reused[1]
         if self._analyzedWithReturn(target):
             # the analysis already reached a return there, which the walk would find as well
             self._verdicts[target] = False
             return False
+        # A walk a cut left open is walked again only from shallower, or once a noreturn verdict
+        # was found since: only that can close an open path (one found returning still leaves
+        # the caller returning). Otherwise mutually recursive code with something undecided in
+        # it is walked again along every path, which is exponential in the call depth (Zig's
+        # ReleaseSafe std, mutually recursive malware).
+        reused = self._open.get(target)
+        if reused is not None and reused[0] <= depth and reused[1] == self._noreturn_found:
+            self._cuts += 1
+            return None
+        if self._d._analysisTimeoutTripped():
+            self._cuts += 1
+            return None
         cuts = self._cuts
         in_progress.add(target)
         verdict = self._walk(target, depth, in_progress)
         in_progress.discard(target)
         if verdict is not None or cuts == self._cuts:
             self._verdicts[target] = verdict
+            self._noreturn_found += verdict is True
         else:
-            self._open[target] = (depth, verdict)
+            self._open[target] = (depth, self._noreturn_found)
         return verdict
 
     def _analyzedWithReturn(self, target):
