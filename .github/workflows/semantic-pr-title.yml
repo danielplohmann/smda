@@ -1,10 +1,8 @@
 name: Semantic PR Title
 
-# pull_request_target is required to read the title of a PR from a fork, and is safe
-# here specifically because this workflow never checks out or executes PR content -
-# it runs one pinned action against the PR metadata with a read-only token.
+# The title comes from the event payload, so no token, checkout or third-party action is needed.
 on:
-  pull_request_target: # zizmor: ignore[dangerous-triggers]
+  pull_request:
     types:
       - opened
       - reopened
@@ -14,8 +12,7 @@ on:
       - master
       - main
 
-permissions:
-  pull-requests: read
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
@@ -30,39 +27,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check Conventional Commit format
-        uses: amannn/action-semantic-pull-request@2252a14e810aa9b85c2d560bd7070c802206ecf6 # v6.1.2
+      - name: Check Conventional Commits format
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          types: |
-            fix
-            feat
-            perf
-            refactor
-            test
-            docs
-            ci
-            build
-            chore
-            revert
-          scopes: |
-            core
-            intel
-            aarch64
-            arm
-            dalvik
-            cil
-            common
-            utility
-            loaders
-            labels
-            report
-            ida
-            binja
-            cli
-            profiling
-            tests
-            ci
-            build
-            docs
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          types='fix|feat|perf|refactor|test|docs|ci|build|chore|revert'
+          scopes='core|intel|aarch64|arm|dalvik|cil|common|utility|loaders|labels|report|ida|binja|cli|profiling|tests|ci|build|docs'
+          re="^($types)(\(($scopes)\))?!?: [^ ]"
+          if [[ ! "$TITLE" =~ $re ]]; then
+            echo "::error::PR title does not follow https://www.conventionalcommits.org: <type>[(<scope>)][!]: <description>"
+            echo "Types: ${types//|/, }"
+            echo "Scopes: ${scopes//|/, }"
+            exit 1
+          fi
