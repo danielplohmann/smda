@@ -11,6 +11,7 @@ instruction encodings.
 """
 
 import bisect
+import itertools
 import logging
 import struct
 
@@ -98,6 +99,7 @@ class FunctionCandidateManager:
         self._eh_frame_fragment_starts = None
         self._declared_routine_starts = None
         self._eh_frame_fde_starts = []
+        self._eh_frame_fde_reach = []
         self._declared_landing_pads = None
         self._plt_ranges = None
 
@@ -109,6 +111,7 @@ class FunctionCandidateManager:
         self._eh_frame_fragment_starts = None
         self._declared_routine_starts = None
         self._eh_frame_fde_starts = []
+        self._eh_frame_fde_reach = []
         self._declared_landing_pads = None
         self._plt_ranges = None
         self._code_area_index = None
@@ -799,6 +802,7 @@ class FunctionCandidateManager:
                 )
         self._eh_frame_fde_ranges = ranges
         self._eh_frame_fde_starts = [start for start, _ in ranges]
+        self._eh_frame_fde_reach = list(itertools.accumulate((end for _, end in ranges), max))
         return ranges
 
     def declaredLandingPads(self):
@@ -996,9 +1000,8 @@ class FunctionCandidateManager:
             start, end = ranges[index]
             if start < addr < end:
                 return start, end
-            # Ranges are sorted by start and a preceding one can still cover `addr` only while
-            # its own end does; once one ends at or before it, no earlier one reaches further.
-            if end <= addr and index and ranges[index - 1][1] <= addr:
+            # Ranges are sorted by start: once none up to here reaches past `addr`, none earlier does.
+            if self._eh_frame_fde_reach[index] <= addr:
                 break
             index -= 1
         return None

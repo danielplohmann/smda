@@ -75,10 +75,9 @@ class NoreturnAnalyzer:
         self._cuts = 0
         # call target -> what a PE import thunk there means for the caller (False: no thunk)
         self.thunk_verdicts = {}
-        # target -> shallowest depth the depth limit left it undecided at: a walk from no
-        # deeper gets the same answer, so each target is walked at most once per depth and question
+        # target -> (depth, noreturn verdicts found by then) of a walk a cut left undecided
         self._open = {}
-        self._cycle_cuts = 0
+        self._noreturn_found = 0
 
     def isSettledReturning(self, target):
         """Whether `target` already has a verdict other than noreturn."""
@@ -86,8 +85,6 @@ class NoreturnAnalyzer:
         return verdict is not True
 
     def isNoreturn(self, target):
-        # what was left open depends on the verdicts known then, so it is kept for one question
-        self._open.clear()
         return self._verdict(target, 0, set()) is True
 
     def _verdict(self, target, depth, in_progress):
@@ -95,25 +92,31 @@ class NoreturnAnalyzer:
             return self._verdicts[target]
         if depth > MAX_CALL_DEPTH or target in in_progress:
             self._cuts += 1
-            self._cycle_cuts += target in in_progress
             return None
         if self._analyzedWithReturn(target):
             # the analysis already reached a return there, which the walk would find as well
             self._verdicts[target] = False
             return False
-        if self._open.get(target, MAX_CALL_DEPTH + 1) <= depth:
+        # A walk a cut left open is walked again only from shallower, or once a noreturn verdict
+        # was found since: only that can close an open path (one found returning still leaves
+        # the caller returning). Otherwise mutually recursive code with something undecided in
+        # it is walked again along every path, which is exponential in the call depth.
+        reused = self._open.get(target)
+        if reused is not None and reused[0] <= depth and reused[1] == self._noreturn_found:
             self._cuts += 1
             return None
-        cuts, cycle_cuts = self._cuts, self._cycle_cuts
+        if self._d._analysisTimeoutTripped():
+            self._cuts += 1
+            return None
+        cuts = self._cuts
         in_progress.add(target)
         verdict = self._walk(target, depth, in_progress)
         in_progress.discard(target)
         if verdict is not None or cuts == self._cuts:
             self._verdicts[target] = verdict
-        elif cycle_cuts == self._cycle_cuts:
-            # only the depth limit left it open, so a walk from no deeper ends the same way; a
-            # cycle depends on which walk is in progress and is not kept
-            self._open[target] = depth
+            self._noreturn_found += verdict is True
+        else:
+            self._open[target] = (depth, self._noreturn_found)
         return verdict
 
     def _analyzedWithReturn(self, target):
