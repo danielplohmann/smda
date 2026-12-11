@@ -867,7 +867,7 @@ class RegisterBaseTableTest(unittest.TestCase):
         entries are functions of their own rather than cases."""
         window = [self.LEA, (0x1007, 4, "mov", "rax, qword ptr [rsi + rax*8]")]
 
-        self.assertEqual(self._analyzer().getJumpTargets((0x100B, 2, "jmp", "rax"), self._state(window)), [])
+        self.assertEqual(self._analyzer()._textJumpTargets((0x100B, 2, "jmp", "rax"), self._state(window)), [])
 
     def test_a_branch_register_written_by_something_else_resolves_nothing(self):
         """Whatever last wrote the branch register decides the dispatch, and a `pop` is not a
@@ -878,12 +878,12 @@ class RegisterBaseTableTest(unittest.TestCase):
             (0x100B, 1, "pop", "rax"),
         ]
 
-        self.assertEqual(self._analyzer().getJumpTargets((0x100C, 2, "jmp", "rax"), self._state(window)), [])
+        self.assertEqual(self._analyzer()._textJumpTargets((0x100C, 2, "jmp", "rax"), self._state(window)), [])
 
     def test_a_base_that_no_lea_produced_resolves_nothing(self):
         window = [(0x1000, 3, "mov", "rsi, rdx"), (0x1007, 4, "mov", "rax, qword ptr [rsi + rax*8]")]
 
-        self.assertEqual(self._analyzer().getJumpTargets((0x100B, 2, "jmp", "rax"), self._state(window)), [])
+        self.assertEqual(self._analyzer()._textJumpTargets((0x100B, 2, "jmp", "rax"), self._state(window)), [])
 
     def test_a_dispatch_through_a_stack_slot_is_not_a_table(self):
         """An 8-byte load off a plain base is an ordinary memory read, and resolving the image
@@ -891,7 +891,7 @@ class RegisterBaseTableTest(unittest.TestCase):
         indirect tail call."""
         window = [self.LEA, (0x1007, 4, "mov", "rax, qword ptr [rbp - 0x10]")]
 
-        self.assertEqual(self._analyzer().getJumpTargets((0x100B, 2, "jmp", "rax"), self._state(window)), [])
+        self.assertEqual(self._analyzer()._textJumpTargets((0x100B, 2, "jmp", "rax"), self._state(window)), [])
 
 
 class CodePointerEntryTest(unittest.TestCase):
@@ -1187,7 +1187,7 @@ class SharedObjectAbsoluteTableTest(unittest.TestCase):
     def test_a_shared_object_yields_no_absolute_table(self):
         analyzer = self._analyzer(position_independent=True)
 
-        targets = analyzer.getJumpTargets((0x1007, 3, "jmp", "qword ptr [rsi + rax*8]"), self._state(self.WINDOW))
+        targets = analyzer._textJumpTargets((0x1007, 3, "jmp", "qword ptr [rsi + rax*8]"), self._state(self.WINDOW))
 
         self.assertEqual(targets, [])
 
