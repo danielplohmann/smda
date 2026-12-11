@@ -234,6 +234,8 @@ class RecursiveDisassembler:
         landing pad: the scan did not guess such a start, the image declared it as somewhere an
         indirect branch may land, so reverting it for a candidate found inside its body would
         demote a declared entry in favour of an address carrying no such marker.
+        Nor does it hold for a gap function entered ahead of the candidate: it only branches
+        into the candidate's body, a second entry sharing its tail.
 
         Returns True if a gap function was reverted.
         """
@@ -247,6 +249,11 @@ class RecursiveDisassembler:
             # a start the image declares (a symbol, LC_FUNCTION_STARTS) is not a guess either
             return False
         if owner_fn not in self.disassembly.functions:
+            return False
+        if owner_fn < current_start_addr:
+            # entered ahead of the candidate, whose own entry it did not claim (or the candidate
+            # would not be analyzed): a separate entry that jumps into the candidate's body, a
+            # shared tail, not a guessed fall-through
             return False
         self._revertStoredFunction(owner_fn)
         self.fc_manager.updateAnalysisAborted(
@@ -278,6 +285,59 @@ class RecursiveDisassembler:
                 for addr_to in data_refs_from.get(instruction[0], ()):
                     owner_state.data_refs.add((instruction[0], addr_to))
         owner_state.revertAnalysis()
+
+    def _revertRefutedCallFunctions(self, candidates):
+        """Undo functions whose only evidence, e8 bytes, turned out to lie inside instructions of
+        code decoded after them. The candidate order can analyze such a start before the code
+        that refutes it, and the function then sits on bytes the gap pass would decode properly
+        (often in the middle of the real function's instructions)."""
+        code_refs_to = self.disassembly.code_refs_to
+        ins2fn = self.disassembly.ins2fn
+        for candidate in candidates:
+            function_addr = candidate.addr
+            if function_addr not in self.disassembly.functions or candidate.call_ref_sources:
+                continue
+            if candidate.is_gap_candidate:
+                # the gap pass opened it, and has moved past its bytes
+                continue
+            if not self.fc_manager.isRefutedCallCandidate(candidate):
+                continue
+            # a jump from another function names it as a branch target of that function, which
+            # then decodes it as its own block once analyzed again; a call keeps it
+            jumpers = set()
+            for source in code_refs_to.get(function_addr, ()):
+                owner = ins2fn.get(source, function_addr)
+                if owner == function_addr:
+                    continue
+                instruction = self.disassembly.instructions.get(source)
+                if instruction is None or not instruction[0].startswith("j"):
+                    jumpers = None
+                    break
+                jumpers.add(owner)
+            if jumpers is None or len(jumpers) > 1:
+                continue
+            # a function whose branches ran into this one's blocks stopped there; it gets them
+            # back once analyzed again
+            for block in self.disassembly.functions[function_addr]:
+                for instruction in block:
+                    for source in code_refs_to.get(instruction[0], ()):
+                        owner = ins2fn.get(source, function_addr)
+                        if (
+                            owner != function_addr
+                            and source in self.disassembly.instructions
+                            and self.disassembly.instructions[source][0].startswith("j")
+                        ):
+                            jumpers.add(owner)
+            self._revertStoredFunction(function_addr, with_refs=True)
+            self.tailcall_analyzer.discardFunction(function_addr)
+            self.fc_manager.updateAnalysisAborted(function_addr, "Reverted: its call evidence was refuted.")
+            for owner in sorted(jumpers):
+                if owner not in self.disassembly.functions:
+                    continue
+                self._revertStoredFunction(owner, with_refs=True)
+                self.tailcall_analyzer.discardFunction(owner)
+                owner_candidate = self.fc_manager.candidates.get(owner)
+                self.analyzeFunction(owner, as_gap=bool(owner_candidate and owner_candidate.is_gap_candidate))
 
     def _isLocalCallFunclet(self, addr, state, as_gap=False):
         """Whether the function at `addr`, which the code being analyzed runs into, is a block
@@ -502,6 +562,20 @@ class RecursiveDisassembler:
                     # all-zero decoded instruction is architecture-independent; a
                     # fixed-width constant would never match wider fixed-width ISAs.
                     if i_bytes and not i_bytes[0] and not any(i_bytes):
+                        if (
+                            previous_i is not None
+                            and previous_i[2] == "call"
+                            and previous_i[0] + previous_i[1] == i_address
+                            # a call into the zeros themselves is a dword of data decoded as code
+                            and not (previous_i[3].startswith("0x") and 0 <= int(previous_i[3], 16) - i_address < 16)
+                        ):
+                            # zeros right behind a call: the callee does not return, and the
+                            # bytes are what follows the function (Zig debug builds)
+                            state.removeCodeRef(previous_i[0], i_address)
+                            state.setBlockEndingInstruction(True)
+                            state.endBlock()
+                            state.setSanelyEnding(True)
+                            break
                         state.suspicious_ins_count += 1
                         LOGGER.debug(
                             "    analyzeFunction() found suspicious function @0x%08x",
@@ -643,7 +717,7 @@ class RecursiveDisassembler:
         # after the absorb); _restoreAbsorbedFunctions skips whatever is owned
         self._restoreAbsorbedFunctions(state.absorbed_functions)
         self.fc_manager.updateAnalysisFinished(start_addr)
-        self.fc_manager.updateCandidates(state)
+        self._revertRefutedCallFunctions(self.fc_manager.updateCandidates(state))
         return state
 
     def _deadCodeIslandEnd(self, addr):
@@ -663,6 +737,9 @@ class RecursiveDisassembler:
         teardown_end = self._frameTeardownEnd(addr)
         if teardown_end is not None:
             return teardown_end
+        if addr % 16 and self._isRetBehindJump(addr):
+            # Free Pascal keeps the `ret` of an assembler routine that ends in a jump
+            return addr + 1
         # the first decoded byte behind the island has to be the same function's again
         first_booked = getattr(ins2fn, "firstBooked", None)
         if first_booked is not None:
@@ -672,6 +749,16 @@ class RecursiveDisassembler:
             if offset in ins2fn:
                 return offset if ins2fn[offset] == owner else None
         return None
+
+    def _isRetBehindJump(self, addr):
+        """Whether `addr` holds a lone `ret` right behind an unconditional jump."""
+        if self._getDisasmWindowBuffer(addr, 1) != b"\xc3":
+            return False
+        instructions = self.disassembly.instructions
+        for start in range(addr - 1, max(addr - 16, -1), -1):
+            if start in instructions:
+                return start + instructions[start][1] == addr and instructions[start][0] == "jmp"
+        return False
 
     _FRAME_TEARDOWNS = frozenset(("leave", "mov esp, ebp", "mov rsp, rbp"))
     _TEARDOWN_STEPS = frozenset(("pop", "add", "leave", "mov"))

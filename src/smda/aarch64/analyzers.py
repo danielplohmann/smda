@@ -652,6 +652,16 @@ def _maskedIndexBound(detailed_insns, index_regs):
         ):
             # "mov w1, w1" only zero-extends the index (gcc -O0), the bound is further back
             continue
+        if (
+            mnemonic == "sub"
+            and len(ins.operands) == 3
+            and ins.operands[1].type == 1
+            and ins.reg_name(ins.operands[1].reg).lower() in index_regs
+            and ins.operands[2].type == 2
+        ):
+            # "and w8, w2, #0x1f; sub w8, w8, #1" (Zig) shifts the masked index, which still
+            # takes no more values than the mask allows (an add would move them past it)
+            continue
         if mnemonic == "ubfx" and len(ins.operands) == 4 and ins.operands[3].type == 2:
             # "ubfx x5, x5, #1, #7" extracts a 7-bit field: the index is below 1 << 7
             width = ins.operands[3].imm

@@ -110,21 +110,29 @@ class GapFunctionRevertTestSuite(unittest.TestCase):
     def test_a_landing_pad_gap_function_is_not_reverted(self):
         disassembler = self._disassembler(self._candidate(ENDBR64 + PROLOGUE + b"\x90" * 16))
 
-        self.assertFalse(disassembler._revertGapFunction(0x401010, 0x401020))
+        self.assertFalse(disassembler._revertGapFunction(0x401010, 0x400FF0))
         disassembler.backend.createAnalysisState.assert_not_called()
 
     def test_a_gap_function_without_a_pad_is_still_reverted(self):
         """Positive control: the exemption must be narrow, or it would disable the mechanism."""
         disassembler = self._disassembler(self._candidate(PROLOGUE + b"\x90" * 16))
 
-        self.assertTrue(disassembler._revertGapFunction(0x401010, 0x401020))
+        self.assertTrue(disassembler._revertGapFunction(0x401010, 0x400FF0))
         disassembler.backend.createAnalysisState.assert_called_once()
+
+    def test_a_gap_function_that_only_jumps_into_the_candidate_is_kept(self):
+        """An entry ahead of the candidate that never ran into it, only branched into its body,
+        is a second entry sharing the candidate's tail (ucrtbase's x87 helpers)."""
+        disassembler = self._disassembler(self._candidate(PROLOGUE + b"\x90" * 16))
+
+        self.assertFalse(disassembler._revertGapFunction(0x401010, 0x401008))
+        disassembler.backend.createAnalysisState.assert_not_called()
 
     def test_a_non_gap_candidate_is_never_reverted(self):
         candidate = _intelCandidate(PROLOGUE + b"\x90" * 16, base_addr=0x401000)
         disassembler = self._disassembler(candidate)
 
-        self.assertFalse(disassembler._revertGapFunction(0x401010, 0x401020))
+        self.assertFalse(disassembler._revertGapFunction(0x401010, 0x400FF0))
 
 
 class TailcallAbsorptionTestSuite(unittest.TestCase):

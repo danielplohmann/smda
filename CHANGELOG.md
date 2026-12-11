@@ -94,6 +94,27 @@ past roughly six lines it belongs in the PR the entry links.
   branch, 119,487 truth functions:* unexplained missed 1,340 to 0, extra 3,741 to 0, functions owning code outside
   their range 1,130 to 0, orphaned code 429 to 0. 26 Malpedia x64 PEs against their `.pdata`: recall 0.963 to
   0.9997, precision 0.956 to 0.986. *The corpus and the samples are not bundled; the mechanisms are in the PR.*
+- **(intel)** Boundaries on a wider corpus: MSVC-style x86 C++ EH funclets and frame handler stubs, unwind
+  actions that jump to a destructor, SEH scope tables in images that merge `.rdata` into `.text`, size-optimized
+  tail calls (zero-displacement jumps, constant getters behind a `ret`), gcc `.cold` parts that open on a nop
+  before a landing pad, unbounded absolute jump tables that run into the next routine's table, Zig's
+  unreachable switch prongs and debug-build panics, jumps into an incremental linking table, dead code behind a
+  noreturn call in the gap pass, and a refuted-call check that decoded one byte short of the call it looked
+  for. Also: Free Pascal's `ret` behind a jump and labels aligned
+  behind calls that return, XFG type hashes in front of MSVC x64 entries, MASM `lea` alignment fill, int3-led
+  i386 tail jumps, Linux exit syscalls on AArch64 with the next routine right behind, AArch64 frame-record
+  setup opening a candidate, Thumb `bkpt; b .` traps, clang -O0 spilled switch bounds, `jae` bounds, x64 switches
+  whose `movsxd` reads a different table than the last `lea`, RVA tables indexed through r8d-r15d, MSVC
+  `call; nop` closing a chained unwind range in front of a funclet, functions re-analyzed after a refuted call
+  candidate is reverted, gap functions kept when they only branch into a later candidate, and exception
+  tables that open with zeroed records. *Measured on 275 binaries (the 185 above plus clang-cl PE at
+  Od/O1/O2/GS/hotpatch, Zig, Swift, D, Fortran, Free Pascal, UPX-unpacked images and Windows system DLLs
+  against public symbols), 164,811 truth functions, `9af62e4` vs this branch:* unexplained missed 1,754 to
+  0, extra 3,902 to 0, overreach 1,133 to 0, no mismatch master does not also have. 30 Malpedia x64 PEs
+  against `.pdata`: 53 to 0, 71 to 0, 36 to 0. Explained means a classifier rule with the evidence for it
+  (multi-entry hand-written CRT code, cold blocks no symbol covers, records that split one function).
+- **(core)** A PE section name that is not valid UTF-8 no longer aborts the analysis: lief returns it as bytes,
+  which the `.eh_frame` lookup compared against a `str` prefix.
 - **(core)** Review follow-up on malware and broken input: traps (`int3`, `hlt`, port I/O) leave a callee's
   return undecided instead of proving it never returns; a `call [slot]` is only followed through read-only memory;
   Delphi strings, GUIDs and VMT data no longer pass as entries or hide the prologue behind them; switch bounds tied
