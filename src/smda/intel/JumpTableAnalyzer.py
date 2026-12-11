@@ -1309,7 +1309,34 @@ class JumpTableAnalyzer:
             return targets
         return [target for target in targets if target != last]
 
+    def _sliceTargets(self, jump_instruction, state, pending):
+        """The last resort: evaluate the dispatch from capstone's operands (SliceEvaluator)."""
+        evaluator = getattr(self, "_slice_evaluator", None)
+        if evaluator is None:
+            from smda.intel.SliceEvaluator import SliceEvaluator
+
+            evaluator = self._slice_evaluator = SliceEvaluator(self.disassembler, self.disassembly.binary_info.bitness)
+        targets, reads = evaluator.resolve(jump_instruction, state, self._isCodePointer)
+        candidates = self.disassembler.fc_manager.candidates
+        for target in targets:
+            candidate = candidates.get(target)
+            # a table into other functions' entries is a tail-call table, not a switch
+            if candidate is not None and (candidate.is_symbol or candidate.call_ref_sources):
+                return []
+        for address, size in reads:
+            pending.addDataRef(jump_instruction[0], address, size=size, is_table=True)
+        return targets
+
     def getJumpTargets(self, jump_instruction, state):
+        table_offsets = self._textJumpTargets(jump_instruction, state)
+        if not table_offsets:
+            pending = _DeferredDataRefs()
+            table_offsets = self._sliceTargets(jump_instruction, state, pending)
+            if table_offsets:
+                pending.commit(state)
+        return table_offsets
+
+    def _textJumpTargets(self, jump_instruction, state):
         (
             jump_instruction_address,
             jump_instruction_size,
