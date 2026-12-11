@@ -7,6 +7,7 @@ block sits under a single FDE, and an FDE that begins in the alignment padding a
 function.
 """
 
+import itertools
 import logging
 import os
 import tempfile
@@ -220,6 +221,7 @@ def declaredOwnerOf(
     manager.disassembly = _RecoveredDisassembly(dict.fromkeys(functions), dict(borders))
     manager._eh_frame_fde_ranges = list(ranges)
     manager._eh_frame_fde_starts = [start for start, _ in ranges]
+    manager._eh_frame_fde_reach = list(itertools.accumulate((end for _, end in ranges), max))
     manager._plt_ranges = list(plt)
     manager._pdata_ranges = list(pdata)
     manager._pdata_range_starts = None
