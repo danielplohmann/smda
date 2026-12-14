@@ -73,6 +73,11 @@ past roughly six lines it belongs in the PR the entry links.
 ### Added
 
 ### Changed
+- **(common)** CIL and Dalvik share one per-function analysis state. Both kept near-identical copies of the
+  code-ref bookkeeping, function booking and block reconstruction; they now subclass
+  `BytecodeFunctionAnalysisState` and keep only what differs. Internal helpers with no caller are gone too
+  (-234 lines in `src/smda/` overall). *Measured on the bundled test binaries:* reports bit-identical on all 38 that analyse.
+  *Measured under callgrind on the gate fixtures:* -0.4% in total, blockblast +0.3%, njrat -0.2%.
 - **(core)** The new checks cost analysis time. A call into a local function now walks the callee to decide
   whether it returns, unless the code after the call uses the result; unwind-record checks run per branch where an
   image has records; ARM reads literal pools and IT blocks around candidate entries. The analysis takes over the
