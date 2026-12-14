@@ -288,6 +288,7 @@ class TestChangedAddressLabels(unittest.TestCase):
     BASE = {
         "absorbed_by": None,
         "inrefs": 0,
+        "instructions": 5,
         "ends_in_return": False,
         "misaligned_overlap": 0,
         "starts_like_a_function": False,
@@ -301,6 +302,11 @@ class TestChangedAddressLabels(unittest.TestCase):
 
     def test_a_whole_routine_reads_as_a_loss(self):
         self.assertEqual(self._label(ends_in_return=True), "likely_loss")
+
+    def test_a_lone_unreferenced_return_is_dead_code(self):
+        """Delphi leaves a `ret` behind an unconditional `jmp`; dropping it is no loss."""
+        self.assertEqual(self._label(ends_in_return=True, instructions=1), "likely_false_positive")
+        self.assertEqual(self._label(ends_in_return=True, instructions=1, inrefs=1), "likely_loss")
 
     def test_a_referenced_address_reads_as_a_loss_however_its_body_ends(self):
         """A function ending in a tail-call `jmp`, inside a region the other side decodes

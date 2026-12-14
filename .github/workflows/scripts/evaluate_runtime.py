@@ -362,8 +362,9 @@ def label_changed_address(signals, dropped):
        this is the rule that catches a real function whose body ends in a tail-call `jmp` rather
        than a `ret`;
     3. its body reads like a whole routine - it ends in the near return a compiled routine
-       returns to its caller with, and the other side does not decode different instructions
-       inside its extent;
+       returns to its caller with, has more than that return, and the other side does not
+       decode different instructions inside its extent (a lone unreferenced `ret` is the dead
+       code compilers leave behind an unconditional `jmp`);
     4. it opens the way a compiler opens a function, which is the one reading that survives a
        body the other side decodes at different offsets - an entry reached only indirectly can
        have no inbound reference and can end in a tail-call, but it still starts like an entry;
@@ -373,7 +374,7 @@ def label_changed_address(signals, dropped):
         return "absorbed" if dropped else "split_out"
     if signals["inrefs"] > 0:
         return "likely_loss" if dropped else "likely_recovery"
-    if signals["ends_in_return"] and signals["misaligned_overlap"] == 0:
+    if signals["ends_in_return"] and signals["instructions"] > 1 and signals["misaligned_overlap"] == 0:
         return "likely_loss" if dropped else "likely_recovery"
     if signals["starts_like_a_function"]:
         return "likely_loss" if dropped else "likely_recovery"
