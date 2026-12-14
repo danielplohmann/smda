@@ -1291,6 +1291,19 @@ class JumpTableAnalyzer:
         # a call names an entry; so does a pointer to an aligned start (case labels are not aligned)
         return bool(candidate.call_ref_sources) or (candidate.is_initial_candidate and address % 16 == 0)
 
+    def _fillsToAlignment(self, address):
+        """Whether nothing but int3 and nops runs from `address` to the next 16-byte boundary:
+        fill in front of a function, not a case that opens on a nop or a `__debugbreak`."""
+        window = bytes(self.disassembly.getBytes(address, 16) or b"")
+        end = address
+        for _, size, mnemonic, _ in self.disassembler.capstone.disasm_lite(window, address):
+            if mnemonic not in ("nop", "int3"):
+                return False
+            end += size
+            if end % 16 == 0:
+                return True
+        return False
+
     def _withoutUnreachableDefault(self, targets, jump_instruction_address):
         """Drop the entry LLVM gives an `unreachable` default: its empty block sits at the
         very end of the function, so the entry names what follows it, behind every real case:
@@ -1303,7 +1316,7 @@ class JumpTableAnalyzer:
             return targets
         head = self.disassembly.getBytes(last, 4) or b""
         if not (
-            head.startswith(self._FILL_OPENERS)
+            (head.startswith(self._FILL_OPENERS) and self._fillsToAlignment(last))
             or (head.startswith(self._FRAME_PROLOGUES) and self._isCalledCandidate(last))
         ):
             return targets

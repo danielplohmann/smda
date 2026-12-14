@@ -1743,15 +1743,33 @@ class X86Backend(ArchBackend):
                 return blocks
         return ()
 
+    @staticmethod
+    def _calledElsewhere(d, start_addr, address):
+        """Whether a call from outside the function at `start_addr` names `address`. The runtime
+        reaches a funclet or a scope table block through its table; at most the function itself,
+        which lies in front of them, calls one (an SEH `__finally`)."""
+        candidate = d.fc_manager.candidates.get(address)
+        return candidate is not None and any(
+            not start_addr <= source < address for source in candidate.call_ref_sources
+        )
+
     def _queueScopeTableBlocks(self, d, state, table):
         for block in self._scopeTableBlocks(d, state.start_addr, table):
+            if self._calledElsewhere(d, state.start_addr, block):
+                continue
             # like a C++ funclet, a filter or handler behind a noreturn call may have been
             # analysed as a function of its own before this one
             d.absorbFunction(block, state)
             state.addUnreferencedBlock(block)
 
     def _queueCxxFunclets(self, d, state, handler):
+        # every push of an address in range asks; one function answers each handler once
+        seen = state.__dict__.setdefault("cxx_eh_handlers_seen", set())
+        if handler in seen:
+            return
+        seen.add(handler)
         blocks, frame_handler = self._cxxFrameHandlerBlocks(d, state.start_addr, handler)
+        blocks = [block for block in blocks if not self._calledElsewhere(d, state.start_addr, block)]
         if frame_handler is not None and d.disassembly.isAddrWithinMemoryImage(frame_handler):
             d.fc_manager.addCandidate(frame_handler)
         if blocks:
@@ -1820,9 +1838,12 @@ class X86Backend(ArchBackend):
         tries = d.disassembly.getBytes(try_map, 20 * n_try) if n_try else b""
         if n_try and (not tries or len(tries) != 20 * n_try):
             return None
+        budget = _CXX_EH_MAX_ENTRIES
         for index in range(n_try):
             n_catches, handlers = struct.unpack_from("<II", tries, 20 * index + 12)
-            if n_catches > _CXX_EH_MAX_ENTRIES:
+            # a real FuncInfo lists a handful of catches; bound the reads over all try blocks
+            budget -= n_catches
+            if budget < 0:
                 return None
             entries = d.disassembly.getBytes(handlers, 16 * n_catches) if n_catches else b""
             if n_catches and (not entries or len(entries) != 16 * n_catches):

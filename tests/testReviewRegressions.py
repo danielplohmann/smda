@@ -472,3 +472,61 @@ def test_only_a_restated_frame_marks_an_fde_as_a_fragment():
         body = struct.pack("<QQ", start, 0x10) + rules
         stream += _record(len(stream) + 4, body)
     assert decodeEhFrameFragmentStarts(stream, 0) == {0x2000, 0x4000, 0x5000}
+
+
+def _address(offset):
+    return struct.pack("<I", BASE + offset)
+
+
+def _jmp(source, target):
+    return bytes.fromhex("e9") + struct.pack("<i", target - (source + 5))
+
+
+def _cxx_eh_image(n_try=0, n_catches=0, pushes=1):
+    """0x1000 pushes a handler stub `mov eax, FuncInfo; jmp`; the FuncInfo's unwind map names
+    0x1100, a function 0x2000 calls."""
+    unwind_map = struct.pack("<iI", -1, BASE + 0x1100)
+    try_map = struct.pack("<5I", 0, 0, 0, n_catches, BASE + 0x10000) * n_try
+    return {
+        0x1000: bytes.fromhex("558bec") + (bytes.fromhex("68") + _address(0x1040)) * pushes + bytes.fromhex("33c05dc3"),
+        0x1040: bytes.fromhex("b8") + _address(0x2400) + _jmp(0x1045, 0x1F00),
+        0x1100: bytes.fromhex("558bec8b450883c0055dc3"),
+        0x1F00: bytes.fromhex("c3"),
+        0x2000: bytes.fromhex("558bec") + _call(0x2003, 0x1000) + _call(0x2008, 0x1100) + bytes.fromhex("5dc3"),
+        0x2400: struct.pack("<5I", 0x19930522, 1, BASE + 0x2420, n_try, BASE + 0x8000),
+        0x2420: unwind_map,
+        0x8000: try_map,
+        0x10000: struct.pack("<4I", 0, 0, 0, BASE + 0x1100) * n_catches,
+    }
+
+
+def test_a_cxx_unwind_action_another_function_calls_stays_a_function():
+    functions = _functions(_cxx_eh_image(), size=0x14000)
+
+    assert 0x1100 in functions
+    assert 0x1100 not in functions[0x1000]
+
+
+def test_a_cxx_eh_table_with_huge_counts_is_bounded():
+    start = time.process_time()
+    _functions(_cxx_eh_image(n_try=1024, n_catches=1024, pushes=32), size=0x14000)
+
+    assert time.process_time() - start < 5
+
+
+def test_a_last_case_that_opens_on_a_nop_is_a_case():
+    """Only fill up to an aligned entry marks the unreachable default LLVM leaves; a case can
+    open on a nop."""
+    dispatch = bytes.fromhex("558bec8b450883f8027707ff2485") + _address(0x1800) + bytes.fromhex("33c05dc3")
+    pieces = {
+        0x1000: dispatch,
+        0x1020: bytes.fromhex("b8010000005dc3"),
+        0x1028: bytes.fromhex("b8020000005dc3"),
+        0x1030: bytes.fromhex("90b8030000005dc3"),
+        0x1800: _address(0x1020) + _address(0x1028) + _address(0x1030),
+        0x2000: bytes.fromhex("558bec") + _call(0x2003, 0x1000) + bytes.fromhex("5dc3"),
+    }
+    functions = _functions(pieces)
+
+    assert 0x1031 not in functions and 0x1030 not in functions
+    assert 0x1031 in functions[0x1000]
