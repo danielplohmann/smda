@@ -10,7 +10,7 @@ or a target that is not code, and it resolves nothing.
 Expressions are small tuples:
     ("c", value)                     a constant
     ("r", register)                  a register's value at the current point of the walk
-    ("m", base, displacement)        a stack slot's value (a spilled local)
+    ("m", base, displacement, size)  a stack slot's value (a spilled local)
     ("i",)                           the switch index, as the bound check saw it
     ("add", a, b), ("mul", a, k)     arithmetic
     ("and", a, mask)                 a zero extension
@@ -21,7 +21,7 @@ import logging
 from bisect import bisect_left
 from operator import itemgetter
 
-from capstone import CS_AC_WRITE, CS_ARCH_X86, CS_MODE_32, CS_MODE_64, Cs
+from capstone import CS_ARCH_X86, CS_MODE_32, CS_MODE_64, Cs
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_INVALID, X86_REG_RIP
 
 from smda.intel.definitions import canonicalRegister
@@ -32,11 +32,35 @@ _MAX_ENTRIES = 4096
 _WINDOW = 40
 _FAR_WINDOW = 160
 # exits a bound check takes for an index past the last case, and the bound each one gives
-_BOUND_EXITS = {"ja": 1, "jnbe": 1, "jae": 0, "jnb": 0, "jg": 1, "jge": 0}
+# (unsigned only: a signed bound lets a negative index through)
+_BOUND_EXITS = {"ja": 1, "jnbe": 1, "jae": 0, "jnb": 0}
 # the same, for a path that reaches the dispatch through the taken side of the check
-_BOUND_STAYS = {"jbe": 1, "jna": 1, "jb": 0, "jnae": 0, "jle": 1, "jl": 0}
-# registers a call may leave changed
+_BOUND_STAYS = {"jbe": 1, "jna": 1, "jb": 0, "jnae": 0}
+# registers a call may leave changed: cdecl/stdcall and Win64; SysV x64 adds rsi and rdi
 _CALL_CLOBBERED = frozenset(("rax", "rcx", "rdx", "r8", "r9", "r10", "r11"))
+_SYSV_CALL_CLOBBERED = _CALL_CLOBBERED | {"rsi", "rdi"}
+# instructions that change registers capstone does not list as written
+_IMPLICIT_WRITERS = frozenset(
+    (
+        "int",
+        "into",
+        "syscall",
+        "sysenter",
+        "cmpxchg",
+        "cmpxchg8b",
+        "cmpxchg16b",
+        "cpuid",
+        "rdtsc",
+        "rdtscp",
+        "rdmsr",
+        "xgetbv",
+        "xlatb",
+        "aam",
+        "aad",
+    )
+)
+# instructions whose memory operand comes first but is only read
+_FIRST_OPERAND_READ = frozenset(("cmp", "test", "push", "bt"))
 _HIGH_BYTES = frozenset(("ah", "bh", "ch", "dh"))
 _FRAME = frozenset(("rbp", "rsp"))
 
@@ -77,6 +101,8 @@ class SliceEvaluator:
         self._mask = (1 << bitness) - 1
         self._capstone = Cs(CS_ARCH_X86, CS_MODE_64 if bitness == 64 else CS_MODE_32)
         self._capstone.detail = True
+        sysv = bitness == 64 and self._disassembly.binary_info._getLiefType() != "PE"
+        self._clobbered = _SYSV_CALL_CLOBBERED if sysv else _CALL_CLOBBERED
 
     def _decode(self, address, size):
         raw = self._disassembler._getDisasmWindowBuffer(address, size)
@@ -117,12 +143,12 @@ class SliceEvaluator:
         raise _Unresolvable("operand")
 
     def _slot(self, insn, operand):
-        """("m", base, displacement) for a frame slot (a spilled local), else None."""
+        """("m", base, displacement, size) for a frame slot (a spilled local), else None."""
         mem = operand.mem
         if mem.index != X86_REG_INVALID or mem.base == X86_REG_INVALID or mem.base == X86_REG_RIP:
             return None
         base = self._family(insn, mem.base)
-        return ("m", base, mem.disp) if base in _FRAME else None
+        return ("m", base, mem.disp, operand.size) if base in _FRAME else None
 
     def _load(self, insn, operand, size, signed):
         slot = self._slot(insn, operand)
@@ -135,27 +161,51 @@ class SliceEvaluator:
 
     def _frameWrites(self, insn, expr, written_families):
         """`expr` past a write to the frame: a whole-slot `mov` gives the slot its value, any other
-        write to a live slot, or a move of the stack pointer under one, is not followed."""
+        write to a live slot, or a move of the register it is based on, is not followed."""
         slots = _leaves(expr, "m", set())
         if not slots:
             return expr
+        if insn.mnemonic == "enter":
+            written_families = written_families | _FRAME
         if "rsp" in written_families and any(slot[1] == "rsp" for slot in slots):
             raise _Unresolvable("stack pointer moves")
+        if "rbp" in written_families and any(slot[1] == "rbp" for slot in slots):
+            if insn.mnemonic != "mov" or insn.op_str not in ("ebp, esp", "rbp, rsp"):
+                # without a frame pointer ebp is an ordinary register: past a write to it, an
+                # ebp slot names other memory
+                raise _Unresolvable("frame pointer moves")
+            # past the frame setup an ebp slot is the caller's: nothing written here sets it
+            for slot in slots:
+                if slot[1] == "rbp":
+                    expr = _substitute(expr, slot, ("m", "caller") + slot[2:])
+            return expr
         operands = insn.operands
+        if insn.mnemonic == "lea":
+            # the address of a live slot, put in a register something later stores through
+            taken = self._slot(insn, operands[1])
+            if (
+                taken is not None
+                and self._family(insn, operands[0].reg) in self._stored_through
+                and any(live[1] == taken[1] and 0 <= live[2] - taken[2] < 0x40 for live in slots)
+            ):
+                raise _Unresolvable("store through a slot's address")
+            return expr
         if not operands or operands[0].type != X86_OP_MEM:
             return expr
         destination = operands[0]
-        if not destination.access & CS_AC_WRITE:
+        # capstone reports many stores as reads (movq, movups, fstp, cmpxchg ...)
+        if insn.mnemonic in _FIRST_OPERAND_READ:
             return expr
         slot = self._slot(insn, destination)
         if slot is None:
-            if destination.mem.base != X86_REG_INVALID and self._family(insn, destination.mem.base) in _FRAME:
-                raise _Unresolvable("indexed frame write")
+            if destination.mem.base not in (X86_REG_INVALID, X86_REG_RIP):
+                base = self._family(insn, destination.mem.base)
+                if base in _FRAME:
+                    raise _Unresolvable("indexed frame write")
+                self._stored_through.add(base)
             return expr
         for live in slots:
-            if live[1] != slot[1] or not (
-                slot[2] < live[2] + self._bitness // 8 and live[2] < slot[2] + destination.size
-            ):
+            if live[1] != slot[1] or not (slot[2] < live[2] + live[3] and live[2] < slot[2] + slot[3]):
                 continue
             if live != slot or insn.mnemonic != "mov" or destination.size < 4:
                 raise _Unresolvable("slot overwritten")
@@ -180,15 +230,23 @@ class SliceEvaluator:
             thunk = self._pcThunkValue(insn)
             if thunk is not None and ("r", thunk[0]) in live:
                 return _substitute(expr, ("r", thunk[0]), ("c", thunk[1]))
-            if any(leaf[1] in _CALL_CLOBBERED for leaf in live):
+            if any(leaf[1] in self._clobbered for leaf in live):
                 raise _Unresolvable("call")
             if any(slot[1] == "rsp" for slot in _leaves(expr, "m", set())):
                 raise _Unresolvable("call under a stack-pointer slot")
             return expr
+        if mnemonic in _IMPLICIT_WRITERS and live:
+            raise _Unresolvable(mnemonic)
         _read, written = insn.regs_access()
         written_families = {canonicalRegister(insn.reg_name(reg)) for reg in written}
         written_families.discard(None)
+        # a store seen further on went through the register's later value; a lea is checked
+        # against it first, and a string store writes through the value it then moves on from
+        if mnemonic != "lea":
+            self._stored_through -= written_families
         expr = self._frameWrites(insn, expr, written_families)
+        if mnemonic == "lea":
+            self._stored_through -= written_families
         live = _leaves(expr, "r", set())
         operands = insn.operands
         destination = operands[0] if operands else None
@@ -318,6 +376,12 @@ class SliceEvaluator:
         path.reverse()
         return path, taken
 
+    def _popsFramePointer(self, instruction):
+        insn = self._decode(*instruction[:2])
+        if insn is None or not insn.operands or insn.operands[0].type != X86_OP_REG:
+            return False
+        return self._family(insn, insn.operands[0].reg) == "rbp"
+
     @staticmethod
     def _popOfCallNext(insn, older):
         """The register and value of `call $+5; pop reg`, the x86 way to read the pc."""
@@ -328,6 +392,7 @@ class SliceEvaluator:
             and older.operands[0].type == X86_OP_IMM
             and older.operands[0].imm == insn.address
             and insn.operands[0].type == X86_OP_REG
+            and insn.operands[0].size >= 4
         ):
             return insn.operands[0].reg, insn.address
         return None
@@ -351,6 +416,10 @@ class SliceEvaluator:
             if bound is None:
                 raise _Unresolvable("no bound")
             position, key, entries, width = bound
+            for between in path[position + 1 :]:
+                if between[2] == "leave" or (between[2] == "pop" and self._popsFramePointer(between)):
+                    # the frame is torn down in front of the jump: a tail call through a table
+                    raise _Unresolvable("epilogue before the dispatch")
             operand = jump.operands[0]
             if operand.type == X86_OP_MEM:
                 expr = ("ld", self._memory(jump, operand), self._bitness // 8, False)
@@ -358,6 +427,7 @@ class SliceEvaluator:
                 expr = ("r", self._family(jump, operand.reg))
             else:
                 raise _Unresolvable("dispatch operand")
+            self._stored_through = set()
             current = len(path)
             extended = len(path) < _WINDOW
             while _free(expr):
