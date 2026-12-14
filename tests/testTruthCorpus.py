@@ -6,8 +6,8 @@ truth taken from the unstripped builds: DWARF subprograms, symbol tables, PDB pr
 ``.pdata``, Go's symbol table. Each entry also lists the mismatches SMDA is known to have on it
 (``known``). The test fails on any mismatch outside that list, so a change that loses a function,
 adds a split, or lets a function run into its neighbour shows up here. A change that fixes a
-known mismatch passes; refresh the list with ``python tests/testTruthCorpus.py --update``
-(on master; on a branch, only drop what it fixes).
+known mismatch passes; refresh the lists with ``python tests/testTruthCorpus.py --update`` on
+master, or ``--prune`` on a branch, which only drops what the branch fixes.
 
 Mismatch kinds, per binary:
   missed     a truth function SMDA does not start a function at
@@ -156,16 +156,36 @@ def test_no_new_mismatches(name):
     assert not new, f"{name}: mismatches against the truth that are not in the known list: {new}"
 
 
-def _update():
+def _update(prune):
     for name in NAMES:
-        got = mismatches(TRUTH[name], *_disassemble(name))
+        report, get_bytes = _disassemble(name)
+        # a failed analysis has no functions: everything would read as missed, nothing as extra
+        if report.status != "ok":
+            sys.exit(f"{name}: analysis {report.status}, nothing written")
+        got = mismatches(TRUTH[name], report, get_bytes)
+        if prune:
+            known = TRUTH[name]["known"]
+            got = {kind: [a for a in known.get(kind, []) if a in found] for kind, found in got.items()}
         TRUTH[name]["known"] = {kind: addresses for kind, addresses in got.items() if addresses}
         print(name, {kind: len(addresses) for kind, addresses in got.items()}, flush=True)
-    TRUTH_FILE.write_text(json.dumps(TRUTH, indent=None, separators=(",", ":"), sort_keys=True) + "\n")
+    TRUTH_FILE.write_text(dumps(TRUTH))
+
+
+def dumps(truth):
+    """One line per field of each binary, so a refresh diffs to the `known` lists it changed."""
+
+    def compact(value):
+        return json.dumps(value, separators=(",", ":"), sort_keys=True)
+
+    entries = (
+        compact(name) + ":{\n" + ",\n".join(f" {compact(k)}:{compact(v)}" for k, v in sorted(e.items())) + "\n}"
+        for name, e in sorted(truth.items())
+    )
+    return "{\n" + ",\n".join(entries) + "\n}\n"
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] != ["--update"]:
-        sys.exit("usage: python tests/testTruthCorpus.py --update")
+    if sys.argv[1:] not in (["--update"], ["--prune"]):
+        sys.exit("usage: python tests/testTruthCorpus.py --update | --prune")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-    _update()
+    _update(prune=sys.argv[1] == "--prune")

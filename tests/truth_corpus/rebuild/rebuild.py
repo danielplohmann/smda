@@ -15,6 +15,7 @@ The two UPX fixtures need a dump taken under emulation, which this script does n
 
 import argparse
 import concurrent.futures as cf
+import functools
 import hashlib
 import json
 import os
@@ -703,6 +704,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     tf = out / "truth.json"
     truth = json.loads(tf.read_text()) if tf.exists() else {}
+    old_truth = truth
     old_known = {k: v.get("known", {}) for k, v in truth.items()}
     if not args.only:
         truth = {}
@@ -721,12 +723,15 @@ def main():
             if not packed.exists():
                 run(["upx", "-q", "--best", "-o", str(packed), str(stripped)])
             dump = work / "dump" / (name + ".dump")
+            base = Pe(stripped.read_bytes()).base
+            fixture = f"{name}_dump_0x{base:08x}"
             if not dump.exists():
+                # the dump is made by hand: keep the entry there is rather than drop it
+                if fixture in old_truth:
+                    truth[fixture] = old_truth[fixture]
                 print(f"skip {name}: no {dump}; dump {packed} as described in README.md")
                 continue
-            base = Pe(stripped.read_bytes()).base
             e = dict(e, build=e["build"] + " ; upx --best ; dumped at OEP")
-            fixture = f"{name}_dump_0x{base:08x}"
             data = dump.read_bytes()
         else:
             stripped, e = built[name]
@@ -734,7 +739,13 @@ def main():
         (out / (fixture + "_xored")).write_bytes(xor(data))
         e["known"] = old_known.get(fixture, {})
         truth[fixture] = e
-    tf.write_text(json.dumps(truth, separators=(",", ":"), sort_keys=True) + "\n")
+    # same layout as testTruthCorpus.dumps: one line per field of each binary
+    compact = functools.partial(json.dumps, separators=(",", ":"), sort_keys=True)
+    entries = (
+        compact(name) + ":{\n" + ",\n".join(f" {compact(k)}:{compact(v)}" for k, v in sorted(e.items())) + "\n}"
+        for name, e in sorted(truth.items())
+    )
+    tf.write_text("{\n" + ",\n".join(entries) + "\n}\n")
     print(len(truth), "entries in", tf)
 
 

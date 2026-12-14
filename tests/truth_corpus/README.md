@@ -25,12 +25,14 @@ Each file is XOR-obfuscated with `byte ^ (index % 256)` like the other fixtures.
   not counted as extra.
 - `code`, `stubs`: executable ranges, and linker stub areas (PLT) where extra starts are not judged.
 - `thumb` (ARM): truth starts that are Thumb code.
-- `known`: what SMDA currently gets wrong per kind (`missed`, `extra`, `overreach`, `mode`).
+- `known`: what SMDA currently gets wrong per kind (`missed`, `extra`, `overreach`, `mode`,
+  `uncovered`).
 
-After a change that fixes known mismatches, refresh the lists and commit them:
+After a change that fixes known mismatches, refresh the lists and commit them. On a branch, `--prune`
+only drops the entries the branch fixes; `--update` rewrites every list and belongs on master:
 
 ```
-python tests/testTruthCorpus.py --update
+python tests/testTruthCorpus.py --prune
 ```
 
 ## Rebuilding
