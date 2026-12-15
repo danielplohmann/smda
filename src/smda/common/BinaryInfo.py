@@ -174,7 +174,9 @@ class BinaryInfo:
                 macho_binary = symbol_provider._get_macho_binary(lief_result)
                 if macho_binary and hasattr(macho_binary, "entrypoint"):
                     adjustment = symbol_provider._get_address_adjustment(macho_binary)
-                    self.oep = (macho_binary.entrypoint + adjustment) - self.base_addr
+                    oep = (macho_binary.entrypoint + adjustment) - self.base_addr
+                    # an image without an entry command reads as entry 0, below the image
+                    self.oep = oep if oep >= 0 else None
         return self.oep
 
     def getExportedFunctions(self):

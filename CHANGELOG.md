@@ -144,10 +144,27 @@ past roughly six lines it belongs in the PR the entry links.
   to `lea ecx, [esp+4]`, or to the CET pad in front of it, when a return or alignment fill precedes it; 32-bit
   only. *Measured against the previous head on 221 stripped Malpedia ELF and Mach-O samples scored by their own
   symbols:* `main` found in 7 samples, nothing else moves.
+- **(core)** Eight defects found by fuzzing with checks on the report, not only on crashes. A block ran on
+  across a gap when an unresolved indirect jump had the function's entry behind it, and a block start nothing
+  refers to (a landing pad behind a call that does not return) was also kept as the tail of the block in front,
+  so its instructions were in the function twice. An ELF header that declares executable ranges far larger than
+  the image made the ARM and AArch64 scans walk them for the whole time budget (a 284-byte file); code areas are
+  now cut to the mapped image. A Mach-O without an entry command got a negative `oep`, which
+  `SmdaReport.fromDict` refuses; it is `None` now. A Mach-O section name that is not UTF-8 comes back from lief as bytes and raised
+  `TypeError` in the ARM stub scan; Mach-O section flags lief has no name for raised in the code-area
+  walk (the flags are now asked for one by one); a Mach-O cpu type lief has no name for comes back as a plain
+  int, and comparing it with the enum raised `TypeError`; an ARM ELF whose `PT_ARM_EXIDX` segment has no entry
+  raised `ValueError` in the pairing of its starts. All four ended as an error report. The fuzz targets fail on a small image that times out, on those block
+  faults and on an error report whose traceback ends in a defect exception. *Measured against the previous head on the 50 bundled fixtures:* function and instruction
+  sets identical, blocks of 5 functions change (`cxx_eh_elf_x64_O2`, `elf_cxx_landing_pads_x64`); callgrind gate
+  +0.22% instructions.
 
 ### Security
 
 ### Compatibility
+- The `pic_hash` and block hashes of a function that held instructions twice change (5 functions in two bundled
+  C++ fixtures), and a block that ran across a gap is now two. `code_areas` in a report no longer reach past the
+  mapped image. No compatibility constant moved.
 - Recovery output moves on most binaries: functions start, end and split where the image's tables say they do.
   The Malpedia benchmark diff is expected to be non-empty for that reason. No compatibility constant moved.
 
