@@ -314,6 +314,28 @@ class FunctionAnalysisState:
         if as_gap and any(_popsOddByteCount(instruction) for instruction in self.instructions):
             # `ret 0x4d` is no return a compiler emits: arguments come off the stack in words
             return False
+        if (
+            as_gap
+            and self.num_blocks_analyzed == 1
+            and len(self.instructions) <= 3
+            and self.instructions
+            and self.instructions[-1][2] == "int3"
+            and self.instructions[0][2] != "int3"
+            and not any(ins[2] == "call" for ins in self.instructions)
+        ):
+            # the dead instruction MSVC leaves behind a call that does not return, then the
+            # int3 fill: code no function runs, not one of its own
+            return False
+        if (
+            as_gap
+            and self.instructions
+            and len(self.instructions) <= 3
+            and self.instructions[0][2] == "add"
+            and self.instructions[0][3].startswith(("rsp, ", "esp, "))
+        ):
+            # the epilogue behind a call taken not to return: no function opens by releasing
+            # a frame it never built
+            return False
         if as_gap and not self.is_sanely_ending:
             # capstone prepends mandatory prefixes (bnd/rep/lock/...) to the mnemonic string
             if len(self.instructions) == 1 and self.instructions[0][2].split(" ")[-1] == "jmp":

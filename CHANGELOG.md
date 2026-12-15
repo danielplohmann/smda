@@ -94,6 +94,27 @@ past roughly six lines it belongs in the PR the entry links.
   branch, 119,487 truth functions:* unexplained missed 1,340 to 0, extra 3,741 to 0, functions owning code outside
   their range 1,130 to 0, orphaned code 429 to 0. 26 Malpedia x64 PEs against their `.pdata`: recall 0.963 to
   0.9997, precision 0.956 to 0.986. *The corpus and the samples are not bundled; the mechanisms are in the PR.*
+- **(intel)** Boundaries on a wider corpus: MSVC-style x86 C++ EH funclets and frame handler stubs, unwind
+  actions that jump to a destructor, SEH scope tables in images that merge `.rdata` into `.text`, size-optimized
+  tail calls (zero-displacement jumps, constant getters behind a `ret`), gcc `.cold` parts that open on a nop
+  before a landing pad, unbounded absolute jump tables that run into the next routine's table, Zig's
+  unreachable switch prongs and debug-build panics, jumps into an incremental linking table, dead code behind a
+  noreturn call in the gap pass, and a refuted-call check that decoded one byte short of the call it looked
+  for. Also: Free Pascal's `ret` behind a jump and labels aligned
+  behind calls that return, XFG type hashes in front of MSVC x64 entries, MASM `lea` alignment fill, int3-led
+  i386 tail jumps, Linux exit syscalls on AArch64 with the next routine right behind, AArch64 frame-record
+  setup opening a candidate, Thumb `bkpt; b .` traps, clang -O0 spilled switch bounds, `jae` bounds, x64 switches
+  whose `movsxd` reads a different table than the last `lea`, RVA tables indexed through r8d-r15d, MSVC
+  `call; nop` closing a chained unwind range in front of a funclet, functions re-analyzed after a refuted call
+  candidate is reverted, gap functions kept when they only branch into a later candidate, and exception
+  tables that open with zeroed records. *Measured on 275 binaries (the 185 above plus clang-cl PE at
+  Od/O1/O2/GS/hotpatch, Zig, Swift, D, Fortran, Free Pascal, UPX-unpacked images and Windows system DLLs
+  against public symbols), 164,811 truth functions, `9af62e4` vs this branch:* unexplained missed 1,754 to
+  0, extra 3,902 to 0, overreach 1,133 to 0, no mismatch master does not also have. 30 Malpedia x64 PEs
+  against `.pdata`: 53 to 0, 71 to 0, 36 to 0. Explained means a classifier rule with the evidence for it
+  (multi-entry hand-written CRT code, cold blocks no symbol covers, records that split one function).
+- **(core)** A PE section name that is not valid UTF-8 no longer aborts the analysis: lief returns it as bytes,
+  which the `.eh_frame` lookup compared against a `str` prefix.
 - **(core)** Review follow-up on malware and broken input: traps (`int3`, `hlt`, port I/O) leave a callee's
   return undecided instead of proving it never returns; a `call [slot]` is only followed through read-only memory;
   Delphi strings, GUIDs and VMT data no longer pass as entries or hide the prologue behind them; switch bounds tied
@@ -105,14 +126,20 @@ past roughly six lines it belongs in the PR the entry links.
   against the previous head:* 275-binary truth corpus 9 mismatches fixed, none new; 30 Malpedia x64 PEs 1 fixed,
   2 changed (a record that starts mid-instruction is no longer taken as a start); callgrind gate -5.5%
   instructions.
-- **(core)** Eight defects found by fuzzing with checks on the report, not only on crashes. A block ran on
+- **(intel)** Seed gcc's stack-realigning i386 `main` at its entry. The prologue scan skipped the frame opener
+  behind `push [ecx-4]` as body, which is right, but seeded nothing for the realignment in front of it, so in a
+  stripped static image whose `_start` only pushes the address (uClibc) `main` was missed. The candidate now goes
+  to `lea ecx, [esp+4]`, or to the CET pad in front of it, when a return or alignment fill precedes it; 32-bit
+  only. *Measured against the previous head on 221 stripped Malpedia ELF and Mach-O samples scored by their own
+  symbols:* `main` found in 7 samples, nothing else moves.
+- **(core)** Seven defects found by fuzzing with checks on the report, not only on crashes. A block ran on
   across a gap when an unresolved indirect jump had the function's entry behind it, and a block start nothing
   refers to (a landing pad behind a call that does not return) was also kept as the tail of the block in front,
   so its instructions were in the function twice. An ELF header that declares executable ranges far larger than
   the image made the ARM and AArch64 scans walk them for the whole time budget (a 284-byte file); code areas are
   now cut to the mapped image. A Mach-O without an entry command got a negative `oep`, which
-  `SmdaReport.fromDict` refuses; it is `None` now. A PE section name that is not UTF-8 comes back from lief as bytes and raised
-  `TypeError` in the `.eh_frame` lookup (a Mach-O one in the ARM stub scan); Mach-O section flags lief has no name for raised in the code-area
+  `SmdaReport.fromDict` refuses; it is `None` now. A Mach-O section name that is not UTF-8 comes back from lief as bytes and raised
+  `TypeError` in the ARM stub scan; Mach-O section flags lief has no name for raised in the code-area
   walk (the flags are now asked for one by one); a Mach-O cpu type lief has no name for comes back as a plain
   int, and comparing it with the enum raised `TypeError`; an ARM ELF whose `PT_ARM_EXIDX` segment has no entry
   raised `ValueError` in the pairing of its starts. All four ended as an error report. The fuzz targets fail on a small image that times out, on those block
