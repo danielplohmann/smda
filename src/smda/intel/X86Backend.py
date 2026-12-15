@@ -1499,8 +1499,18 @@ class X86Backend(ArchBackend):
             return True
         if jump_destination % _ENTRY_ALIGNMENT and not adjacent and not _behindFlowEnd(d, jump_destination):
             # code built for size (MSVC /O1) packs functions without alignment, each straight
-            # behind the previous one's return or a short int3 run
-            return False
+            # behind the previous one's return or a short int3 run; gcc -Os leaves a nop or two
+            # between them, and what saves registers behind those is no part of this function
+            # (a short `jmp` over a nop is gcc -O0 code inside one function, not this)
+            window = d.disassembly.getBytes(jump_destination - 8, 13)
+            if not window or len(window) != 13:
+                return False
+            fill = window[:8].rstrip(b"\x90")
+            return (
+                len(fill) < 8
+                and (fill.endswith(b"\xc3") or fill[-5:-4] == b"\xe9")
+                and _savesCalleeRegisters(window[8:])
+            )
         before = d.disassembly.getBytes(address - 7, 7)
         if not before or len(before) != 7:
             return False

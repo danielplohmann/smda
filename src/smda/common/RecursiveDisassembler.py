@@ -74,6 +74,7 @@ class RecursiveDisassembler:
         self.disassembly.setConfidenceThreshold(config.CONFIDENCE_THRESHOLD)
         self._symbol_cache = {}
         self._api_cache = {}
+        self._stored_pointers = None
         self._cb_analysis_timeout = None
 
     def _addLabelProviders(self):
@@ -737,7 +738,7 @@ class RecursiveDisassembler:
         teardown_end = self._frameTeardownEnd(addr)
         if teardown_end is not None:
             return teardown_end
-        if addr % 16 and self._isRetBehindJump(addr):
+        if addr % 16 and self._isRetBehindJump(addr) and not self._isStoredPointer(addr):
             # Free Pascal keeps the `ret` of an assembler routine that ends in a jump
             return addr + 1
         # the first decoded byte behind the island has to be the same function's again
@@ -759,6 +760,20 @@ class RecursiveDisassembler:
             if start in instructions:
                 return start + instructions[start][1] == addr and instructions[start][0] == "jmp"
         return False
+
+    def _isStoredPointer(self, addr):
+        """Whether the image stores `addr` as an aligned pointer (a slot in an ops table)."""
+        if self._stored_pointers is None:
+            binary_info = self.disassembly.binary_info
+            size = binary_info.bitness // 8
+            image = binary_info.binary
+            base, end = binary_info.base_addr, binary_info.base_addr + len(image)
+            start = -base % size
+            words = memoryview(image)[start : start + (len(image) - start) // size * size].cast(
+                "Q" if size == 8 else "I"
+            )
+            self._stored_pointers = {word for word in words if base <= word < end}
+        return addr in self._stored_pointers
 
     _FRAME_TEARDOWNS = frozenset(("leave", "mov esp, ebp", "mov rsp, rbp"))
     _TEARDOWN_STEPS = frozenset(("pop", "add", "leave", "mov"))
@@ -829,6 +844,7 @@ class RecursiveDisassembler:
         )
         self._symbol_cache = {}
         self._api_cache = {}
+        self._stored_pointers = None
         self._cb_analysis_timeout = cbAnalysisTimeout
         self.disassembly = DisassemblyResult()
         self.disassembly.smda_version = self.config.VERSION

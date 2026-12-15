@@ -657,8 +657,9 @@ class SmdaIntegrationTestSuite(unittest.TestCase):
                 # `add esp, 0xc; jmp` that ends one switch case, a tail call.
                 # x64 back to 150: 0x402470 sits behind `call 0x40a894; nop`, and that callee
                 # returns, so the 16-byte boundary there is the next block, not a new function.
-                expected = 150 if fixture_name == "mirai_x64_xored" else 151
-                self.assertEqual(report.num_functions, expected)
+                # x64 151 again: uClibc's `_stdlib_strto_l` (0x40c6f4), unaligned behind
+                # `jmp; nop; nop` and only ever tail-jumped to, is its own function.
+                self.assertEqual(report.num_functions, 151)
 
 
 if __name__ == "__main__":

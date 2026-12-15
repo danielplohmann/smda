@@ -530,3 +530,36 @@ def test_a_last_case_that_opens_on_a_nop_is_a_case():
 
     assert 0x1031 not in functions and 0x1030 not in functions
     assert 0x1031 in functions[0x1000]
+
+
+def test_a_tail_jump_to_an_unaligned_entry_behind_ret_and_nop_is_a_call():
+    """uClibc built with gcc -Os: `__uClibc_init` ends in `pop rcx; jmp _stdio_init`, and
+    `_stdio_init` sits unaligned behind the previous routine's `ret; nop`, saving registers."""
+    previous = bytes.fromhex("31c0c390")
+    callee = bytes.fromhex("4156415553") + bytes.fromhex("5b415d415ec3")
+    tail = bytes.fromhex("51b800000000") + bytes.fromhex("59e9") + struct.pack("<i", 0x1104 - (0x1207 + 5))
+    caller = _call(0x1000, 0x1200) + b"\xc3"
+    functions = _functions({0x1000: caller, 0x1100: previous + callee, 0x1200: tail}, bitness=64)
+
+    assert 0x1104 in functions
+    assert 0x1104 not in functions[0x1200]
+
+
+def test_a_lone_ret_an_ops_table_points_to_is_a_function():
+    """`clntudp_abort` is a bare `ret` right behind the previous routine's `jmp r11`; the
+    clnt_ops table in .data stores its address, so it is no dead code."""
+    code = bytes.fromhex("5589e55dffe1") + b"\xc3"
+    table = struct.pack("<I", BASE + 0x1006)
+    functions = _functions({0x800: table, 0x1000: code})
+
+    assert 0x1006 in functions
+
+
+def test_a_jump_to_a_label_behind_a_short_jump_over_a_nop_stays_in_the_function():
+    """gcc -O0 emits `jmp $+3; nop` inside a function; the label behind it opening with
+    `sub esp` is not an entry the function tail-calls."""
+    code = bytes.fromhex("5589e5e9") + struct.pack("<i", 3) + bytes.fromhex("eb019083ec0c83c40c5dc3")
+    functions = _functions({0x1000: code})
+
+    assert 0x100B not in functions
+    assert 0x100B in functions[0x1000]
