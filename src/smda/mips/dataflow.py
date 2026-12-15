@@ -38,6 +38,7 @@ from .definitions import (
     branchTarget,
     directTarget,
     flowOf,
+    isLikely,
     opensStackFrame,
     rd_field,
     rs_field,
@@ -94,10 +95,14 @@ _FN_SLTU = 0x2B
 _FN_DADDU = 0x2D
 _FN_DSLL = 0x38
 _FN_DSLL32 = 0x3C
+_FN_DSRL32 = 0x3E
 _ADD_T9_TO_GP = (ADDU_GP_GP_T9, DADDU_GP_GP_T9)
 _GP_SETUP_REACH = 12
 # and how far behind the entry a shrink-wrapped setup is still taken to see the entry in t9
 _SHRINK_WRAP_REACH = 64
+
+
+_WORD64 = 0xFFFFFFFFFFFFFFFF
 
 
 def _signExtend32(value):
@@ -308,6 +313,7 @@ def _mentionsIndex(expr):
 class SliceEvaluator:
     def __init__(self, disassembler):
         self._d = disassembler
+        self.through_table = False
 
     # --- public questions --------------------------------------------------
     def constant(self, state, address, register):
@@ -315,7 +321,10 @@ class SliceEvaluator:
         address the value was loaded from if it came straight out of memory; or None."""
         try:
             self._any_path = False
+            self.through_table = False
             expr, bound = self._slice(state, address, register)
+            # a table read at an index: constant only on the path that is decoded so far
+            self.through_table = bool(self._open)
             if bound is not None:
                 return None
             slot = self._evaluate(expr[1], None) if expr[0] == "ld" else None
@@ -461,7 +470,12 @@ class SliceEvaluator:
         if kind == "or":
             return self._evaluate(expr[1], index) | self._evaluate(expr[2], index)
         if kind == "shl":
-            return (self._evaluate(expr[1], index) << expr[2]) & mask
+            inner, amount = expr[1], expr[2]
+            if amount < 0 and inner[0] == "shl" and inner[2] == -amount:
+                # shifted up and back down in a 64-bit register, whatever an address is wide
+                return self._evaluate(inner[1], index) & (_WORD64 >> -amount) & mask
+            value = self._evaluate(inner, index)
+            return (value << amount if amount >= 0 else value >> -amount) & mask
         if kind == "and":
             return self._evaluate(expr[1], index) & expr[2]
         if kind == "sx":
@@ -497,6 +511,10 @@ class SliceEvaluator:
             result = None
         finally:
             state.slice_steps += self._steps - self._skipped
+        if result is not None and result[1] is None and self._any_path and register != REG_T9 and len(self._open) == 1:
+            # the one path the walk came up had a constant for the index of a table: the other
+            # paths have theirs
+            result = None
         if result is None:
             if len(self._open) != 1:
                 raise _Unresolvable from None
@@ -527,18 +545,19 @@ class SliceEvaluator:
                 self._open[indexed] = min(limit, self._open.get(indexed, limit))
                 return
 
-    def _keptConstant(self, leaf):
+    def _keptConstant(self, leaf, cursor):
         """The constant the function keeps in a callee-saved register or a frame slot for its
         whole body: one place (or one straight line) writes it, behind the one place the frame
-        opens, and what is written there is a constant. None for anything else."""
+        opens, and what is written there is a constant. None for anything else, and between
+        the steps of that line."""
         state = self._state
         kept = state.kept
         decoded = len(state.instruction_start_bytes)
         known = kept.get(leaf)
         if known is not None and (known[1] is not None or known[0] == decoded):
             # a miss only holds for as long as no more of the function has been decoded
-            return known[1]
-        kept[leaf] = (decoded, None)
+            return None if known[2] < cursor <= known[3] else known[1]
+        kept[leaf] = (decoded, None, 0, 0)
         d = self._d
         start = state.start_addr
         # as far as the function is known to reach, and on through what is not decoded yet up to
@@ -546,7 +565,7 @@ class SliceEvaluator:
         reached = max(state.instruction_start_bytes, default=start)
         end = d.fc_manager.nextEntryAfter(reached) or start + _MAX_BODY
         is_slot = leaf[0] == "s"
-        written_at = None
+        first = written_at = None
         opened = 0
         for address in range(start, min(end, start + _MAX_BODY), INSTRUCTION_SIZE):
             word = d.wordAt(address)
@@ -571,11 +590,14 @@ class SliceEvaluator:
                     return None
                 # a value built in steps, on one straight line (calls leave it alone)
                 written_at = address
+                first = first or address
         if opened != 1 or written_at is None or written_at not in state.instruction_start_bytes:
             return None
         value = self._writtenConstant(leaf, written_at)
-        kept[leaf] = (decoded, value)
-        return value
+        first = first or written_at
+        kept[leaf] = (decoded, value, first, written_at)
+        # between the steps it is half built; in front of them a loop has brought it round
+        return None if first < cursor <= written_at else value
 
     def _storesTo(self, word, slot):
         size = _STORES.get(word >> 26)
@@ -583,9 +605,10 @@ class SliceEvaluator:
 
     def _writtenConstant(self, leaf, address):
         """The constant the instruction at `address` leaves in the register or slot `leaf`, or None."""
-        outer = self._visited, self._open, self._reaching, self._steps
-        # a fresh walk that notes no open table of its own, on a small allowance of its own
-        self._visited, self._open, self._reaching = set(), None, False
+        outer = self._visited, self._open, self._reaching, self._steps, self._any_path
+        # a fresh walk that notes no open table of its own, on a small allowance of its own, and
+        # that every path has to agree on
+        self._visited, self._open, self._reaching, self._any_path = set(), None, False, False
         self._steps = _MAX_STEPS - _WRITTEN_STEPS
         try:
             if leaf[0] == "s":
@@ -599,7 +622,7 @@ class SliceEvaluator:
         except _Unresolvable:
             pass
         finally:
-            self._visited, self._open, self._reaching, self._steps = outer
+            self._visited, self._open, self._reaching, self._steps, self._any_path = outer
         return None
 
     def _reachingConstant(self, leaf, cursor):
@@ -656,7 +679,7 @@ class SliceEvaluator:
                 _leaves(operand, scaled)
             for leaf in leaves:
                 if leaf[1] in _KEPT[leaf[0]] and leaf not in scaled:
-                    constant = self._keptConstant(leaf)
+                    constant = self._keptConstant(leaf, cursor)
                     if constant is None and self._reaching:
                         if leaf not in self._reached:
                             self._reached[leaf] = self._reachingConstant(leaf, cursor)
@@ -749,7 +772,9 @@ class SliceEvaluator:
                 if all(leaf[0] != "r" or leaf[1] in CALLEE_SAVED for leaf in _leaves(guard[0], set()))
             )
             conditions = tuple(condition for condition in conditions if condition[0] in CALLEE_SAVED)
-        expr, guards, conditions = self._apply(word, address, expr, guards, conditions)
+        if not (owner_flow == FLOW_COND and isLikely(owner) and successor == address + INSTRUCTION_SIZE):
+            # (a likely branch that falls through has not run its delay slot)
+            expr, guards, conditions = self._apply(word, address, expr, guards, conditions)
         if owner_flow == FLOW_COND:
             condition = self._branchCondition(owner, before, successor)
             if condition is not None:
@@ -786,6 +811,8 @@ class SliceEvaluator:
         rs, rt = rs_field(word), rt_field(word)
         wide = self._d.pointer_size == 8
         written = writtenRegister(word)
+        # $fp is one more callee-saved register where the function sets up no frame pointer
+        frame = _FRAME if self._state.frame_pointer else (REG_SP,)
         value = None
         if opcode == _OP_LUI:
             value = ("c", _signExtend32((word & 0xFFFF) << 16) if wide else (word & 0xFFFF) << 16)
@@ -810,17 +837,20 @@ class SliceEvaluator:
                 value = ("shl", ("r", rt), ((word >> 6) & 0x1F) + (32 if funct == _FN_DSLL32 else 0))
                 if wide and funct == _FN_SLL:
                     value = ("sx", value)
+            elif funct == _FN_DSRL32 and not rs and not word >> 6 & 0x1F:
+                # behind `dsll32 r, r, 0`: an index zero-extended
+                value = ("and", ("shl", ("r", rt), -32), 0xFFFFFFFF)
         elif opcode == 0x1F and word & 0x7FF in (0x00, 0x01, 0x03):
             # ext / dextm / dext from bit 0: the low bits of rs, zero-extended
             width = rd_field(word) + (33 if word & 0x3F == 0x01 else 1)
             value = ("and", ("r", rs), (1 << width) - 1)
         elif opcode in _LOADS:
             size, signed = _LOADS[opcode]
-            if rs in _FRAME:
+            if rs in frame:
                 value = ("s", rs, signed16(word))
             else:
                 value = ("ld", ("add", ("r", rs), ("c", signed16(word))), size, signed)
-        elif opcode in _STORES and rs in _FRAME:
+        elif opcode in _STORES and rs in frame:
             source = ("r", rt)
             for kind in ("s", "a"):
                 slot = (kind, rs, signed16(word))
@@ -833,7 +863,7 @@ class SliceEvaluator:
         if written < 0:
             # an encoding nobody modelled
             raise _Unresolvable
-        if written in _FRAME:
+        if written in frame:
             # the frame moved under the slots the walk carries: by a constant they are found
             # again, the frame's opening included, but what the function keeps in a slot of
             # that number (see _keptConstant) is not theirs any more

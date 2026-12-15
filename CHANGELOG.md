@@ -82,9 +82,9 @@ past roughly six lines it belongs in the PR the entry links.
   written most significant byte first in both byte orders. *Measured against the symbol tables of the unstripped
   twins of 213 stripped binaries (156 gcc 12 / clang 18 builds of zlib, lz4, Lua and a C++ program at -O0 to -O3
   and -Os, static and dynamic, 44 Debian packages for mips, mipsel and mips64el, 13 malware samples that ship
-  with symbols), 142,895 functions:* 26 starts missed, 52 reported that no symbol names. The misses are labels
-  inside glibc's hand-written `__clone` family, a data symbol typed as a function and one `__restore_rt`
-  trampoline; the extras are unreferenced syscall error exits that glibc places outside any symbol and a few
+  with symbols), 142,895 functions:* 20 starts missed, 52 reported that no symbol names. The misses are labels
+  inside glibc's hand-written `__clone` family, a data symbol typed as a function and two signal-return
+  trampolines; the extras are unreferenced syscall error exits that glibc places outside any symbol and a few
   dead two-instruction blocks. The 48 fixtures of the other backends produce the same blocks, references and
   hashes as before.
 
@@ -95,6 +95,10 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+- **(elf)** An empty section no longer moves the base address. `.mdebug.abi32` of old MIPS toolchains has no
+  size and is not loaded, but carries an address; the base was taken from it and every address of the image came
+  out shifted. *One unstripped MIPS sample decodes 14,062 more instructions; the other backends' fixtures are
+  unchanged.*
 
 ### Security
 

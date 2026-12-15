@@ -4,6 +4,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import lief
 from capstone import CS_ARCH_MIPS, CS_MODE_BIG_ENDIAN, CS_MODE_MIPS64, Cs
@@ -23,6 +24,7 @@ from smda.mips.definitions import (
     jumpTarget,
     looksLikeMips,
 )
+from smda.mips.FunctionCandidateManager import FunctionCandidateManager
 from smda.mips.MipsInstructionEscaper import MipselInstructionEscaper, MipsInstructionEscaper
 from smda.SmdaConfig import SmdaConfig
 from smda.utility.ElfFileLoader import _resolve_elf_machine
@@ -181,9 +183,9 @@ class MipsMiraiTest(unittest.TestCase):
 
 class MipsBufferTest(unittest.TestCase):
     @staticmethod
-    def _report(words):
+    def _report(words, bitness=32):
         code = b"".join(word.to_bytes(4, "big") for word in words)
-        return Disassembler(SmdaConfig()).disassembleBuffer(code, 0x400000, bitness=32, architecture="mips")
+        return Disassembler(SmdaConfig()).disassembleBuffer(code, 0x400000, bitness=bitness, architecture="mips")
 
     def testAnExpressionThatDoublesIsGivenUp(self):
         # sll $v0, $a0, 2; addu $v0, $v0, $v1; 14 times addu $v0, $v0, $v0; lw $v0, 0($v0); jr $v0
@@ -245,6 +247,76 @@ class MipsBufferTest(unittest.TestCase):
         report = self._report([*code, *[0] * (64 - len(code)), *table])
         self.assertEqual(sorted(function.offset for function in report.getFunctions()), [0x400000, 0x400050, 0x400058])
         self.assertEqual(sorted(report.getFunction(0x400000).blocks), [0x400000, 0x400018, 0x400020, 0x400048])
+
+    # a bound check, a table jump over three cases, the return; the table of the cases behind it
+    _CASES = [0x10000004, 0x24020001, 0x10000002, 0x24020002, 0x24020003]
+
+    def testFpIsAPlainRegisterWithoutAFramePointer(self):
+        # lui $fp, tab; addiu $fp; addu $fp, $fp, $a0; lw $v0, 0($fp); jr $v0 in a function that never sets $fp to $sp
+        head = [0x27BDFFE0, 0xAFBE001C, 0x2C820003, 0x1040000C, 0x00042080]
+        jump = [0x3C1E0040, 0x27DE004C, 0x03C4F021, 0x8FC20000, 0x00400008, 0x00000000]
+        tail = [0x8FBE001C, 0x03E00008, 0x27BD0020, 0x0040002C, 0x00400034, 0x0040003C]
+        function = self._report([*head, *jump, *self._CASES, *tail]).getFunction(0x400000)
+        self.assertEqual(sorted(function.blocks), [0x400000, 0x400014, 0x40002C, 0x400034, 0x40003C, 0x400040])
+
+    def testARegisterWrittenAgainLaterKeepsItsValueUntilThen(self):
+        # lui $s0, tab; addiu $v0, $s0, lo; lui $s0, 0x50: the table address is the first $s0
+        head = [0x27BDFFE0, 0xAFB0001C, 0x2C820003, 0x1040000D, 0x00042080]
+        jump = [0x3C100040, 0x26020050, 0x3C100050, 0x00441021, 0x8C420000, 0x00400008, 0x00000000]
+        tail = [0x8FB0001C, 0x03E00008, 0x27BD0020, 0x00400030, 0x00400038, 0x00400040]
+        function = self._report([*head, *jump, *self._CASES, *tail]).getFunction(0x400000)
+        self.assertEqual(sorted(function.blocks), [0x400000, 0x400014, 0x400030, 0x400038, 0x400040, 0x400044])
+
+    def testAnIndexZeroExtendedOnMips64IsFollowed(self):
+        # sltiu; beqz; dsll32 $a1, $a1, 0; dsrl32 $a1, $a1, 0; dsll $a1, $a1, 3; a table of 64-bit entries
+        head = [0x67BDFFE0, 0x2CA20003, 0x1040000E, 0x0005283C, 0x0005283E, 0x000528F8]
+        jump = [0x3C020040, 0x64420050, 0x0045102D, 0xDC420000, 0x00400008, 0x00000000]
+        tail = [0x03E00008, 0x67BD0020, 0, 0, 0x00400030, 0, 0x00400038, 0, 0x00400040]
+        function = self._report([*head, *jump, *self._CASES, *tail], bitness=64).getFunction(0x400000)
+        self.assertEqual(sorted(function.blocks), [0x400000, 0x400010, 0x400030, 0x400038, 0x400040, 0x400044])
+
+    def testAnIndexZeroExtendedUnderA32BitAddressMaskIsFollowed(self):
+        # the same shifts in n32 code: registers are 64 bits wide where addresses are 32
+        head = [0x27BDFFE0, 0x2CA20003, 0x1040000E, 0x0005283C, 0x0005283E, 0x00052880]
+        jump = [0x3C020040, 0x2442004C, 0x00451021, 0x8C420000, 0x00400008, 0x00000000]
+        tail = [0x03E00008, 0x27BD0020, 0x00400030, 0x00400038, 0x00400040]
+        function = self._report([*head, *jump, *self._CASES, *tail]).getFunction(0x400000)
+        self.assertEqual(sorted(function.blocks), [0x400000, 0x400010, 0x400030, 0x400038, 0x400040, 0x400044])
+
+    def testAKeptRegisterSetBehindItsUseIsStillFollowed(self):
+        # b init; 110 times addiu; body: move $t9, $s0; jalr $t9; ...; init: lui $s0; addiu $s0, target; b body
+        head = [0x27BDFFE0, 0xAFBF001C, 0xAFB00018, 0x10000077, 0, *[0x24840001] * 110]
+        body = [0x0200C825, 0x0320F809, 0, 0x8FBF001C, 0x8FB00018, 0x03E00008, 0x27BD0020, 0]
+        init = [0x3C100040, 0x261001FC, 0x1000FF87, 0, 0x03E00008, 0x24020007]
+        function = self._report([*head, *body, *init]).getFunction(0x400000)
+        self.assertEqual(function.outrefs.get(0x4001D0), [0x4001FC])
+
+    def testAConstantCaseBehindAHoleInTheTableIsKept(self):
+        # li $v1, 5; sll; lui/addiu $v0, table; addu; lw; jr $v0 over {4 cases, 0, the case taken}
+        jump = [0x24030005, 0x00031880, 0x3C020040, 0x24420050, 0x00621021, 0x8C420000, 0x00400008, 0]
+        cases = [0x10000008, 0x24020001, 0x10000006, 0x24020002, 0x10000004, 0x24020003, 0x10000002, 0x24020004]
+        tail = [0x24020005, 0x03E00008, 0x27BD0020]
+        table = [0x00400024, 0x0040002C, 0x00400034, 0x0040003C, 0, 0x00400044]
+        # a raw buffer has no read-only data to tell from variables
+        with patch.object(FunctionCandidateManager, "isLoadTimeConstant", return_value=True):
+            function = self._report([0x27BDFFE0, *jump, *cases, *tail, *table]).getFunction(0x400000)
+        self.assertEqual(
+            sorted(function.blocks), [0x400000, 0x400024, 0x40002C, 0x400034, 0x40003C, 0x400044, 0x400048]
+        )
+
+    def testALikelyBranchThatFallsThroughHasNotRunItsDelaySlot(self):
+        # lui $v0; addiu $v0, L; beql $a0, $zero, out; li $v0, 0; jr $v0
+        words = [0x27BDFFE0, 0x3C020040, 0x24420024, 0x50800003, 0x24020000, 0x00400008, 0x00000000]
+        report = self._report([*words, 0x03E00008, 0x27BD0020, 0x24020007, 0x03E00008, 0x27BD0020])
+        self.assertEqual(sorted(report.getFunction(0x400000).blocks), [0x400000, 0x400014, 0x40001C, 0x400024])
+
+    def testAnExitSyscallEndsTheFunction(self):
+        # addiu $sp; li $v0, 4001; syscall; nop; nop; then the next function opens its frame
+        report = self._report([0x27BDFFE0, 0x24020FA1, 0x0000000C, 0, 0, 0x27BDFFE0, 0x03E00008, 0x27BD0020])
+        self.assertEqual(
+            [(function.offset, function.num_instructions) for function in report.getFunctions()],
+            [(0x400000, 3), (0x400014, 3)],
+        )
 
 
 class MipsElfMachineTest(unittest.TestCase):

@@ -68,6 +68,16 @@ def signed16(word):
     return value - 0x10000 if value & 0x8000 else value
 
 
+def isLikely(word):
+    """Whether a conditional branch is a "likely" one: its delay slot runs only when it is taken."""
+    opcode = word >> 26
+    if opcode == 0x01:
+        return rt_field(word) in (0x02, 0x03, 0x12, 0x13)
+    if opcode == 0x11:
+        return rs_field(word) == 0x08 and bool(word & 0x20000)
+    return 0x14 <= opcode <= 0x17
+
+
 def flowOf(word):
     """The FLOW_* kind of an instruction word, or 0 for one that just runs on to the next."""
     opcode = word >> 26

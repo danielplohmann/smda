@@ -101,6 +101,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         self._noreturn_assumed = False
         self._noreturn_budget = 0
         self.module_gp = None
+        self._fde_starts = None
 
     def init(self, disassembly, cbAnalysisTimeout=None):
         self._resetImageFacts()
@@ -498,6 +499,15 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         return (((first & 0xFFFF) << 16) + signed16(second)) & self.getBitMask()
 
     # --- candidates ----------------------------------------------------------
+    def locateDeferredCandidates(self):
+        yield from self.locateEhFrameCandidates()
+
+    def isUnwindStart(self, addr):
+        """Whether `.eh_frame` has a function start at `addr`."""
+        if self._fde_starts is None:
+            self._fde_starts = self._ehFrameFunctionStarts() if self.config.USE_ELF_EH_FRAME_CANDIDATES else set()
+        return addr in self._fde_starts
+
     def locateCandidates(self):
         self._readElfLayout()
         self.locateSymbolCandidates()

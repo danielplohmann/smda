@@ -151,7 +151,8 @@ def _calculate_base_address(elffile):
         return base_addr
     if not has_bogus_sections(elffile):
         for section in elffile.sections:
-            if section.virtual_address:
+            # an empty section that is not loaded can carry an address all the same (`.mdebug.abi32`)
+            if section.virtual_address and section.size:
                 addr = section.virtual_address - section.offset
                 if addr >= 0:
                     candidates.append(addr)

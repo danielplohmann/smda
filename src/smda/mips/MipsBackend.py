@@ -20,6 +20,7 @@ from .definitions import (
     LLD_PADDING,
     NOP,
     NOPS,
+    PADDING,
     REG_GP,
     REG_RA,
     REG_T9,
@@ -45,6 +46,9 @@ _MAX_NOP_RUN = 8
 _MAX_PADDING = 256
 # call payload: the walk over a local callee found no way back
 _NEVER_RETURNS = 2
+_SYSCALL = 0x0000000C
+# `li $v0, n` for exit and exit_group of o32, n64 and n32
+_EXITS = frozenset(0x24020000 | number for number in (4001, 4246, 5058, 5205, 6058, 6205))
 # `sw` / `sd` of ra, fp and gp to the frame, and how far behind a frame opening they are looked for
 _SAVES = frozenset((0xAFBF, 0xFFBF, 0xAFBE, 0xFFBE, 0xAFBC, 0xFFBC))
 _SAVE_REACH = 8
@@ -169,7 +173,7 @@ class MipsBackend(ArchBackend):
     @classmethod
     def _callFallthroughFunctionStart(cls, d, addr, start, callee_never_returns):
         """The function entry right behind a call that then cannot return, or None."""
-        if cls._isKnownFunctionStart(d, addr):
+        if cls._isKnownFunctionStart(d, addr) or d.fc_manager.isUnwindStart(addr):
             return addr
         cursor = addr
         while d.wordAt(cursor) in NOPS:
@@ -379,14 +383,19 @@ class MipsBackend(ArchBackend):
         elif kind == FLOW_JUMP_REG:
             register = rs_field(word)
             payload = self._resolveRegister(d, state, address, register)
-            if payload is None:
+            # a constant that came out of a table at an index is one case of a switch nothing bounds
+            unbounded = payload is not None and register != REG_T9 and d.jumptable_analyzer.evaluator.through_table
+            if payload is None or unbounded:
                 targets = d.jumptable_analyzer.getJumpTargets((address, register), state)
                 if targets:
+                    if unbounded and payload[0] == "code" and payload[1] not in targets:
+                        # the case this path takes lies behind a hole in the table
+                        targets = [*targets, payload[1]]
                     payload = ("table", targets)
-                else:
+                elif payload is None:
                     state.open_jumps.append([address, register, len(state.instructions)])
                     state.retryJumps = lambda state: self._retryJumps(d, state)
-            elif payload[0] == "api":
+            if payload is not None and payload[0] == "api":
                 self._recordImport(d, address, payload[1], payload[2])
                 if len(state.instructions) <= 3:
                     state.setThunkCall(True)
@@ -443,7 +452,12 @@ class MipsBackend(ArchBackend):
 
     def _finishJump(self, d, state, address, target):
         d.tailcall_analyzer.addJump(address, target)
-        if target in d.disassembly.functions and target != state.start_addr:
+        api = self._importAt(d, target)
+        if api is not None:
+            # a tail call of an import's stub, wherever the stubs lie
+            self._recordImport(d, address - _DELAY_SLOT, target, api)
+            state.setSanelyEnding(True)
+        elif target in d.disassembly.functions and target != state.start_addr:
             state.setSanelyEnding(True)
         elif target < state.start_addr:
             # a jump to code before the entry leaves the function
@@ -458,14 +472,9 @@ class MipsBackend(ArchBackend):
         elif target > address and d.fc_manager.leavesFunction(state.start_addr, address - _DELAY_SLOT, target):
             d.fc_manager.addTailcallCandidate(target)
             state.setSanelyEnding(True)
-        else:
-            api = self._importAt(d, target)
-            if api is not None:
-                self._recordImport(d, address - _DELAY_SLOT, target, api)
-                state.setSanelyEnding(True)
-            elif len(state.instructions) > 1 or d.wordAt(address) not in NOPS:
-                # a lone jump is a thunk, unless its delay slot does some of the target's work
-                state.addBlockToQueue(target)
+        elif len(state.instructions) > 1 or d.wordAt(address) not in NOPS:
+            # a lone jump is a thunk, unless its delay slot does some of the target's work
+            state.addBlockToQueue(target)
         state.addCodeRef(address, target, by_jump=True)
         state.setNextInstructionReachable(False)
         state.setBlockEndingInstruction(True)
@@ -521,6 +530,14 @@ class MipsBackend(ArchBackend):
         # a branch in a delay slot is undefined; it is read as the plain instruction it is not
         kind = 0 if in_delay_slot else flowOf(word)
         if not kind:
+            if (
+                word == _SYSCALL
+                and d.wordAt(address - INSTRUCTION_SIZE) in _EXITS
+                and not flowOf(d.wordAt(address - 2 * INSTRUCTION_SIZE) or 0)
+                and d.wordAt(address + INSTRUCTION_SIZE) in (None, *PADDING)
+            ):
+                # `li $v0, __NR_exit; syscall` does not come back: padding behind it is no code
+                self._endFunction(state)
             trackConstants(d, state, word, address)
             if word in _FP_FROM_SP:
                 state.frame_pointer = True
