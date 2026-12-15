@@ -941,7 +941,9 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
 
         for low, high in exec_ranges:
             pages: dict[int, int] = {}  # Xd -> adrp page base currently held in that register
-            addr = low
+            # a section header can claim far more than the image holds
+            addr = max(low, base)
+            high = min(high, base + len(binary))
             match_count = 0
             while addr + INSTRUCTION_SIZE <= high:
                 if match_count % _TIMEOUT_POLL_INTERVAL == 0 and self._candidateTimeoutTripped():

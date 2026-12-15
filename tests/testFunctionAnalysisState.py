@@ -53,6 +53,40 @@ class FunctionAnalysisStateTestSuite(unittest.TestCase):
         starts = {block[0][0] for block in state.getBlocks()}
         self.assertNotIn(0x106, starts)
 
+    def test_block_stops_at_a_gap(self):
+        # the part in front of the entry ends in an indirect jump nothing was resolved for;
+        # the entry behind the gap is not its continuation
+        state = _BareState(0x110)
+        state.END_MNEMONICS = frozenset(["ret"])
+        state.is_next_instruction_reachable = False
+        state.addInstruction(0x100, 2, "jmp", "rax", b"\x00\x00")
+        state.is_next_instruction_reachable = True
+        state.addInstruction(0x110, 2, "push", "rbp", b"\x00\x00")
+        state.addInstruction(0x112, 2, "jmp", "0x100", b"\x00\x00")
+        state.addCodeRef(0x112, 0x100, by_jump=True)
+        self.assertEqual([[ins[0] for ins in block] for block in state.getBlocks()], [[0x100], [0x110, 0x112]])
+
+    def test_run_behind_a_gap_gets_its_own_block(self):
+        # overlapping decodes leave a run nothing refers to; it is neither glued on nor dropped
+        state = _BareState(0x100)
+        state.is_next_instruction_reachable = False
+        state.addInstruction(0x100, 2, "mov", "", b"\x00\x00")
+        state.addInstruction(0x110, 2, "mov", "", b"\x00\x00")
+        state.addInstruction(0x112, 2, "ret", "", b"\x00\x00")
+        self.assertEqual([[ins[0] for ins in block] for block in state.getBlocks()], [[0x100], [0x110, 0x112]])
+
+    def test_block_start_without_inbound_ref_opens_its_own_block(self):
+        # a landing pad right behind a call that does not return: a block start no code
+        # reference leads to
+        state = _BareState(0x100)
+        state.is_next_instruction_reachable = False
+        state.addInstruction(0x100, 2, "call", "0x200", b"\x00\x00")
+        state.is_next_instruction_reachable = True
+        state.addInstruction(0x102, 2, "mov", "", b"\x00\x00")
+        state.addInstruction(0x104, 2, "ret", "", b"\x00\x00")
+        state.jump_targets.add(0x102)
+        self.assertEqual([[ins[0] for ins in block] for block in state.getBlocks()], [[0x100], [0x102, 0x104]])
+
     def test_code_refs_setter_rebuilds_from_and_to_maps(self):
         state = _BareState(0x100)
         state.addCodeRef(0x10, 0x99)

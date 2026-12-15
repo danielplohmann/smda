@@ -249,7 +249,15 @@ class Disassembler:
             # name an instruction set for, so this is a no-op on every other .NET image
             binary_info.architecture = loader.getReadyToRunArchitecture() or binary_info.architecture
         binary_info.abi = loader.getAbi()
-        binary_info.code_areas = loader.getCodeAreas()
+        # a header can declare a code area far larger than the image; nothing past the mapped
+        # bytes can be disassembled, and scans that walk the areas would run for the whole budget
+        image_start = binary_info.base_addr
+        image_end = image_start + len(binary_info.binary)
+        # (an area wholly outside stays as an empty one: no areas at all would mean all of it)
+        binary_info.code_areas = [
+            [min(max(start, image_start), image_end), min(max(end, image_start), image_end)]
+            for start, end in loader.getCodeAreas()
+        ]
         binary_info.has_backend = loader.getHasBackend()
         binary_info.format_recognized = loader.getFormatRecognized()
         binary_info.object_image = loader.getObjectImage()

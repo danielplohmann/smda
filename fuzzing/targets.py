@@ -83,6 +83,12 @@ FORMAT_PARSED_TYPES = {
 # inside native code; this keeps the cooperative timeout well below it.
 ANALYSIS_TIMEOUT = 5
 
+# An image this small that still runs into ANALYSIS_TIMEOUT has sent a scan somewhere the
+# bytes are not. Larger ones are left alone: a header may map megabytes of zero fill.
+SMALL_IMAGE_SIZE = 1 << 16
+
+NATIVE_ARCHITECTURES = ("intel", "aarch64", "arm")
+
 
 def _config():
     config = SmdaConfig()
@@ -106,6 +112,27 @@ def _check_report(report):
         raise AssertionError("disassembly returned None instead of a report")
     if report.status not in VALID_STATUS:
         raise AssertionError(f"invalid report status: {report.status}")
+    if report.status == "timeout" and (report.binary_size or 0) <= SMALL_IMAGE_SIZE:
+        raise AssertionError("analysis of a small image used up the whole time budget")
+    if report.status == "ok" and report.architecture in NATIVE_ARCHITECTURES:
+        _check_blocks(report)
+
+
+def _check_blocks(report):
+    """A block is one straight run of instructions, and a function holds each of its
+    instructions once."""
+    for function in report.getFunctions():
+        seen = set()
+        for block in function.blocks.values():
+            expected = None
+            for instruction in block:
+                offset = instruction.offset
+                if offset in seen:
+                    raise AssertionError(f"0x{offset:x} is in two blocks of function 0x{function.offset:x}")
+                if expected not in (None, offset):
+                    raise AssertionError(f"block of function 0x{function.offset:x} skips to 0x{offset:x}")
+                seen.add(offset)
+                expected = offset + len(instruction.bytes) // 2
 
 
 def loaders(data):

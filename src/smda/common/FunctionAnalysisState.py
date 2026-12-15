@@ -426,16 +426,21 @@ class FunctionAnalysisState:
                             # we should remove the from/to code references for this collision as there should be no non CFG instruction references between instructions of different functions
                             self.removeCodeRef(current_addr, next_addr)
                             break
-                if (
-                    not is_last
-                    and next_ins_addr in code_refs_to
-                    and (next_ins_addr in potential_starts or len(code_refs_to[next_ins_addr]) > 1)
+                # a start opens its own block also when nothing in the function refers to it (a
+                # landing pad behind a call that does not return)
+                if not is_last and (
+                    next_ins_addr in potential_starts
+                    or (next_ins_addr in code_refs_to and len(code_refs_to[next_ins_addr]) > 1)
                 ):
                     break
                 if current_mnemonic in end_mnemonics:
                     break
                 if ends_block is not None and ends_block(current, refs_from):
                     break
+                # a block does not reach across a gap; the run goes on in one of its own
+                if not is_last and next_ins_addr != current_addr + current[1]:
+                    blocks.append(block)
+                    block = []
             if block:
                 blocks.append(block)
         self.blocks = blocks

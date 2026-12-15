@@ -21,6 +21,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import warnings
 from pathlib import Path
 from unittest.mock import patch
 
@@ -38,8 +39,10 @@ from targets import (  # noqa: E402
     FUZZING_DEFECT_EXCEPTION_TYPES,
     FUZZING_LOADER_EXCEPTION_TYPES,
     TARGETS,
+    Disassembler,
     MachoFileLoader,
     PeFileLoader,
+    SmdaConfig,
     _reraise_real_defect,
 )
 
@@ -243,6 +246,21 @@ class SmdaFuzzRegressionTest(unittest.TestCase):
             with self.subTest(artifact=path.name):
                 self.assertIn(target_name, TARGETS, f"{path.name} does not name a known target")
                 TARGETS[target_name](decode_fixture(path.read_bytes(), path.name))
+
+    def test_pinned_disassembler_artifacts_finish_within_the_budget(self):
+        # their headers declare code far outside the image, and scanning that range used to
+        # take whatever time the analysis was given
+        for path in sorted(REGRESSION_DIR.glob("disassembler_*_xored")):
+            with self.subTest(artifact=path.name):
+                config = SmdaConfig()
+                config.TIMEOUT = 20
+                with warnings.catch_warnings():
+                    # lief warns about the program header types these carry
+                    warnings.simplefilter("ignore")
+                    report = Disassembler(config).disassembleUnmappedBuffer(
+                        decode_fixture(path.read_bytes(), path.name)
+                    )
+                self.assertEqual(report.status, "ok", report.message)
 
 
 if __name__ == "__main__":

@@ -886,7 +886,11 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         code_areas = binary_info.code_areas
         if not ranges and code_areas:
             ranges = [(start, end) for start, end in code_areas]
-        self._exec_ranges = sorted(ranges)
+        image_start = binary_info.base_addr
+        image_end = image_start + len(binary_info.binary)
+        self._exec_ranges = sorted(
+            (min(max(start, image_start), image_end), min(max(end, image_start), image_end)) for start, end in ranges
+        )
         return self._exec_ranges
 
     def isExecutable(self, addr):
