@@ -1031,7 +1031,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             for start, following in zip(self._exidx_starts, self._exidx_starts[1:], strict=False)
             if start in extab_starts
         ]
-        for start, following in zip(ordered, ordered[1:] + [None], strict=True):
+        for start, following in zip(ordered, [*ordered[1:], None], strict=False):
             if self._declaredThumb(start) is None:
                 thumb = self._entryThumb(start, following)
                 if thumb is not None:
