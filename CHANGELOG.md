@@ -71,6 +71,13 @@ past roughly six lines it belongs in the PR the entry links.
 ## [Unreleased]
 
 ### Added
+- **(intel)** Switch tables the operand-text patterns miss are now read from what the instructions compute. When
+  every pattern comes back empty, `SliceEvaluator` walks back from the dispatch along the path that reaches it,
+  substitutes each register's definition from capstone's operands, and reads the table for the indices the bound
+  check allows. It gives up rather than guesses: no bound check, a write it does not model, an entry that is not
+  code, or a table into other functions' entries (a tail-call table). *Measured on the 275-binary truth corpus
+  and 30 x64 Malpedia samples:* function starts unchanged, 33,867 instructions move into the function the symbol
+  tables put them in, none move out. *Callgrind on the gate fixtures:* +0.06% total against the parent commit.
 
 ### Changed
 - **(core)** The new checks cost analysis time. A call into a local function now walks the callee to decide
