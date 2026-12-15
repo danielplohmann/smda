@@ -974,6 +974,9 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                 continue
             if ((candidate_addr - length) & self.getBitMask()) in self.candidates:
                 return True
+            # nor when that frame opener is itself the body behind a shrink-wrapped entry check
+            if self._followsShortConditionalJump(binary, offset - length):
+                return True
         return False
 
     def _followsPicBaseLoad(self, binary, offset):

@@ -572,3 +572,15 @@ def test_a_lone_ret_right_in_front_of_the_next_function_is_a_function():
     functions = _functions({0x1000: code})
 
     assert 0x1006 in functions
+
+
+def test_callee_saved_pushes_behind_a_shrink_wrapped_frame_are_no_entry():
+    """clang shrink-wraps `test rdi, rdi; je` in front of `push rbp; mov rbp, rsp; push r15`:
+    the frame opener is the body, and so are the pushes behind it."""
+    caller = bytes.fromhex("554889e5") + _call(0x1004, 0x1100) + bytes.fromhex("5dc3")
+    callee = bytes.fromhex("4885ff0f84") + struct.pack("<i", 0x1120 - 0x1109)
+    callee += bytes.fromhex("554889e54157415631c0415e415f5dc3")
+    functions = _functions({0x1000: caller, 0x1100: callee, 0x1120: bytes.fromhex("31c0c3")}, bitness=64)
+
+    assert 0x1100 in functions
+    assert 0x110D not in functions
