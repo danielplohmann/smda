@@ -738,8 +738,15 @@ class RecursiveDisassembler:
         teardown_end = self._frameTeardownEnd(addr)
         if teardown_end is not None:
             return teardown_end
-        if addr % 16 and self._isRetBehindJump(addr) and not self._isStoredPointer(addr):
-            # Free Pascal keeps the `ret` of an assembler routine that ends in a jump
+        if (
+            addr % 16
+            and self._isRetBehindJump(addr)
+            and ((addr + 1) % 16 == 0 or self._getDisasmWindowBuffer(addr + 1, 1) == b"\x00")
+            and not self._isStoredPointer(addr)
+        ):
+            # Free Pascal keeps the `ret` of an assembler routine that ends in a jump, with fill
+            # or an aligned function behind it; musl's `dummy` sits right in front of the next
+            # function's code
             return addr + 1
         # the first decoded byte behind the island has to be the same function's again
         first_booked = getattr(ins2fn, "firstBooked", None)

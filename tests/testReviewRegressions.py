@@ -563,3 +563,12 @@ def test_a_jump_to_a_label_behind_a_short_jump_over_a_nop_stays_in_the_function(
 
     assert 0x100B not in functions
     assert 0x100B in functions[0x1000]
+
+
+def test_a_lone_ret_right_in_front_of_the_next_function_is_a_function():
+    """musl's `dummy` is a bare `ret` behind the previous routine's tail jump with the next
+    function's code straight behind it; Free Pascal's dead `ret` has fill behind it."""
+    code = bytes.fromhex("5589e55dffe1") + b"\xc3" + bytes.fromhex("5331c05bc3")
+    functions = _functions({0x1000: code})
+
+    assert 0x1006 in functions
