@@ -1037,7 +1037,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             entry = pad - 4
         if (
             entry
-            and binary[entry - 1] not in (0xC3, 0x90, 0xCC)
+            and binary[entry - 1] not in _FUNCTION_END_BYTES
             and not any(
                 binary[max(entry - size, 0) : entry] in fill for size, fill in GAP_SEQUENCES.items() if size > 1
             )
