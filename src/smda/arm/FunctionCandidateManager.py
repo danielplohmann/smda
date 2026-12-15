@@ -396,7 +396,11 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         jump tables and literals inside its code. Returns ``(address, thumb)`` of the symbols
         defined in code."""
         header = macho.header
-        if header.cpu_type != lief.MachO.Header.CPU_TYPE.ARM or header.cpu_subtype not in _MACHO_THUMB_SUBTYPES:
+        if (
+            type(header.cpu_type) is int
+            or header.cpu_type != lief.MachO.Header.CPU_TYPE.ARM
+            or header.cpu_subtype not in _MACHO_THUMB_SUBTYPES
+        ):
             return []
         self._a32_needs_declaration = True
         binary_info = self.disassembly.binary_info
