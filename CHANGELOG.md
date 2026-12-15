@@ -71,6 +71,22 @@ past roughly six lines it belongs in the PR the entry links.
 ## [Unreleased]
 
 ### Added
+
+### Changed
+
+### Deprecated
+
+### Removed
+
+### Fixed
+
+### Security
+
+### Compatibility
+
+## [v5.2.0] - 2026-12-15
+
+### Added
 - **(intel)** Switch tables the operand-text patterns miss are now read from what the instructions compute. When
   every pattern comes back empty, `SliceEvaluator` walks back from the dispatch along the path that reaches it,
   substitutes each register's definition from capstone's operands, and reads the table for the indices the bound
@@ -95,10 +111,6 @@ past roughly six lines it belongs in the PR the entry links.
   median paired time per file +6.7%.
 - **(core)** `_getDisasmWindowBuffer` is now public as `getDisasmWindowBuffer`, since the x86 analyzers outside
   the disassembler read code bytes through it.
-
-### Deprecated
-
-### Removed
 
 ### Fixed
 - **(core)** Function starts and extents now match symbol, unwind and debug-info tables on every architecture and
@@ -160,8 +172,6 @@ past roughly six lines it belongs in the PR the entry links.
   faults and on an error report whose traceback ends in a defect exception. *Measured against the previous head on the 50 bundled fixtures:* function and instruction
   sets identical, blocks of 5 functions change (`cxx_eh_elf_x64_O2`, `elf_cxx_landing_pads_x64`); callgrind gate
   +0.22% instructions.
-
-### Security
 
 ### Compatibility
 - The `pic_hash` and block hashes of a function that held instructions twice change (5 functions in two bundled
@@ -1335,7 +1345,8 @@ the very bottom predate versioned releases entirely.
  * 2018-11-26: Better handling of multibyte NOPs, ELF loader now provides base addr.
  * 2018-09-28: We now have functional PE/ELF loaders.
 
-[Unreleased]: https://github.com/danielplohmann/smda/compare/v5.1.1...HEAD
+[Unreleased]: https://github.com/danielplohmann/smda/compare/v5.2.0...HEAD
+[v5.2.0]: https://github.com/danielplohmann/smda/compare/v5.1.1...v5.2.0
 [v5.1.1]: https://github.com/danielplohmann/smda/compare/v5.1.0...v5.1.1
 [v5.1.0]: https://github.com/danielplohmann/smda/compare/v5.0.2...v5.1.0
 [v5.0.2]: https://github.com/danielplohmann/smda/compare/v5.0.1...v5.0.2
