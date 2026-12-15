@@ -476,9 +476,6 @@ class FunctionAnalysisState:
     def isQueued(self, addr):
         return addr in self._queued_blocks
 
-    def isProcessed(self, addr):
-        return addr in self.processed_bytes
-
     def isProcessedFunction(self):
         return self.start_addr in self.disassembly.code_map
 
@@ -487,9 +484,6 @@ class FunctionAnalysisState:
 
     def setNextInstructionReachable(self, is_reachable):
         self.is_next_instruction_reachable = is_reachable
-
-    def isBlockEndingInstruction(self):
-        return self.is_block_ending_instruction
 
     def isFirstInstruction(self):
         return len(self.instructions) == 0

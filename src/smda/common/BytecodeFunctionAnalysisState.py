@@ -1,0 +1,222 @@
+import logging
+
+from smda.DisassemblyResult import rangeBooker
+
+LOGGER = logging.getLogger(__name__)
+
+
+class BytecodeFunctionAnalysisState:
+    """Per-function state shared by the CIL and Dalvik disassemblers."""
+
+    # call mnemonics do not end a block, END_MNEMONICS do
+    CALL_MNEMONICS = frozenset()
+    END_MNEMONICS = frozenset()
+
+    def __init__(self, start_addr, disassembly, entry_addr):
+        self.start_addr = start_addr
+        self.disassembly = disassembly
+        self.block_queue = [start_addr]
+        self.current_block = []
+        self.blocks = []
+        self.num_blocks_analyzed = 0
+        self.instructions = []
+        self.instruction_start_bytes = set()
+        self.processed_blocks = set()
+        self.processed_bytes = set()
+        self.jump_targets = set()
+        self.jump_refs = set()
+        # getBlocks() starts a block at each of these and at every jump target
+        self.block_starts = {entry_addr}
+        self.call_register_ins = []
+        self.block_start = 0xFFFFFFFF
+        self.data_bytes = set()
+        self.data_refs = set()
+        self.code_refs_from = {}
+        self.code_refs_to = {}
+        self.suspicious_ins_count = 0
+        self.is_jmp = False
+        self.is_next_instruction_reachable = True
+        self.is_block_ending_instruction = False
+        self.is_sanely_ending = False
+        self.has_collision = False
+        self.colliding_addresses = set()
+        # set a flag that this tailcall has already been resolved so it does not have to be reanalyzed several times
+        self.is_tailcall_function = False
+        self.is_leaf_function = True
+        self.is_recursive = False
+        self.is_thunk_call = False
+        self.label = ""
+
+    def addInstruction(self, i_address, i_size, i_mnemonic, i_op_str, i_bytes):
+        ins = (i_address, i_size, i_mnemonic, i_op_str, i_bytes)
+        self.instructions.append(ins)
+        self.instruction_start_bytes.add(i_address)
+        self.processed_bytes.update(range(i_address, i_address + i_size))
+        if self.is_next_instruction_reachable:
+            self.addCodeRef(i_address, i_address + i_size, self.is_jmp)
+        self.is_jmp = False
+
+    @property
+    def code_refs(self):
+        return {(addr_from, addr_to) for addr_from, dests in self.code_refs_from.items() for addr_to in dests}
+
+    @code_refs.setter
+    def code_refs(self, value):
+        self.code_refs_from = {}
+        self.code_refs_to = {}
+        if not value:
+            return
+        for addr_from, addr_to in value:
+            self.code_refs_from.setdefault(addr_from, set()).add(addr_to)
+            self.code_refs_to.setdefault(addr_to, set()).add(addr_from)
+
+    def addCodeRef(self, addr_from, addr_to, by_jump=False):
+        code_refs_from = self.code_refs_from
+        dests = code_refs_from.get(addr_from)
+        if dests is None:
+            code_refs_from[addr_from] = {addr_to}
+        else:
+            dests.add(addr_to)
+        code_refs_to = self.code_refs_to
+        srcs = code_refs_to.get(addr_to)
+        if srcs is None:
+            code_refs_to[addr_to] = {addr_from}
+        else:
+            srcs.add(addr_from)
+        if by_jump:
+            self.is_jmp = True
+            self.jump_refs.add((addr_from, addr_to))
+            self.jump_targets.add(addr_to)
+
+    def removeCodeRef(self, addr_from, addr_to):
+        dests = self.code_refs_from.get(addr_from)
+        if dests is not None and addr_to in dests:
+            dests.remove(addr_to)
+        srcs = self.code_refs_to.get(addr_to)
+        if srcs is not None and addr_from in srcs:
+            srcs.remove(addr_from)
+        if (addr_from, addr_to) in self.jump_refs:
+            self.jump_refs.remove((addr_from, addr_to))
+            if not any(to == addr_to for _, to in self.jump_refs):
+                self.jump_targets.discard(addr_to)
+
+    def addDataRef(self, addr_from, addr_to, size=1):
+        self.data_refs.add((addr_from, addr_to))
+        self.data_bytes.update(range(addr_to, addr_to + size))
+
+    def _bookFunction(self):
+        self.disassembly.function_symbols[self.start_addr] = self.label
+        instructions_map = self.disassembly.instructions
+        book_run = rangeBooker(self.disassembly.ins2fn)
+        start_addr = self.start_addr
+        instructions = self.instructions
+        fn_min = instructions[0][0]
+        fn_max = fn_min + instructions[0][1]
+        # instructions that follow each other are booked as one run
+        run_start = run_end = fn_min
+        # this loop must stay ahead of getBlocks() below, which sorts self.instructions
+        for ins in instructions:
+            ins_addr = ins[0]
+            ins_end = ins_addr + ins[1]
+            if ins_addr < fn_min:
+                fn_min = ins_addr
+            if ins_end > fn_max:
+                fn_max = ins_end
+            instructions_map[ins_addr] = (ins[2], ins[1])
+            if ins_addr == run_end:
+                run_end = ins_end
+            else:
+                book_run(run_start, run_end, start_addr)
+                run_start = ins_addr
+                run_end = ins_end
+        book_run(run_start, run_end, start_addr)
+        self.disassembly.function_borders[start_addr] = (fn_min, fn_max)
+        self.disassembly.data_map.update(self.data_bytes)
+        self.disassembly.functions[self.start_addr] = self.getBlocks()
+        self.disassembly.mergeCodeRefs(self.code_refs_from)
+        for dref in self.data_refs:
+            self.disassembly.addDataRefs(dref[0], dref[1])
+        if self.is_recursive:
+            self.disassembly.recursive_functions.add(self.start_addr)
+        if self.is_leaf_function:
+            self.disassembly.leaf_functions.add(self.start_addr)
+        if self.is_thunk_call:
+            self.disassembly.thunk_functions.add(self.start_addr)
+
+    def getBlocks(self):
+        """
+        block derivation strategy:
+        walk over all potential block starts, which are block_starts + all "jump" targets (i.e. CFG redirection targets)
+        then, for consecutive instructions, break if
+        * they have more than 1 outgoing edge
+        * the following instruction has more than 1 incoming edge
+        """
+        if self.blocks:
+            return self.blocks
+        self.instructions.sort()
+        instructions = self.instructions
+        last_index = len(instructions) - 1
+        code_refs_from = self.code_refs_from
+        code_refs_to = self.code_refs_to
+        call_mnemonics = self.CALL_MNEMONICS
+        end_mnemonics = self.END_MNEMONICS
+        ins = {i[0]: ind for ind, i in enumerate(instructions)}
+        potential_starts = set(self.block_starts)
+        potential_starts.update(self.jump_targets)
+        blocks = []
+        for start in sorted(potential_starts):
+            if start not in ins:
+                continue
+            block = []
+            for i in range(ins[start], last_index + 1):
+                current = instructions[i]
+                block.append(current)
+                current_addr = current[0]
+                is_last = i == last_index
+                next_ins_addr = -1 if is_last else instructions[i + 1][0]
+                # if one code reference is to another address than the next
+                refs_from = code_refs_from.get(current_addr)
+                if refs_from is not None and current[2] not in call_mnemonics and not is_last:
+                    num_refs_from = len(refs_from)
+                    if num_refs_from > 1 or (num_refs_from == 1 and next_ins_addr not in refs_from):
+                        # if we can reach a colliding address from here, the block is broken and should end.
+                        next_addr = current_addr + current[1]
+                        if next_addr in refs_from and next_addr in self.colliding_addresses:
+                            # we should remove the from/to code references for this collision as there should be no non CFG instruction references between instructions of different functions
+                            self.removeCodeRef(current_addr, next_addr)
+                        break
+                if (
+                    not is_last
+                    and next_ins_addr in code_refs_to
+                    and (next_ins_addr in potential_starts or len(code_refs_to[next_ins_addr]) > 1)
+                ):
+                    break
+                if current[2] in end_mnemonics:
+                    break
+            if block:
+                blocks.append(block)
+        self.blocks = blocks
+        return self.blocks
+
+    def isProcessedFunction(self):
+        return self.start_addr in self.disassembly.code_map
+
+    def isNextInstructionReachable(self):
+        return self.is_next_instruction_reachable
+
+    def setNextInstructionReachable(self, is_reachable):
+        self.is_next_instruction_reachable = is_reachable
+
+    def __str__(self):
+        result = "0x{:x} | current: 0x{:x} | blocks: {} | queue: {} | processed: {} | crefs: {} | drefs: {} | suspicious: {} | ending: {}".format(
+            self.start_addr,
+            self.block_start,
+            len(self.getBlocks()),
+            ",".join([f"0x{b:x}" for b in sorted(self.block_queue)]),
+            ",".join([f"0x{b:x}" for b in sorted(self.processed_blocks)]),
+            len(self.code_refs),
+            len(self.data_refs),
+            self.suspicious_ins_count,
+            self.is_sanely_ending,
+        )
+        return result
