@@ -145,6 +145,33 @@ class InteriorPrologueSuppressionTest(unittest.TestCase):
         self.assertIn(entry, seeded)
         self.assertNotIn(entry + 2, seeded)
 
+    def testAStackRealigningMainIsSeededAtTheRealignment(self):
+        # gcc's i386 `main`: lea ecx, [esp+4]; and esp, -16; push [ecx-4]; push ebp; mov ebp, esp.
+        # The frame opener is its body; the entry is ten bytes ahead, and in a stripped static
+        # image nothing names it but a push in `_start`
+        realign = b"\x8d\x4c\x24\x04\x83\xe4\xf0\xff\x71\xfc"
+        body = b"\x55\x89\xe5\x51" + b"\x90" * 8 + b"\x8b\x4d\xfc\xc9\x8d\x61\xfc\xc3"
+        entry = BASE_ADDR + len(PAD)
+        seeded = seededStarts(PAD + realign + body + PAD, bitness=32)
+        self.assertIn(entry, seeded)
+        self.assertNotIn(entry + len(realign), seeded)
+        # with CET the pad in front of it is the entry
+        seeded = seededStarts(PAD + b"\xf3\x0f\x1e\xfb" + realign + body + PAD, bitness=32)
+        self.assertEqual(seeded & set(range(entry, entry + 32)), {entry})
+        # patchable-entry nops between the pad and the realignment stay inside
+        seeded = seededStarts(PAD + b"\xf3\x0f\x1e\xfb\x90\x90" + realign + body + PAD, bitness=32)
+        self.assertEqual(seeded & set(range(entry, entry + 32)), {entry})
+        # behind a multi-byte nop
+        seeded = seededStarts(PAD + b"\xc3\x8d\x74\x26\x00" + realign + body + PAD, bitness=32)
+        self.assertIn(entry + 5, seeded)
+        # not seeded: no realignment ahead of the copy, code running into it, 64-bit code
+        for buffer, bitness in (
+            (PAD + b"\x90" * 7 + realign[7:] + body + PAD, 32),
+            (PAD + b"\x53\x56\x57" + realign + body + PAD, 32),
+            (PAD + realign + body + PAD, 64),
+        ):
+            self.assertEqual(seededStarts(buffer, bitness=bitness) & set(range(entry, entry + 16)), set())
+
     def testTheBaseFamilyIsScannedBeforeThe64BitFamily(self):
         """The refusal is directional, so the containing prologue has to be seeded first.
 
