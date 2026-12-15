@@ -213,7 +213,7 @@ class RecursiveDisassembler:
     def _updateApiInformation(self, from_addr, to_addr, dll, api):
         self.disassembly.addApiReference(to_addr, from_addr, dll, api)
 
-    def _getDisasmWindowBuffer(self, addr, size=None):
+    def getDisasmWindowBuffer(self, addr, size=None):
         binary_info = self.disassembly.binary_info
         if binary_info is None:
             return b""
@@ -507,7 +507,7 @@ class RecursiveDisassembler:
             if cache is None:
                 cache = iter(
                     lite_capstone.disasm_lite(
-                        self._getDisasmWindowBuffer(state.block_start, size=decode_window_size),
+                        self.getDisasmWindowBuffer(state.block_start, size=decode_window_size),
                         state.block_start,
                     )
                 )
@@ -645,7 +645,7 @@ class RecursiveDisassembler:
                     if continues_guarded:
                         continues_guarded = False
                         cache = window_guard.restOfWindow(
-                            self._getDisasmWindowBuffer(state.block_start, size=decode_window_size),
+                            self.getDisasmWindowBuffer(state.block_start, size=decode_window_size),
                             state.block_start,
                             state.block_start + cache_pos,
                         )
@@ -653,7 +653,7 @@ class RecursiveDisassembler:
                             first_of_refill = next(cache, None)
                     if first_of_refill is None:
                         cache = lite_capstone.disasm_lite(
-                            self._getDisasmWindowBuffer(state.block_start + cache_pos, size=decode_window_size),
+                            self.getDisasmWindowBuffer(state.block_start + cache_pos, size=decode_window_size),
                             state.block_start + cache_pos,
                         )
                         # a generator is always truthy, so emptiness has to be probed by consuming
@@ -741,7 +741,7 @@ class RecursiveDisassembler:
         if (
             addr % 16
             and self._isRetBehindJump(addr)
-            and ((addr + 1) % 16 == 0 or self._getDisasmWindowBuffer(addr + 1, 1) == b"\x00")
+            and ((addr + 1) % 16 == 0 or self.getDisasmWindowBuffer(addr + 1, 1) == b"\x00")
             and not self._isStoredPointer(addr)
         ):
             # Free Pascal keeps the `ret` of an assembler routine that ends in a jump, with fill
@@ -760,7 +760,7 @@ class RecursiveDisassembler:
 
     def _isRetBehindJump(self, addr):
         """Whether `addr` holds a lone `ret` right behind an unconditional jump."""
-        if self._getDisasmWindowBuffer(addr, 1) != b"\xc3":
+        if self.getDisasmWindowBuffer(addr, 1) != b"\xc3":
             return False
         instructions = self.disassembly.instructions
         for start in range(addr - 1, max(addr - 16, -1), -1):
@@ -806,7 +806,7 @@ class RecursiveDisassembler:
             or instructions[caller][0] not in self._ENDING_CALLS
         ):
             return None
-        window = self._getDisasmWindowBuffer(addr, 48)
+        window = self.getDisasmWindowBuffer(addr, 48)
         for position, (i_address, i_size, mnemonic, op_str) in enumerate(self.capstone.disasm_lite(window, addr)):
             if position == 0:
                 # popping into a register first is no entry either: it takes the return address

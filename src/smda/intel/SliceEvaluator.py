@@ -105,7 +105,7 @@ class SliceEvaluator:
         self._clobbered = _SYSV_CALL_CLOBBERED if sysv else _CALL_CLOBBERED
 
     def _decode(self, address, size):
-        raw = self._disassembler._getDisasmWindowBuffer(address, size)
+        raw = self._disassembler.getDisasmWindowBuffer(address, size)
         return next(self._capstone.disasm(raw, address, 1), None)
 
     def _family(self, insn, reg):
@@ -216,7 +216,7 @@ class SliceEvaluator:
         """The register and value a call to `mov reg, [esp]; ret` (__x86.get_pc_thunk) leaves."""
         if insn.mnemonic != "call" or insn.operands[0].type != X86_OP_IMM:
             return None
-        body = self._disassembler._getDisasmWindowBuffer(insn.operands[0].imm, 4)
+        body = self._disassembler.getDisasmWindowBuffer(insn.operands[0].imm, 4)
         if len(body) == 4 and body[0] == 0x8B and body[2] == 0x24 and body[3] == 0xC3 and body[1] & 0xC7 == 0x04:
             register = ("eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi")[(body[1] >> 3) & 7]
             return canonicalRegister(register), insn.address + insn.size
