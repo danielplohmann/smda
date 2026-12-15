@@ -109,6 +109,7 @@ _TIMEOUT_POLL_INTERVAL = 4096
 _PUSH_RBP = 0x55
 _PUSH_PAIR_PROLOGUE = b"\x41\x57\x41\x56"  # push r15; push r14
 _PUSH_RETURN_ADDRESS_COPY = b"\xff\x71\xfc"  # push dword [ecx-4]
+_REALIGN_STACK = b"\x8d\x4c\x24\x04\x83\xe4\xf0"  # lea ecx, [esp+4]; and esp, -16
 _UBSAN_FUNCTION_SIGNATURE = b"\xfe\xca\x05\xc1"  # 0xc105cafe
 _UBSAN_FUNCTION_PREFIX_SIZE = 8
 _ENDBR_INSTRUCTIONS = (b"\xf3\x0f\x1e\xfa", b"\xf3\x0f\x1e\xfb")
@@ -1070,7 +1071,15 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             # gcc's stack-realigning `main` copies the return address with `push [ecx-4]` and only
             # then opens its frame, so a prologue right after that push is the body of `main`.
             if offset >= 3 and binary[offset - 3 : offset] == _PUSH_RETURN_ADDRESS_COPY:
-                continue
+                # the entry is the realignment in front of it; a stripped static image names
+                # `main` nowhere but in a push at its entry point
+                entry = self._realignedEntry(binary, offset)
+                if entry is None:
+                    continue
+                offset = entry
+                candidate_addr = (self.disassembly.binary_info.base_addr + offset) & self.getBitMask()
+                if not self._passesCodeFilter(candidate_addr):
+                    continue
             if self._followsPicBaseLoad(binary, offset):
                 continue
             if self._followsShortConditionalJump(binary, offset):
@@ -1095,6 +1104,29 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             self.addPrologueCandidate(candidate_addr)
             self.setInitialCandidate(candidate_addr)
         return False
+
+    def _realignedEntry(self, binary, offset):
+        """Offset of the stack realignment (and CET pad) that opens i386 `main` ahead of the
+        frame opener at `offset`, if it sits where a function can start: behind a return or
+        alignment fill."""
+        entry = offset - 10
+        if self.bitness != 32 or entry < 0 or binary[entry : offset - 3] != _REALIGN_STACK:
+            return None
+        # the CET pad opens the function, with any patchable-entry nops between the two
+        pad = entry
+        while pad and binary[pad - 1] == 0x90:
+            pad -= 1
+        if pad >= 4 and binary[pad - 4 : pad] in _ENDBR_INSTRUCTIONS:
+            entry = pad - 4
+        if (
+            entry
+            and binary[entry - 1] not in (0xC3, 0x90, 0xCC)
+            and not any(
+                binary[max(entry - size, 0) : entry] in fill for size, fill in GAP_SEQUENCES.items() if size > 1
+            )
+        ):
+            return None
+        return entry
 
     def locatePrologueCandidates(self):
         # the patterns this scan seeds, so a later match can tell whether it begins
