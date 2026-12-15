@@ -126,6 +126,12 @@ past roughly six lines it belongs in the PR the entry links.
   against the previous head:* 275-binary truth corpus 9 mismatches fixed, none new; 30 Malpedia x64 PEs 1 fixed,
   2 changed (a record that starts mid-instruction is no longer taken as a start); callgrind gate -5.5%
   instructions.
+- **(intel)** Seed gcc's stack-realigning i386 `main` at its entry. The prologue scan skipped the frame opener
+  behind `push [ecx-4]` as body, which is right, but seeded nothing for the realignment in front of it, so in a
+  stripped static image whose `_start` only pushes the address (uClibc) `main` was missed. The candidate now goes
+  to `lea ecx, [esp+4]`, or to the CET pad in front of it, when a return or alignment fill precedes it; 32-bit
+  only. *Measured against the previous head on 221 stripped Malpedia ELF and Mach-O samples scored by their own
+  symbols:* `main` found in 7 samples, nothing else moves.
 
 ### Security
 
