@@ -25,6 +25,7 @@ from smda.common.SmdaBasicBlock import SmdaBasicBlock
 from smda.common.Tarjan import Tarjan
 from smda.dalvik.DalvikInstructionEscaper import DalvikInstructionEscaper
 from smda.intel.IntelInstructionEscaper import IntelInstructionEscaper
+from smda.mips.definitions import CALL_MNEMONICS as MIPS_CALL_MNEMONICS
 
 from .SmdaInstruction import SmdaInstruction
 
@@ -282,6 +283,10 @@ class SmdaFunction:
             return AArch64InstructionEscaper
         if architecture == "arm":
             return ArmInstructionEscaper
+        if architecture in ("mips", "mipsel"):
+            from smda.mips.MipsInstructionEscaper import MipselInstructionEscaper, MipsInstructionEscaper
+
+            return MipsInstructionEscaper if architecture == "mips" else MipselInstructionEscaper
         if architecture == "cil":
             # pulls in dncil, which only a .NET report needs
             from smda.cil.CilInstructionEscaper import CilInstructionEscaper
@@ -328,6 +333,8 @@ class SmdaFunction:
             )
         if architecture == "aarch64":
             call_mnemonics = AARCH64_CALL_INS
+        elif architecture in ("mips", "mipsel"):
+            call_mnemonics = MIPS_CALL_MNEMONICS
         elif architecture == "cil":
             call_mnemonics = {"call", "calli", "callvirt"}
         else:
@@ -349,6 +356,13 @@ class SmdaFunction:
                 for block in self.blocks.values()
                 for ins in block
                 if arm_is_return_instruction(ins.mnemonic, ins.operands or "")
+            )
+        if architecture in ("mips", "mipsel"):
+            return sum(
+                1
+                for block in self.blocks.values()
+                for ins in block
+                if ins.mnemonic in ("jr", "jr.hb") and ins.operands == "$ra"
             )
         if architecture == "aarch64":
             return_mnemonics = AARCH64_RET_INS | AARCH64_EXCEPTION_RETURN_INS
@@ -383,6 +397,11 @@ class SmdaFunction:
             return self._isAArch64ApiThunk()
         if architecture == "arm":
             return self._isArmApiThunk()
+        if architecture in ("mips", "mipsel"):
+            # a .MIPS.stubs or PLT entry: up to four instructions around a jump through $t9
+            return self.num_instructions <= 4 and any(
+                ins.mnemonic in ("jr", "jalr") and ins.operands == "$t9" for ins in self.getInstructions()
+            )
         if self.num_instructions != 1:
             return False
         if self.offset is None:

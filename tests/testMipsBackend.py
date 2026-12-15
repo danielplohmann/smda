@@ -1,0 +1,417 @@
+import json
+import logging
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import lief
+from capstone import CS_ARCH_MIPS, CS_MODE_BIG_ENDIAN, CS_MODE_MIPS64, Cs
+
+from smda.Disassembler import Disassembler
+from smda.mips.definitions import (
+    CALL_MNEMONICS,
+    FLOW_CALL,
+    FLOW_CALL_REG,
+    FLOW_COND,
+    FLOW_END,
+    FLOW_JUMP,
+    FLOW_JUMP_REG,
+    FLOW_RETURN,
+    branchTarget,
+    flowOf,
+    jumpTarget,
+    looksLikeMips,
+)
+from smda.mips.MipsInstructionEscaper import MipselInstructionEscaper, MipsInstructionEscaper
+from smda.SmdaConfig import SmdaConfig
+from smda.utility.ElfFileLoader import _resolve_elf_machine
+
+LOG = logging.getLogger(__name__)
+logging.disable(logging.CRITICAL)
+
+FIXTURE_DIR = Path(__file__).resolve().parent
+GROUND_TRUTH = json.loads((FIXTURE_DIR / "mips_ground_truth.json").read_text())
+FIXTURES = {name: entry for name, entry in GROUND_TRUTH.items() if name != "source"}
+
+
+def _decode(name):
+    return bytes(byte ^ (index % 256) for index, byte in enumerate((FIXTURE_DIR / name).read_bytes()))
+
+
+def _disassemble(name):
+    config = SmdaConfig()
+    config.TIMEOUT = 120
+    return Disassembler(config).disassembleUnmappedBuffer(_decode(name))
+
+
+def _ins(word, byteorder="big"):
+    """A report instruction stand-in for `word`, with capstone's own mnemonic and operands."""
+    decoded = next(Cs(CS_ARCH_MIPS, CS_MODE_MIPS64 | CS_MODE_BIG_ENDIAN).disasm(word.to_bytes(4, "big"), 0x400000))
+    return SimpleNamespace(bytes=word.to_bytes(4, byteorder).hex(), mnemonic=decoded.mnemonic, operands=decoded.op_str)
+
+
+class MipsGroundTruthTest(unittest.TestCase):
+    """Stripped builds against the function starts of their unstripped twins' symbol tables."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.reports = {name: _disassemble(name) for name in FIXTURES}
+
+    def testFunctionStartsMatchTheSymbolTable(self):
+        for name, truth in FIXTURES.items():
+            with self.subTest(fixture=name):
+                report = self.reports[name]
+                self.assertEqual(report.status, "ok")
+                self.assertEqual((report.architecture, report.bitness), tuple(truth["architecture"]))
+                found = {function.offset for function in report.getFunctions()}
+                expected = set(truth["functions"])
+                self.assertEqual(sorted(expected - found), [])
+                # what is reported beyond the symbols are the lazy-binding stubs
+                beyond = sorted(found - expected)
+                self.assertTrue(
+                    all(any(low <= start < high for low, high in truth["stubs"]) for start in beyond), beyond
+                )
+
+    def testEveryInstructionIsFourBytesAndBelongsToOneFunction(self):
+        for name, report in self.reports.items():
+            with self.subTest(fixture=name):
+                seen = set()
+                for function in report.getFunctions():
+                    for instruction in function.getInstructions():
+                        self.assertEqual(len(instruction.bytes), 8)
+                        self.assertEqual(instruction.offset % 4, 0)
+                        self.assertNotIn(instruction.offset, seen)
+                        seen.add(instruction.offset)
+
+    def testABranchKeepsItsDelaySlotInItsBlock(self):
+        for name, report in self.reports.items():
+            with self.subTest(fixture=name):
+                escaper = report.getInstructionEscaper()
+                for function in report.getFunctions():
+                    for block in function.getBlocks():
+                        instructions = list(block.getInstructions())
+                        for position, instruction in enumerate(instructions):
+                            is_call = instruction.mnemonic in CALL_MNEMONICS
+                            if instruction.getMnemonicGroup(escaper) == "C" and not is_call:
+                                # the transfer is the last but one: its delay slot runs first
+                                self.assertEqual(position, len(instructions) - 2, hex(instruction.offset))
+
+    def testSwitchTablesAreFollowed(self):
+        for name, truth in FIXTURES.items():
+            for function_start, blocks in truth.get("switch_functions", {}).items():
+                with self.subTest(fixture=name, function=function_start):
+                    function = self.reports[name].getFunction(int(function_start, 16))
+                    self.assertGreaterEqual(function.num_blocks, blocks)
+
+    def testFunctionsAreCoveredWhole(self):
+        # computed goto labels, the code behind an alloca and the cases of an unbounded switch
+        for name, truth in FIXTURES.items():
+            for function_start, size in truth.get("whole_functions", {}).items():
+                with self.subTest(fixture=name, function=function_start):
+                    start = int(function_start, 16)
+                    function = self.reports[name].getFunction(start)
+                    offsets = sorted(instruction.offset for instruction in function.getInstructions())
+                    self.assertEqual(offsets, list(range(start, start + size, 4)))
+
+    def testACallbackFromTheCallersFrameIsNotResolved(self):
+        # the slot it is loaded from has the number of one the function writes a constant to
+        for name, truth in FIXTURES.items():
+            for function_start, targets in truth.get("call_targets", {}).items():
+                with self.subTest(fixture=name, function=function_start):
+                    function = self.reports[name].getFunction(int(function_start, 16))
+                    found = {target for targets_of in function.outrefs.values() for target in targets_of}
+                    self.assertEqual(sorted(found), targets)
+
+    def testReportInstructionsDecodeAgain(self):
+        for name, report in self.reports.items():
+            with self.subTest(fixture=name):
+                function = max(report.getFunctions(), key=lambda function: function.num_instructions)
+                for instruction in function.getInstructions():
+                    if instruction.mnemonic.startswith("c."):
+                        # capstone 5 does not decode a compare into $fcc1..7; the backend names it
+                        continue
+                    detailed = instruction.getDetailed()
+                    self.assertEqual(detailed.address, instruction.offset)
+                    self.assertEqual(detailed.mnemonic, instruction.mnemonic)
+
+    def testCallsAndReturnsAreCounted(self):
+        for name, report in self.reports.items():
+            with self.subTest(fixture=name):
+                self.assertGreater(sum(function.num_calls for function in report.getFunctions()), 0)
+                self.assertGreater(sum(function.num_returns for function in report.getFunctions()), 0)
+
+    def testImportStubsAreApiThunks(self):
+        for name, truth in FIXTURES.items():
+            if not truth["stubs"]:
+                continue
+            with self.subTest(fixture=name):
+                thunks = [function for function in self.reports[name].getFunctions() if function.isApiThunk()]
+                self.assertTrue(thunks)
+                for function in thunks:
+                    self.assertTrue(any(low <= function.offset < high for low, high in truth["stubs"]))
+
+
+class MipsMiraiTest(unittest.TestCase):
+    """The two bundled stripped Mirai builds, one per byte order."""
+
+    def testBothByteOrdersAreDisassembled(self):
+        # two builds of their own, not one source in two byte orders: the counts differ
+        for name, architecture, functions in (("mirai_mips_xored", "mips", 142), ("mirai_mipsel_xored", "mipsel", 146)):
+            report = _disassemble(name)
+            self.assertEqual(report.status, "ok")
+            self.assertEqual((report.architecture, report.bitness), (architecture, 32))
+            self.assertEqual(report.num_functions, functions)
+
+    def testAHeaderlessBufferIsRoutedByItsReturns(self):
+        for name, architecture in (("mirai_mips_xored", "mips"), ("mirai_mipsel_xored", "mipsel")):
+            binary = lief.parse(_decode(name))
+            text = bytes(binary.get_section(".text").content)
+            self.assertEqual(looksLikeMips(text), architecture)
+            report = Disassembler(SmdaConfig()).disassembleBuffer(text, 0x400000)
+            self.assertEqual(report.status, "ok")
+            self.assertEqual(report.architecture, architecture)
+            self.assertGreater(report.num_functions, 100)
+
+    def testOtherCodeIsNotTakenForMips(self):
+        for name in ("mirai_x64_xored", "mirai_arm_xored"):
+            text = bytes(lief.parse(_decode(name)).get_section(".text").content)
+            self.assertIsNone(looksLikeMips(text))
+
+
+class MipsBufferTest(unittest.TestCase):
+    @staticmethod
+    def _report(words):
+        code = b"".join(word.to_bytes(4, "big") for word in words)
+        return Disassembler(SmdaConfig()).disassembleBuffer(code, 0x400000, bitness=32, architecture="mips")
+
+    def testAnExpressionThatDoublesIsGivenUp(self):
+        # sll $v0, $a0, 2; addu $v0, $v0, $v1; 14 times addu $v0, $v0, $v0; lw $v0, 0($v0); jr $v0
+        doubling = [0x27BDFFE0, 0x3C030040, 0x00041080, 0x00431021, *[0x00421021] * 14]
+        started = time.monotonic()
+        report = self._report([*doubling, 0x8C420000, 0x00400008, 0x00000000, 0x03E00008, 0x27BD0020])
+        self.assertEqual(report.status, "ok")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def testABoundCheckOnWhatDoublesIsGivenUp(self):
+        # 40 times addu $v0, $v0, $v0; sltiu $v1, $v0, 5; beqz $v1, out; a table jump on $a0
+        table_jump = [0x00044080, 0x3C010040, 0x24210100, 0x01014021, 0x8D080000, 0x01000008, 0x00000000]
+        words = [0x27BDFFE0, *[0x00421021] * 40, 0x2C430005, 0x10600008, 0x00000000, *table_jump]
+        started = time.monotonic()
+        report = self._report([*words, 0x03E00008, 0x27BD0020])
+        self.assertEqual(report.status, "ok")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def testACallOfTheNextFunctionNamesIt(self):
+        # addiu $sp, -32; sw $ra; jal next; nop; next: addiu $sp, -32; jr $ra; addiu $sp, 32
+        report = self._report([0x27BDFFE0, 0xAFBF001C, 0x0C100004, 0x00000000, 0x27BDFFE0, 0x03E00008, 0x27BD0020])
+        self.assertEqual(sorted(function.offset for function in report.getFunctions()), [0x400000, 0x400010])
+
+    def testIndexedLoadsOffT0AreNotBranches(self):
+        # capstone 5 reads `lwxc1 $f2, $t1($t0)` and `swxc1` as bc3t; then `jr.hb $ra`
+        function = self._report([0x27BDFFE0, 0x4D090080, 0x4D091008, 0x03E00408, 0x27BD0020]).getFunction(0x400000)
+        instructions = [(instruction.mnemonic, instruction.operands) for instruction in function.getInstructions()]
+        self.assertEqual(instructions[1:3], [("lwxc1", "$f2, $t1($t0)"), ("swxc1", "$f2, $t1($t0)")])
+        self.assertEqual(function.num_blocks, 1)
+        self.assertEqual(function.num_returns, 1)
+
+    def testABranchIntoADelaySlotStartsABlockThere(self):
+        # addiu $sp, -32; beqz $a0, L; nop; beqz $a1, M; L: li $v0, 7; addiu $v0, 1; M: jr $ra; addiu $sp, 32
+        report = self._report(
+            [0x27BDFFE0, 0x10800002, 0x00000000, 0x10A00002, 0x24020007, 0x24420001, 0x03E00008, 0x27BD0020]
+        )
+        function = report.getFunction(0x400000)
+        self.assertEqual(function.num_instructions, 8)
+        self.assertIn(0x400010, function.blocks)
+
+    def testALeafBehindACallThatNeverReturnsIsItsOwnFunction(self):
+        # die: b die; f keeps a frame pointer and ends in `jal die`; a leaf that saves nothing follows
+        die = [0x1000FFFF, 0x00000000]
+        caller = [0x27BDFFE0, 0xAFBF001C, 0xAFBE0018, 0x03A0F025, 0x0C100000, 0x00000000]
+        leaf = [0x27BDFFD0, 0x24820001, 0xAFA40000, 0xAFA20004, 0x8FA30000, 0x00031040, 0x00431021, 0xAFA20008]
+        report = self._report([*die, *caller, *leaf, 0x8FA20008, 0x27BD0030, 0x03E00008, 0x00621021])
+        self.assertEqual(report.getFunction(0x400008).num_instructions, 6)
+        self.assertEqual(report.getFunction(0x400020).num_instructions, 12)
+
+    def testACaseThatOpensItsOwnFrameStaysInTheSwitch(self):
+        # f jumps through a table nothing bounds; its second case opens a frame and calls ext
+        dispatch = [0x00040880, 0x3C020040, 0x00220821, 0x8C210100, 0x00200008, 0x00000000]
+        framed = [0x27BDFFE0, 0xAFBF001C, 0xAFB00018, 0x0C100014, 0x00A08025, 0x8FBF001C, 0x8FB00018]
+        cases = [0x03E00008, 0x24A20001, *framed, 0x03E00008, 0x27BD0020, 0, 0x03E00008, 0x38A2000F]
+        ext = [0x03E00008, 0x00000000]
+        caller = [0x27BDFFE0, 0xAFBF001C, 0x0C100000, 0x00000000, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        code = [*dispatch, *cases, *ext, *caller]
+        table = [0x400018, 0x400020, 0x400048, 0x400018, 0x400048, 0x400020]
+        report = self._report([*code, *[0] * (64 - len(code)), *table])
+        self.assertEqual(sorted(function.offset for function in report.getFunctions()), [0x400000, 0x400050, 0x400058])
+        self.assertEqual(sorted(report.getFunction(0x400000).blocks), [0x400000, 0x400018, 0x400020, 0x400048])
+
+
+class MipsElfMachineTest(unittest.TestCase):
+    @staticmethod
+    def _elf(flags, data=lief.ELF.Header.ELF_DATA.MSB):
+        header = SimpleNamespace(
+            machine_type=lief.ELF.ARCH.MIPS,
+            identity_class=lief.ELF.Header.CLASS.ELF32,
+            identity_data=data,
+            processor_flag=flags,
+        )
+        return SimpleNamespace(header=header)
+
+    def testByteOrderNamesTheArchitecture(self):
+        self.assertEqual(_resolve_elf_machine(self._elf(0x70001007)), ("mips", 32, True))
+        self.assertEqual(
+            _resolve_elf_machine(self._elf(0x70001007, lief.ELF.Header.ELF_DATA.LSB)), ("mipsel", 32, True)
+        )
+
+    def testRelease6AndMicroMipsHaveNoBackend(self):
+        # EF_MIPS_ARCH_32R6, EF_MIPS_ARCH_64R6, EF_MIPS_MICROMIPS
+        self.assertEqual(_resolve_elf_machine(self._elf(0x90000000)), ("mipsr6", 32, False))
+        self.assertEqual(_resolve_elf_machine(self._elf(0xA0000000)), ("mipsr6", 32, False))
+        self.assertEqual(_resolve_elf_machine(self._elf(0x72000000)), ("micromips", 32, False))
+        self.assertEqual(_resolve_elf_machine(self._elf(0x74000000)), ("mips16", 32, False))
+
+
+class MipsFlowTest(unittest.TestCase):
+    """flowOf() reads the kind of transfer off the word; capstone names the same instruction."""
+
+    CASES = (
+        (0x03E00008, FLOW_RETURN, "jr"),
+        (0x03200008, FLOW_JUMP_REG, "jr"),
+        (0x0320F809, FLOW_CALL_REG, "jalr"),
+        (0x08100010, FLOW_JUMP, "j"),
+        (0x0C100010, FLOW_CALL, "jal"),
+        (0x10000005, FLOW_JUMP, "b"),
+        (0x1000FFFF, FLOW_JUMP, "b"),
+        (0x04110005, FLOW_CALL, "bal"),
+        (0x10850005, FLOW_COND, "beq"),
+        (0x14A00005, FLOW_COND, "bnez"),
+        (0x50850005, FLOW_COND, "beql"),
+        (0x04810005, FLOW_COND, "bgez"),
+        (0x1CA00005, FLOW_COND, "bgtz"),
+        (0x45010005, FLOW_COND, "bc1t"),
+        (0x041C0005, FLOW_COND, "bposge32"),
+        (0xC8850005, FLOW_COND, "bbit0"),
+        (0x47850005, FLOW_COND, "bnz.b"),
+        (0x45600005, FLOW_COND, "bz.v"),
+        (0x45E00005, FLOW_COND, "bnz.v"),
+        (0x41000005, FLOW_COND, "bc0f"),
+        (0x41010005, FLOW_COND, "bc0t"),
+        (0xD8850005, FLOW_COND, "bbit032"),
+        (0xE8850005, FLOW_COND, "bbit1"),
+        (0xF8850005, FLOW_COND, "bbit132"),
+        (0x0000000D, FLOW_END, "break"),
+        (0x00A50034, FLOW_END, "teq"),
+        (0x00A60034, 0, "teq"),
+        (0x00000000, 0, "nop"),
+        (0x27BDFFE0, 0, "addiu"),
+        (0x0000000C, 0, "syscall"),
+    )
+
+    def testKindsAgreeWithCapstone(self):
+        for word, kind, mnemonic in self.CASES:
+            with self.subTest(word=hex(word)):
+                self.assertEqual(_ins(word).mnemonic, mnemonic)
+                self.assertEqual(flowOf(word), kind)
+
+    def testTargets(self):
+        capstone = Cs(CS_ARCH_MIPS, CS_MODE_MIPS64 | CS_MODE_BIG_ENDIAN)
+        for word, compute in ((0x1000FFFF, branchTarget), (0x14A00005, branchTarget), (0x0C100010, jumpTarget)):
+            decoded = next(capstone.disasm(word.to_bytes(4, "big"), 0x400100))
+            self.assertEqual(compute(word, 0x400100), int(decoded.op_str.split(",")[-1], 0))
+
+
+class MipsEscaperTest(unittest.TestCase):
+    def testMnemonicGroups(self):
+        for word, group in (
+            (0x0C100010, "C"),
+            (0x03E00008, "C"),
+            (0x14A00005, "C"),
+            (0x45010005, "C"),
+            (0x47850005, "C"),
+            (0x7885001E, "F"),
+            (0x8FBF001C, "M"),
+            (0xAFBF001C, "M"),
+            (0xD7A00010, "M"),
+            (0x27BDFFE0, "A"),
+            (0x00851021, "A"),
+            (0x46201006, "F"),
+            (0x44820000, "F"),
+            (0x00000000, "N"),
+            (0x0000000C, "P"),
+            (0x0000000D, "P"),
+        ):
+            instruction = _ins(word)
+            with self.subTest(mnemonic=instruction.mnemonic):
+                self.assertEqual(MipsInstructionEscaper.escapeMnemonic(instruction.mnemonic), group)
+
+    def testOperandClasses(self):
+        self.assertEqual(MipsInstructionEscaper.escapeOperands(_ins(0x8FBF001C)), "REG, PTR")
+        self.assertEqual(MipsInstructionEscaper.escapeOperands(_ins(0x27BDFFE0)), "REG, REG, CONST")
+        self.assertEqual(MipsInstructionEscaper.escapeOperands(_ins(0x0C100010), offsets_only=True), "OFFSET")
+        self.assertEqual(MipsInstructionEscaper.escapeOperands(_ins(0x27BDFFE0), offsets_only=True), "$sp, $sp, -0x20")
+
+    def testWhatMovesWithTheLinkOrderIsWildcarded(self):
+        for word, escaped in (
+            (0x0C100010, "0c??????"),  # jal
+            (0x08100010, "08??????"),  # j
+            (0x14A00005, "14a0????"),  # bnez $a1
+            (0x04110005, "0411????"),  # bal
+            (0x45010005, "4501????"),  # bc1t
+            (0x3C1C0043, "3c1c????"),  # lui $gp
+            (0x8F998010, "8f99????"),  # lw $t9, -0x7ff0($gp)
+            (0x279C8010, "279c????"),  # addiu $gp, $gp, -0x7ff0
+            (0x24420020, "2442????"),  # addiu $v0, $v0, 0x20: the lower half of an address
+            (0x8C4200B0, "8c42????"),  # lw $v0, 0xb0($v0)
+            (0x24020007, "24020007"),  # li $v0, 7
+            (0x8FC20010, "8fc20010"),  # lw $v0, 0x10($fp)
+            (0xDF998010, "df99????"),  # ld $t9, -0x7ff0($gp)
+            (0x8FBF001C, "8fbf001c"),  # lw $ra, 0x1c($sp)
+            (0x27BDFFE0, "27bdffe0"),  # addiu $sp, $sp, -0x20
+            (0x03E00008, "03e00008"),  # jr $ra
+            (0x0320F809, "0320f809"),  # jalr $t9
+            (0x00851021, "00851021"),  # addu
+        ):
+            with self.subTest(word=hex(word)):
+                self.assertEqual(MipsInstructionEscaper.escapeBinary(_ins(word)), escaped)
+
+    def testAnUpperHalfIsWildcardedWhereItReachesTheImage(self):
+        bounds = {"lower_addr": 0x400000, "upper_addr": 0x430000}
+        for word, escaped in (
+            (0x3C020042, "3c02????"),  # lui $v0, 0x42
+            (0x3C020043, "3c02????"),  # the address under it is 0x43xxxx - 0x8000 at the least
+            (0x3C021234, "3c021234"),  # a constant
+            (0x3C1C0005, "3c1c????"),  # lui $gp: an offset to the entry address
+        ):
+            with self.subTest(word=hex(word)):
+                self.assertEqual(MipsInstructionEscaper.escapeBinary(_ins(word), **bounds), escaped)
+        self.assertEqual(MipsInstructionEscaper.escapeBinary(_ins(0x3C021234)), "3c02????")
+        # an n64 address: the `lui` holds bits 16 to 31 of it
+        wide = {"lower_addr": 0x120000000, "upper_addr": 0x120100000}
+        self.assertEqual(MipsInstructionEscaper.escapeBinary(_ins(0x3C052002), **wide), "3c05????")
+        self.assertEqual(MipsInstructionEscaper.escapeBinary(_ins(0x3C051234), **wide), "3c051234")
+
+    def testOpcodeOnly(self):
+        for word, escaped in (
+            (0x0C100010, "0c??????"),
+            (0x27BDFFE0, "24??????"),
+            (0x00851021, "00????21"),
+            (0x04110005, "0411????"),
+            (0x46201006, "462???06"),
+            (0x44820000, "448?????"),
+        ):
+            with self.subTest(word=hex(word)):
+                self.assertEqual(MipsInstructionEscaper.escapeToOpcodeOnly(_ins(word)), escaped)
+
+    def testBothByteOrdersEscapeAlike(self):
+        for word in (0x0C100010, 0x8F998010, 0x27BDFFE0, 0x00851021):
+            big, little = _ins(word), _ins(word, "little")
+            self.assertNotEqual(big.bytes, little.bytes)
+            self.assertEqual(MipsInstructionEscaper.escapeBinary(big), MipselInstructionEscaper.escapeBinary(little))
+            self.assertEqual(
+                MipsInstructionEscaper.escapeToOpcodeOnly(big), MipselInstructionEscaper.escapeToOpcodeOnly(little)
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

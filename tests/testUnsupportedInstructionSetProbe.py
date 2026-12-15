@@ -19,8 +19,6 @@ FIXTURES = Path(__file__).resolve().parent
 
 # every bundled sample of an instruction set SMDA has no backend for
 UNSUPPORTED_FIXTURES = {
-    "mirai_mips_xored": "mips",
-    "mirai_mipsel_xored": "mips",
     "mirai_ppc_xored": "ppc",
     "mirai_sparc_xored": "sparc",
     "mirai_nios2_xored": "nios2",
@@ -40,6 +38,8 @@ SUPPORTED_FIXTURES = (
     "rust_pe_gnu_xored",
     "aarch64_static_xored",
     "mirai_arm_xored",
+    "mirai_mips_xored",
+    "mirai_mipsel_xored",
     "blockblast_classes_xored",
     "njrat_xored",
 )

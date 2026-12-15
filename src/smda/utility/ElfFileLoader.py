@@ -33,7 +33,7 @@ _ELF_MACHINE_TYPES = {
     lief.ELF.ARCH.PPC: ("ppc", 32, False),
     lief.ELF.ARCH.SPARCV9: ("sparc", 64, False),
     lief.ELF.ARCH.SPARC: ("sparc", 32, False),
-    lief.ELF.ARCH.MIPS: ("mips", 0, False),
+    lief.ELF.ARCH.MIPS: ("mips", 0, True),
     lief.ELF.ARCH.RISCV: ("riscv", 0, False),
     lief.ELF.ARCH.M68K: ("m68k", 0, False),
     lief.ELF.ARCH.SH: ("sh", 0, False),
@@ -50,6 +50,10 @@ _GOT_SECTION_NAMES = (".got.plt", ".got")
 _MAX_HEADER_SEGMENT_GAP = 0x10000
 # a dynamic table holds a few dozen entries; stop looking for its DT_NULL well past that
 _MAX_DYNAMIC_ENTRIES = 1024
+_EF_MIPS_ARCH = 0xF0000000
+_EF_MIPS_RELEASE_6 = (0x90000000, 0xA0000000)
+_EF_MIPS_MICROMIPS = 0x02000000
+_EF_MIPS_MIPS16 = 0x04000000
 _DT_STRTAB = 5
 _DT_SYMTAB = 6
 
@@ -78,6 +82,17 @@ def _resolve_elf_machine(elffile):
     if architecture == "arm" and header.identity_data == lief.ELF.Header.ELF_DATA.MSB:
         # the arm backend decodes little-endian code only
         return "armeb", bitness, False
+    if architecture == "mips":
+        # release 6 re-encodes the branches; microMIPS and MIPS16 are other instruction sets altogether
+        flags = header.processor_flag
+        if flags & _EF_MIPS_ARCH in _EF_MIPS_RELEASE_6:
+            return "mipsr6", bitness, False
+        if flags & _EF_MIPS_MICROMIPS:
+            return "micromips", bitness, False
+        if flags & _EF_MIPS_MIPS16:
+            return "mips16", bitness, False
+        if header.identity_data != lief.ELF.Header.ELF_DATA.MSB:
+            architecture = "mipsel"
     return architecture, bitness, has_backend
 
 

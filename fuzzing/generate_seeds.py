@@ -29,6 +29,7 @@ FIXTURE_SEEDS = [
     "mirai_i386_xored",
     "aarch64_static_xored",
     "pe_export_label_test_xored",
+    "mips_n32_gcc_O2_xored",
 ]
 
 MAGIC_SEEDS = [
@@ -77,7 +78,7 @@ def _prefixed_seeds(seeds, selector_count):
     if not selector_count:
         return seeds
     prefixed = []
-    for selector in range(6):
+    for selector in range(8):
         prefix = bytes([selector]) + bytes(selector_count - 1)
         for name, payload in seeds:
             prefixed.append((f"sel{selector}_{name}", prefix + payload))

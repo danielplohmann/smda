@@ -13,11 +13,14 @@ from typing import Any, Dict, Iterator, List, NoReturn, Optional, Tuple
 from capstone import (
     CS_ARCH_ARM,
     CS_ARCH_ARM64,
+    CS_ARCH_MIPS,
     CS_ARCH_X86,
     CS_MODE_32,
     CS_MODE_64,
     CS_MODE_ARM,
+    CS_MODE_BIG_ENDIAN,
     CS_MODE_LITTLE_ENDIAN,
+    CS_MODE_MIPS64,
     CS_MODE_THUMB,
     Cs,
 )
@@ -360,12 +363,16 @@ class SmdaReport:
                 engines[bool(thumb)] = engine
             return engine
         if self.capstone is None:
-            if self.architecture is not None and self.architecture not in ("intel", "aarch64"):
+            if self.architecture is not None and self.architecture not in ("intel", "aarch64", "mips", "mipsel"):
                 raise NotImplementedError(
-                    f"getCapstone() is only available for Intel, AArch64 and ARM, not '{self.architecture}'"
+                    f"getCapstone() is only available for Intel, AArch64, ARM and MIPS, not '{self.architecture}'"
                 )
             if self.architecture == "aarch64":
                 self.capstone = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
+            elif self.architecture in ("mips", "mipsel"):
+                # the 64-bit mode reads 32-bit code the same and is what n32 needs
+                endian = CS_MODE_BIG_ENDIAN if self.architecture == "mips" else CS_MODE_LITTLE_ENDIAN
+                self.capstone = Cs(CS_ARCH_MIPS, CS_MODE_MIPS64 | endian)
             else:
                 self.capstone = Cs(CS_ARCH_X86, CS_MODE_64) if self.bitness == 64 else Cs(CS_ARCH_X86, CS_MODE_32)
             self.capstone.detail = True

@@ -59,9 +59,11 @@ class DeclaredArchitectureTest(unittest.TestCase):
         self.assertEqual(declaredArchitecture(_decode("bashlite_xored")), "intel")
         self.assertEqual(declaredArchitecture(_decode("aarch64_static_xored")), "aarch64")
         self.assertEqual(declaredArchitecture(_decode("mirai_arm_xored")), "arm")
+        self.assertEqual(declaredArchitecture(_decode("mirai_mips_xored")), "mips")
+        self.assertEqual(declaredArchitecture(_decode("mirai_mipsel_xored")), "mipsel")
 
     def testAnElfForAnUnsupportedInstructionSetDeclaresNothing(self):
-        self.assertEqual(declaredArchitecture(_decode("mirai_mips_xored")), "")
+        self.assertEqual(declaredArchitecture(_decode("mirai_ppc_xored")), "")
 
     def testMachoHeaderNamesTheInstructionSet(self):
         macho = _decode("aarch64_macho_corpus/objective-see/BlueNoroff_469fd8a280e8.xored")

@@ -548,7 +548,13 @@ class SmdaIntegrationTestSuite(unittest.TestCase):
 
     @staticmethod
     def _fake_elf(machine_type, identity_class):
-        return SimpleNamespace(header=SimpleNamespace(machine_type=machine_type, identity_class=identity_class))
+        header = SimpleNamespace(
+            machine_type=machine_type,
+            identity_class=identity_class,
+            identity_data=lief.ELF.Header.ELF_DATA.MSB,
+            processor_flag=0,
+        )
+        return SimpleNamespace(header=header)
 
     def test_elf_machine_type_resolves_architecture_bitness_and_support(self):
         # (machine_type, identity_class) -> (architecture, bitness, has_backend)
@@ -558,8 +564,8 @@ class SmdaIntegrationTestSuite(unittest.TestCase):
             # recognized but unsupported (no backend): metadata must stay accurate
             (lief.ELF.ARCH.AARCH64, lief.ELF.Header.CLASS.ELF64, ("aarch64", 64, True)),
             # width-ambiguous machine types: bitness comes from the ELF class
-            (lief.ELF.ARCH.MIPS, lief.ELF.Header.CLASS.ELF64, ("mips", 64, False)),
-            (lief.ELF.ARCH.MIPS, lief.ELF.Header.CLASS.ELF32, ("mips", 32, False)),
+            (lief.ELF.ARCH.MIPS, lief.ELF.Header.CLASS.ELF64, ("mips", 64, True)),
+            (lief.ELF.ARCH.MIPS, lief.ELF.Header.CLASS.ELF32, ("mips", 32, True)),
             (lief.ELF.ARCH.RISCV, lief.ELF.Header.CLASS.ELF64, ("riscv", 64, False)),
         ]
         for machine_type, identity_class, expected in cases:
@@ -592,8 +598,8 @@ class SmdaIntegrationTestSuite(unittest.TestCase):
     MIRAI_ELF_FIXTURES = {
         "mirai_arm_xored": ("arm", 32, True),
         # both MIPS endiannesses, bitness derived from the ELF class
-        "mirai_mips_xored": ("mips", 32, False),
-        "mirai_mipsel_xored": ("mips", 32, False),
+        "mirai_mips_xored": ("mips", 32, True),
+        "mirai_mipsel_xored": ("mipsel", 32, True),
         "mirai_ppc_xored": ("ppc", 32, False),
         "mirai_sparc_xored": ("sparc", 32, False),
         "mirai_m68k_xored": ("m68k", 32, False),

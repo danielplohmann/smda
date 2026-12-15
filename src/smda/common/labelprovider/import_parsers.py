@@ -81,15 +81,47 @@ def parse_elf_relocation_imports(lief_binary):
         symbol_name = lief_name(symbol)
         if not symbol_name:
             continue
-
-        lib = None
-        symbol_version = getattr(symbol, "symbol_version", None)
-        if symbol.has_version and symbol_version and symbol_version.has_auxiliary_version:
-            aux = symbol_version.symbol_version_auxiliary
-            lib = lief_name(aux) or None
-
-        import_symbols[relocation.address] = (lib, symbol_name)
+        import_symbols[relocation.address] = (_symbol_library(symbol), symbol_name)
+    if getattr(getattr(lief_binary.header, "machine_type", None), "name", "") == "MIPS":
+        import_symbols.update(_parse_mips_got_imports(lief_binary))
     return import_symbols
+
+
+def _symbol_library(symbol):
+    symbol_version = getattr(symbol, "symbol_version", None)
+    if symbol.has_version and symbol_version and symbol_version.has_auxiliary_version:
+        return lief_name(symbol_version.symbol_version_auxiliary) or None
+    return None
+
+
+def _parse_mips_got_imports(lief_binary):
+    """Imports of a classic MIPS image, which binds them without relocations.
+
+    The global part of the GOT runs parallel to the dynamic symbol table from DT_MIPS_GOTSYM
+    on: entry DT_MIPS_LOCAL_GOTNO + i belongs to symbol DT_MIPS_GOTSYM + i. An undefined
+    function among them is an import, called through its GOT entry; where its symbol has a
+    value, that is its lazy-binding stub in .MIPS.stubs, which stands for the import as well.
+    """
+    tags = lief.ELF.DynamicEntry.TAG
+    dynamic = {entry.tag: entry.value for entry in lief_binary.dynamic_entries}
+    got = dynamic.get(tags.PLTGOT)
+    local_entries = dynamic.get(tags.MIPS_LOCAL_GOTNO)
+    first_symbol = dynamic.get(tags.MIPS_GOTSYM)
+    if not got or local_entries is None or first_symbol is None:
+        return {}
+    pointer_size = 8 if lief_binary.header.identity_class == lief.ELF.Header.CLASS.ELF64 else 4
+    imports = {}
+    for index, symbol in enumerate(lief_binary.dynamic_symbols):
+        if index < first_symbol or not symbol.imported or not symbol.is_function:
+            continue
+        symbol_name = lief_name(symbol)
+        if not symbol_name:
+            continue
+        api = (_symbol_library(symbol), symbol_name)
+        imports[got + (local_entries + index - first_symbol) * pointer_size] = api
+        if symbol.value:
+            imports[symbol.value] = api
+    return imports
 
 
 def parse_macho_bindings(lief_binary, adjustment=0):

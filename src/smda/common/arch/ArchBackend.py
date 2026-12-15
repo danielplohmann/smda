@@ -35,6 +35,9 @@ class ArchBackend:
     #: that starts where it stopped. Needs a decoder whose result at an address does not
     #: depend on which call reached it, or a decodeWindowGuard() that knows when it does.
     resumes_decode_windows = False
+    #: whether an all-zero instruction speaks against the bytes being code. Not where it is the
+    #: instruction set's nop (MIPS).
+    zero_is_suspicious = True
 
     # --- architecture-specific collaborator factories ---------------------
     def createCapstone(self, bitness):
