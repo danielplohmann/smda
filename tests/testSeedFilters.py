@@ -72,7 +72,7 @@ class SeedAddressTakenCodeTest(unittest.TestCase):
             fc_manager=manager,
             disassembly=types.SimpleNamespace(ins2fn={}, getBytes=lambda addr, size: code[:size]),
             capstone=Cs(CS_ARCH_X86, CS_MODE_64),
-            _getDisasmWindowBuffer=lambda addr, size: code[:size],
+            getDisasmWindowBuffer=lambda addr, size: code[:size],
         )
         state = types.SimpleNamespace(instruction_start_bytes=set(), start_addr=0x140002000)
         X86Backend._seedAddressTakenCode(d, target, state)

@@ -93,6 +93,8 @@ past roughly six lines it belongs in the PR the entry links.
   fixtures:* -1.0% instructions in total, all fixtures within +0.8% but pe_export (+6.3% on a tiny base).
   *Measured by the Malpedia benchmark (155 files, Python 3.11, same runner), which times the analysis only:*
   median paired time per file +6.7%.
+- **(core)** `_getDisasmWindowBuffer` is now public as `getDisasmWindowBuffer`, since the x86 analyzers outside
+  the disassembler read code bytes through it.
 
 ### Deprecated
 

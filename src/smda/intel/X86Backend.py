@@ -442,7 +442,7 @@ class X86Backend(ArchBackend):
         if not any(start <= target < end for start, end in cls._getImportStubRanges(binary_info)):
             return None
 
-        for address, size, mnemonic, op_str in d.capstone.disasm_lite(d._getDisasmWindowBuffer(target), target):
+        for address, size, mnemonic, op_str in d.capstone.disasm_lite(d.getDisasmWindowBuffer(target), target):
             mnemonic = mnemonic.split(" ")[-1]
             if mnemonic in ("endbr32", "endbr64", "nop"):
                 continue
@@ -615,7 +615,7 @@ class X86Backend(ArchBackend):
     @staticmethod
     def _straightRunReturns(d, address):
         """Whether the code at `address`, decoded straight on, returns before it jumps."""
-        window = d._getDisasmWindowBuffer(address, 0x200)
+        window = d.getDisasmWindowBuffer(address, 0x200)
         for _i_address, _i_size, mnemonic, _op_str in d.capstone.disasm_lite(window, address):
             mnemonic = mnemonic.split(" ")[-1]
             if mnemonic in ("ret", "retn"):
@@ -714,7 +714,7 @@ class X86Backend(ArchBackend):
         candidates = d.fc_manager.getFunctionStartCandidates()
         # Go aligns the deferred-return call it plants behind a panic with multi-byte nops
         filler_ends_run = getattr(d.disassembly, "language_guess", None) != "go"
-        window = d._getDisasmWindowBuffer(addr, _REENTRY_WINDOW)
+        window = d.getDisasmWindowBuffer(addr, _REENTRY_WINDOW)
         for ins_addr, ins_size, mnemonic, op_str in d.capstone.disasm_lite(window, addr):
             mnemonic = mnemonic.split(" ")[-1]
             if mnemonic == "add" and op_str.startswith("esp, ") and d.disassembly.binary_info.bitness == 32:
@@ -798,7 +798,7 @@ class X86Backend(ArchBackend):
         distance = -addr % 16
         if not distance:
             return False
-        window = d._getDisasmWindowBuffer(addr)
+        window = d.getDisasmWindowBuffer(addr)
         if len(window) <= distance or window[:1] not in GAP_SEQUENCE_FIRST_BYTES:
             return False
         # more filler at the boundary means the run did not end there, so the boundary aligns
@@ -842,9 +842,7 @@ class X86Backend(ArchBackend):
         """Whether the first instructions at target read as code: no zero-byte filler, no trap
         and no decode failure before the first few instructions are through."""
         decoded = 0
-        for _address, _size, mnemonic, op_str in d.capstone.disasm_lite(
-            d._getDisasmWindowBuffer(target, 24), target, 4
-        ):
+        for _address, _size, mnemonic, op_str in d.capstone.disasm_lite(d.getDisasmWindowBuffer(target, 24), target, 4):
             if mnemonic in TRAP_INS or (mnemonic == "add" and op_str in _ZERO_FILL_OPERANDS):
                 return False
             decoded += 1
@@ -1039,7 +1037,7 @@ class X86Backend(ArchBackend):
         Go's stack check branches from the entry to a block that calls `runtime.morestack` and
         jumps back to the entry. A block that returns to this function's entry is this function's
         own, whatever else (such as a stray e8 byte read as a call) names it as a candidate."""
-        window = d._getDisasmWindowBuffer(addr, _REENTRY_WINDOW)
+        window = d.getDisasmWindowBuffer(addr, _REENTRY_WINDOW)
         for _, _, mnemonic, op_str in d.capstone.disasm_lite(window, addr):
             mnemonic = mnemonic.split(" ")[-1]
             if mnemonic == "jmp":
@@ -1276,7 +1274,7 @@ class X86Backend(ArchBackend):
         distance = -target % 16
         if not distance:
             return False
-        window = d._getDisasmWindowBuffer(target, distance + 5)
+        window = d.getDisasmWindowBuffer(target, distance + 5)
         run = window[:distance]
         return (
             len(window) >= distance + 5
@@ -2165,7 +2163,7 @@ class X86Backend(ArchBackend):
                 )
             ):
                 reached_by_call = previous_mnemonic == "call"
-                instruction_bytes = d._getDisasmWindowBuffer(i_address)
+                instruction_bytes = d.getDisasmWindowBuffer(i_address)
                 # isAlignmentSequence can only return True when the FIRST decoded instruction's bytes
                 # are in GAP_SEQUENCES (otherwise it breaks with instructions_analyzed == 0, and the
                 # trailing-mnemonic check can only force False), so this byte-level test is a
@@ -2304,7 +2302,7 @@ class X86Backend(ArchBackend):
                 ):
                     # and filler up to the next boundary puts the next function's entry there,
                     # as the alignment-after-call rule above seeds it
-                    window = d._getDisasmWindowBuffer(following)
+                    window = d.getDisasmWindowBuffer(following)
                     entry = following if d.fc_manager.isHotpatchPrologue(window[:5]) else (following + 15) & ~15
                     d.fc_manager.addCandidate(d.fc_manager.entryBehindSanitizerPrefix(entry), is_gap=True)
         elif i_kind == _KIND_JMP:

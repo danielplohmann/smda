@@ -133,7 +133,7 @@ class NoreturnAnalyzer:
         decoded = self._decoded
         raw = self.decoded_instructions
         first = None
-        for insn in capstone.disasm_lite(self._d._getDisasmWindowBuffer(addr, _RUN_WINDOW), addr, _RUN_COUNT):
+        for insn in capstone.disasm_lite(self._d.getDisasmWindowBuffer(addr, _RUN_WINDOW), addr, _RUN_COUNT):
             address, size, mnemonic, op_str = insn
             if address in decoded:
                 break
