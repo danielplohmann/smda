@@ -97,6 +97,19 @@ class ArchBackend:
         """
 
     # --- per-instruction control-flow analysis ---------------------------
+    @staticmethod
+    def _followDispatch(disassembler, state, address, targets):
+        for target in targets:
+            if disassembler.disassembly.isAddrWithinMemoryImage(target):
+                state.addBlockToQueue(target)
+                state.addCodeRef(address, target, by_jump=True)
+
+    def resumeAnalysis(self, disassembler, state):
+        """Called when a function's block queue runs empty. A backend that put off work it can
+        only do with the rest of the function decoded (a switch dispatch whose table base is
+        set on a way not yet walked) does it now and returns whether that queued more blocks."""
+        return False
+
     def analyzeInstruction(self, disassembler, instruction, state, previous_instruction, start_addr):
         """Analyze a single decoded instruction and update ``state`` accordingly.
 

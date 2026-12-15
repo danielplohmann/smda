@@ -477,7 +477,7 @@ class RecursiveDisassembler:
         lite_capstone = self._lite_capstone if self._lite_capstone is not None else self.capstone
         decoded_instructions = self.backend.decodedInstructions
         decoded = None
-        while state.hasUnprocessedBlocks():
+        while state.hasUnprocessedBlocks() or self.backend.resumeAnalysis(self, state):
             blocks_processed += 1
             if blocks_processed % _TIMEOUT_POLL_BLOCKS == 0 and self._analysisTimeoutTripped():
                 break

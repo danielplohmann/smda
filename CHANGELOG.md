@@ -73,6 +73,20 @@ past roughly six lines it belongs in the PR the entry links.
 ### Added
 
 ### Changed
+- **(aarch64, arm)** Switch dispatches are read from what the instructions compute before the context and pattern
+  resolvers are asked. The walk is the one `SliceEvaluator` does on x86, written arch-neutral in
+  `smda.common.slicing` with the instruction semantics per backend (the x86 evaluator is not moved onto it here).
+  The older resolvers stay as the fallback for what it declines: no bound it can see, a second test of the index
+  it does not understand, a write it does not model, a frame slot the function may reach through a pointer.
+  Beyond the x86 version it takes a mask or a `ccmp` as the bound, follows a table base the function sets once in
+  a callee-saved register or frame slot, reads tables lld leaves to `R_AARCH64_RELATIVE` relocations, and asks
+  again for a dispatch once the rest of the function is decoded (`ArchBackend.resumeAnalysis`). Two things are
+  taken on trust: a load from the image is constant, writable data included, and an address taken in the frame
+  is not used to write below itself.
+  *Measured on the 43 ARM and AArch64 binaries of the truth corpus:* function starts unchanged, 5,469
+  instructions move into the function the symbol tables put them in, none move out; nearly all of it is AArch64
+  (interpreter loops and `-Os` switches). *On 28 ARM Malpedia samples with symbols:* output identical.
+  *Callgrind on the gate fixtures:* -0.01% total against the parent commit, +0.32% on the AArch64 fixture.
 
 ### Deprecated
 

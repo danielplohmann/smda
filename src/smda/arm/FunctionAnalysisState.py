@@ -19,6 +19,8 @@ class FunctionAnalysisState(_CommonFunctionAnalysisState):
         self.arm_pending = {}
         self.arm_movw = {}
         self.arm_indirect_jumps = []
+        # indirect jumps nothing resolved yet, asked again once the rest of the function is decoded
+        self.deferred_dispatches = []
         #: whether a symbol or unwind record states this start; set by the backend
         self.arm_declared = None
 

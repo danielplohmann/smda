@@ -71,7 +71,7 @@ class TestAArch64JumpTableLsl(unittest.TestCase):
         fake_state = FakeState(instructions)
         analyzer = AArch64JumpTableAnalyzer(fake_disassembler)
 
-        targets = analyzer.getJumpTargets(instructions[-1], fake_state)
+        targets = analyzer._contextTargets(instructions[-1], fake_state)
         self.assertEqual(targets[:3], [0x411120, 0x411140, 0x411160])
 
     def test_anchor_in_second_add_operand_is_still_the_rebase_base(self):
@@ -137,7 +137,7 @@ class TestAArch64JumpTableLsl(unittest.TestCase):
             instructions.append((addr, 4, inst.mnemonic, inst.op_str, inst.bytes))
 
         analyzer = AArch64JumpTableAnalyzer(FakeDisassembler(disassembly, capstone))
-        targets = analyzer.getJumpTargets(instructions[-1], FakeState(instructions))
+        targets = analyzer._contextTargets(instructions[-1], FakeState(instructions))
 
         self.assertEqual(targets[:3], [0x411108, 0x411110, 0x411118])
 
@@ -204,7 +204,7 @@ class TestAArch64JumpTableLsl(unittest.TestCase):
             instructions.append((addr, 4, inst.mnemonic, inst.op_str, inst.bytes))
 
         analyzer = AArch64JumpTableAnalyzer(FakeDisassembler(disassembly, capstone))
-        targets = analyzer.getJumpTargets(instructions[-1], FakeState(instructions))
+        targets = analyzer._contextTargets(instructions[-1], FakeState(instructions))
 
         # anchor 0x411100 + (delta << 2): two entries resolve *before* the table, which is
         # exactly what the unsigned read cannot express.

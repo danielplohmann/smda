@@ -511,6 +511,47 @@ class ArmJumpTableAnalyzer:
         return [], None
 
     def getJumpTargets(self, jump_instruction, state):
+        return self._sliceTargets(jump_instruction, state) or self._patternTargets(jump_instruction, state)
+
+    def getDeferredTargets(self, jump_instruction, state):
+        """A dispatch nothing resolved when it was decoded, asked again with the whole function."""
+        return self._sliceTargets(jump_instruction, state)
+
+    def _sliceTargets(self, jump_instruction, state):
+        """The dispatch evaluated from its operands' definitions (SliceEvaluator); [] if that
+        does not bound a table, which leaves it to the pattern matching."""
+        evaluator = getattr(self, "_slice_evaluator", None)
+        if evaluator is None:
+            from smda.arm.SliceEvaluator import ArmSliceEvaluator
+
+            evaluator = self._slice_evaluator = ArmSliceEvaluator(self.disassembler)
+        address = jump_instruction[0]
+        start = state.start_addr
+        extent = []
+
+        def endsMaskedTable(target, entry_address):
+            # a mask bounds the index by its width, not by the case count: the table ends where
+            # an entry leaves the function, below its start or at the next routine that
+            # something other than this table names
+            if not extent:
+                high = self._declaredExtent(state)[1]
+                extent.append(self._nextReferencedStart(start, entry_address) if high is None else high)
+            return not start <= target < extent[0]
+
+        evaluator.useState(state)
+        targets, reads = evaluator.resolve(
+            jump_instruction, state, self.disassembly.binary_info.isInCodeAreas, endsMaskedTable
+        )
+        # a table into starts that symbols, unwind records or direct calls vouch for is a
+        # tail-call table, not a switch
+        strong = self.disassembler.fc_manager.getStrongFunctionStarts()
+        if any(target in strong and target != start for target in targets):
+            return []
+        for read_address, size in reads:
+            state.addDataRef(address, read_address, size=size, is_table=True)
+        return targets
+
+    def _patternTargets(self, jump_instruction, state):
         d = self.disassembler
         address = jump_instruction[0]
         decoded = decode(d, [jump_instruction])
