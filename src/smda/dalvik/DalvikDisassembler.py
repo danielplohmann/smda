@@ -1394,9 +1394,6 @@ class DalvikDisassembler:
         end = header_off + 16 + insns_size_units * 2
         claimed_intervals.append((header_off, end))
 
-    def _intervalContains(self, claimed_intervals, point):
-        return any(start <= point < end for start, end in claimed_intervals)
-
     def _intervalOverlaps(self, claimed_intervals, start, end):
         return any(start < b and a < end for a, b in claimed_intervals)
 

@@ -20,7 +20,7 @@ def _analyzer(code, mode):
         start = addr - BASE
         return code[start : start + (size or 16)] if 0 <= start < len(code) else b""
 
-    d = SimpleNamespace(_getDisasmWindowBuffer=window)
+    d = SimpleNamespace(getDisasmWindowBuffer=window)
     return NoreturnAnalyzer(d, X86Backend), Cs(CS_ARCH_X86, mode)
 
 

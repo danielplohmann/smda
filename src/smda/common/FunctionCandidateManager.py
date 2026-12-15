@@ -407,27 +407,6 @@ class FunctionCandidateManager:
         """Architecture-specific gap scan; implemented per backend."""
         raise NotImplementedError
 
-    def checkFunctionOverlap(self):
-        if self.disassembly is None:
-            return False
-        function_boundaries = []
-        for function in self.disassembly.functions:
-            min_addr = self.getBitMask()
-            max_addr = 0
-            for block in self.disassembly.functions[function]:
-                min_addr = min(min_addr, min([instruction[0] for instruction in block]))
-                max_addr = max(
-                    max_addr,
-                    max([instruction[0] + instruction[1] for instruction in block]),
-                )
-            function_boundaries.append((min_addr, max_addr))
-        current_entry = (0, 0)
-        for entry in sorted(function_boundaries):
-            if current_entry[1] > entry[0]:
-                return True
-            current_entry = entry
-        return False
-
     def ensureCandidate(self, addr):
         """create candidate if it does not exist yet, returns True if newly created, else False"""
         if addr not in self.candidates:

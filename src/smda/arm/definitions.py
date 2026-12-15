@@ -555,17 +555,3 @@ def countModeMarkers(buffer, start=0, end=None):
     arm = sum(_countAligned(buffer, pattern, A32_INSTRUCTION_SIZE, start, end) for pattern in A32_MODE_MARKERS)
     thumb = sum(_countAligned(buffer, pattern, T16_INSTRUCTION_SIZE, start, end) for pattern in T32_MODE_MARKERS)
     return arm, thumb
-
-
-def probeThumbPreference(buffer, start=0, end=None):
-    """Whether the code in ``buffer[start:end]`` is predominantly T32 rather than A32.
-
-    Measured over clang-built A32, T32 and mixed images of three libraries and a GCC-built
-    A32 malware sample: no A32 image held a single T32 ``bx lr`` and no T32 image a single
-    A32 marker word, so the larger count names the instruction set. None when neither
-    appears; the caller then keeps whatever it already believed.
-    """
-    arm, thumb = countModeMarkers(buffer, start, end)
-    if arm == thumb:
-        return None
-    return thumb > arm

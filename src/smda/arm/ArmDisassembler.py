@@ -29,7 +29,7 @@ class ArmDisassembler(RecursiveDisassembler):
     def __init__(self, config, forced_bitness=None):
         super().__init__(config, ArmBackend(), forced_bitness=forced_bitness)
 
-    def _getDisasmWindowBuffer(self, addr, size=None):
+    def getDisasmWindowBuffer(self, addr, size=None):
         binary_info = self.disassembly.binary_info
         if binary_info is None:
             return b""

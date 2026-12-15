@@ -594,12 +594,12 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         # SMDA-VA [start, end) ranges of Mach-O sections holding instructions.
         # pure_only restricts to S_ATTR_PURE_INSTRUCTIONS sections (no mixed
         # code/data), for scans that decode every word as an instruction.
-        ins_flags = lief.MachO.Section.FLAGS.PURE_INSTRUCTIONS.value
+        ins_flags = [lief.MachO.Section.FLAGS.PURE_INSTRUCTIONS]
         if not pure_only:
-            ins_flags += lief.MachO.Section.FLAGS.SOME_INSTRUCTIONS.value
+            ins_flags.append(lief.MachO.Section.FLAGS.SOME_INSTRUCTIONS)
         ranges = []
         for section in macho.sections:
-            if section.virtual_address and section.flags.value & ins_flags:
+            if section.virtual_address and any(section.has(flag) for flag in ins_flags):
                 start = section.virtual_address + adjustment
                 ranges.append((start, start + section.size))
         return ranges
@@ -941,7 +941,9 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
 
         for low, high in exec_ranges:
             pages: dict[int, int] = {}  # Xd -> adrp page base currently held in that register
-            addr = low
+            # a section header can claim far more than the image holds
+            addr = max(low, base)
+            high = min(high, base + len(binary))
             match_count = 0
             while addr + INSTRUCTION_SIZE <= high:
                 if match_count % _TIMEOUT_POLL_INTERVAL == 0 and self._candidateTimeoutTripped():

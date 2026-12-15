@@ -19,9 +19,11 @@ def get_active_macho_binary(lief_binary, *, bitness=None, architecture=""):
             if bitness and binary_bitness != bitness:
                 continue
             if architecture:
-                cpu_type = getattr(binary.header, "cpu_type", None)
-                is_intel = cpu_type in (lief.MachO.Header.CPU_TYPE.X86, lief.MachO.Header.CPU_TYPE.X86_64)
-                is_arm = cpu_type in (lief.MachO.Header.CPU_TYPE.ARM, lief.MachO.Header.CPU_TYPE.ARM64)
+                cpu_type = binary.header.cpu_type
+                # lief hands an unknown cpu type back as a plain int, which its enum refuses to be compared with
+                known = type(cpu_type) is not int
+                is_intel = known and cpu_type in (lief.MachO.Header.CPU_TYPE.X86, lief.MachO.Header.CPU_TYPE.X86_64)
+                is_arm = known and cpu_type in (lief.MachO.Header.CPU_TYPE.ARM, lief.MachO.Header.CPU_TYPE.ARM64)
                 if architecture == "intel" and not is_intel:
                     continue
                 if architecture in ("arm", "aarch64") and not is_arm:

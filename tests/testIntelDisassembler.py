@@ -1300,7 +1300,7 @@ class TestIntelDisassembler(unittest.TestCase):
         disassembler = SimpleNamespace(
             disassembly=SimpleNamespace(binary_info=binary_info),
             capstone=Cs(CS_ARCH_X86, CS_MODE_64),
-            _getDisasmWindowBuffer=lambda addr: b"\xf3\x0f\x1e\xfa" + b"\x90" * 4,
+            getDisasmWindowBuffer=lambda addr: b"\xf3\x0f\x1e\xfa" + b"\x90" * 4,
         )
 
         self.assertIsNone(X86Backend._resolveImportSlot(disassembler, 0x1000))
@@ -1320,7 +1320,7 @@ class TestIntelDisassembler(unittest.TestCase):
         # int3/hlt) -- an int3 first byte would instead match analyzeInstruction()'s
         # earlier int3/hlt branch and never reach the call-alignment branch under test.
         # Mirrors the real analyzeInstruction() call site (RecursiveDisassembler.
-        # _getDisasmWindowBuffer, capstone disasm_lite tuples) closely enough to
+        # getDisasmWindowBuffer, capstone disasm_lite tuples) closely enough to
         # exercise the production alignment-cut branch in X86Backend.analyzeInstruction
         # end-to-end.
         base_addr = 0x400000
@@ -1365,7 +1365,7 @@ class TestIntelDisassembler(unittest.TestCase):
             # no function analyzed yet, so nothing says the callee returns
             disassembly=SimpleNamespace(binary_info=binary_info, language_guess="msvc", functions={}),
             fc_manager=fc_manager,
-            _getDisasmWindowBuffer=_get_window,
+            getDisasmWindowBuffer=_get_window,
         )
         state = FunctionAnalysisState(call_addr, SimpleNamespace())
         previous_instruction = (call_addr, 5, previous_mnemonic, "0x407000")
@@ -1437,7 +1437,7 @@ class TestIntelDisassembler(unittest.TestCase):
         self.assertEqual(fc_manager.added_candidates, [align_addr])
 
     def _paddingWindow(self, window_bytes):
-        d = SimpleNamespace(_getDisasmWindowBuffer=lambda addr: window_bytes)
+        d = SimpleNamespace(getDisasmWindowBuffer=lambda addr: window_bytes)
         return X86Backend._paddingFillsToAlignment(d, self.PADDING_ADDR)
 
     #: five bytes short of the next 16-byte boundary, so a run has somewhere to fill
@@ -1465,7 +1465,7 @@ class TestIntelDisassembler(unittest.TestCase):
         self.assertFalse(self._paddingWindow(b"\x90" * 15))
 
     def test_an_address_already_on_the_boundary_has_no_run_to_read(self):
-        d = SimpleNamespace(_getDisasmWindowBuffer=lambda addr: b"\x90" * 15)
+        d = SimpleNamespace(getDisasmWindowBuffer=lambda addr: b"\x90" * 15)
 
         self.assertFalse(X86Backend._paddingFillsToAlignment(d, 0x401000))
 

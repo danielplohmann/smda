@@ -396,7 +396,11 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         jump tables and literals inside its code. Returns ``(address, thumb)`` of the symbols
         defined in code."""
         header = macho.header
-        if header.cpu_type != lief.MachO.Header.CPU_TYPE.ARM or header.cpu_subtype not in _MACHO_THUMB_SUBTYPES:
+        if (
+            type(header.cpu_type) is int
+            or header.cpu_type != lief.MachO.Header.CPU_TYPE.ARM
+            or header.cpu_subtype not in _MACHO_THUMB_SUBTYPES
+        ):
             return []
         self._a32_needs_declaration = True
         binary_info = self.disassembly.binary_info
@@ -410,7 +414,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             if section.size and section.has(lief.MachO.Section.FLAGS.SOME_INSTRUCTIONS):
                 start = section.virtual_address
                 code_sections.append((start, start + section.size))
-                if "stub" in section.name:
+                if "stub" in str(section.name):
                     # the linker's stubs and lazy-binding helper are A32 in a Thumb image
                     thumb = _codeThumb(bytes(section.content), _STUB_A32_SHARE)
                     if thumb is not None:
@@ -886,7 +890,11 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         code_areas = binary_info.code_areas
         if not ranges and code_areas:
             ranges = [(start, end) for start, end in code_areas]
-        self._exec_ranges = sorted(ranges)
+        image_start = binary_info.base_addr
+        image_end = image_start + len(binary_info.binary)
+        self._exec_ranges = sorted(
+            (min(max(start, image_start), image_end), min(max(end, image_start), image_end)) for start, end in ranges
+        )
         return self._exec_ranges
 
     def isExecutable(self, addr):
@@ -1023,7 +1031,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             for start, following in zip(self._exidx_starts, self._exidx_starts[1:], strict=False)
             if start in extab_starts
         ]
-        for start, following in zip(ordered, ordered[1:] + [None], strict=True):
+        for start, following in zip(ordered, [*ordered[1:], None], strict=False):
             if self._declaredThumb(start) is None:
                 thumb = self._entryThumb(start, following)
                 if thumb is not None:

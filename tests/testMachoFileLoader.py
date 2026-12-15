@@ -7,6 +7,7 @@ from unittest import mock
 import lief
 
 from smda.common.BinaryInfo import BinaryInfo
+from smda.common.SmdaReport import SmdaReport
 from smda.Disassembler import Disassembler
 from smda.SmdaConfig import SmdaConfig
 from smda.utility.MachoFileLoader import MachoFileLoader
@@ -44,6 +45,9 @@ class _Section:
         self.size = size
         self.flags = SimpleNamespace(value=flags)
         self.alignment = alignment
+
+    def has(self, flag):
+        return bool(self.flags.value & flag.value)
 
 
 class _MappableSection(SimpleNamespace):
@@ -385,6 +389,20 @@ class TestMachoFileLoader(unittest.TestCase):
         self.assertEqual(unmapped.getFunction(unmapped.base_addr + unmapped.oep).function_name, "_main")
         self.assertEqual(controlled.num_functions, unmapped.num_functions)
         self.assertEqual(controlled.xmetadata, unmapped.xmetadata)
+
+    def test_macho_without_entry_command_has_no_oep(self):
+        xored = (Path(__file__).resolve().parent / "komplex_xored").read_bytes()
+        raw = bytearray(byte ^ (index % 256) for index, byte in enumerate(xored))
+        # LC_MAIN turned into a second LC_UUID, which is as long: the image names no entry, and
+        # entry 0 minus the base is no offset a report can be read back with
+        entry_command = raw.index(struct.pack("<II", 0x80000028, 24))
+        raw[entry_command : entry_command + 4] = struct.pack("<I", 0x1B)
+        config = SmdaConfig()
+        config.WITH_STRINGS = False
+        report = Disassembler(config).disassembleUnmappedBuffer(bytes(raw))
+        self.assertEqual(report.status, "ok")
+        self.assertIsNone(report.oep)
+        self.assertIsNone(SmdaReport.fromDict(report.toDict()).oep)
 
     def test_calculate_base_address_rejects_negative_candidates(self):
         # a section whose offset exceeds its virtual address yields a negative base

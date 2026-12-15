@@ -19,15 +19,15 @@ class TestDisasmWindowBounds(unittest.TestCase):
         # a negative relative offset smaller than the image wrapped to the tail of the image, so
         # bytes from an unrelated location were decoded and booked as if they lived at the target.
         stub = _stub(0x400000, b"\x90" * 0x100 + b"\xcc" * 0x10)
-        self.assertEqual(RecursiveDisassembler._getDisasmWindowBuffer(stub, 0x3FFFF0), b"")
+        self.assertEqual(RecursiveDisassembler.getDisasmWindowBuffer(stub, 0x3FFFF0), b"")
 
     def test_target_past_image_end_yields_no_bytes(self):
         stub = _stub(0x400000, b"\x90" * 0x100)
-        self.assertEqual(RecursiveDisassembler._getDisasmWindowBuffer(stub, 0x400100), b"")
+        self.assertEqual(RecursiveDisassembler.getDisasmWindowBuffer(stub, 0x400100), b"")
 
     def test_in_image_target_still_yields_the_window(self):
         stub = _stub(0x400000, b"\x90" * 0x100)
-        self.assertEqual(RecursiveDisassembler._getDisasmWindowBuffer(stub, 0x400010), b"\x90" * 15)
+        self.assertEqual(RecursiveDisassembler.getDisasmWindowBuffer(stub, 0x400010), b"\x90" * 15)
 
     def test_block_decode_preserves_architecture_windows_across_refills(self):
         cases = (
@@ -43,7 +43,7 @@ class TestDisasmWindowBounds(unittest.TestCase):
                 config.TIMEOUT = 5
                 disassembler = Disassembler(config, backend=architecture)
                 engine = disassembler.disassembler
-                with patch.object(engine, "_getDisasmWindowBuffer", wraps=engine._getDisasmWindowBuffer) as decode:
+                with patch.object(engine, "getDisasmWindowBuffer", wraps=engine.getDisasmWindowBuffer) as decode:
                     report = disassembler.disassembleBuffer(binary, 0x10000, bitness=bitness)
                 self.assertEqual(report.status, "ok")
                 self.assertIsNotNone(report.getFunction(0x10000))

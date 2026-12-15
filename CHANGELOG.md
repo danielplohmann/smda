@@ -73,6 +73,34 @@ past roughly six lines it belongs in the PR the entry links.
 ### Added
 
 ### Changed
+
+### Deprecated
+
+### Removed
+
+### Fixed
+
+### Security
+
+### Compatibility
+
+## [v5.2.0] - 2026-12-15
+
+### Added
+- **(intel)** Switch tables the operand-text patterns miss are now read from what the instructions compute. When
+  every pattern comes back empty, `SliceEvaluator` walks back from the dispatch along the path that reaches it,
+  substitutes each register's definition from capstone's operands, and reads the table for the indices the bound
+  check allows. It gives up rather than guesses: no bound check, a write it does not model, an entry that is not
+  code, or a table into other functions' entries (a tail-call table). *Measured on the 275-binary truth corpus
+  and 30 x64 Malpedia samples:* function starts unchanged, 33,867 instructions move into the function the symbol
+  tables put them in, none move out. *Callgrind on the gate fixtures:* +0.06% total against the parent commit.
+
+### Changed
+- **(common)** CIL and Dalvik share one per-function analysis state. Both kept near-identical copies of the
+  code-ref bookkeeping, function booking and block reconstruction; they now subclass
+  `BytecodeFunctionAnalysisState` and keep only what differs. Internal helpers with no caller are gone too
+  (-236 lines in `src/smda/`). *Measured on the bundled test binaries:* reports bit-identical on all 38 that
+  analyse. *Measured under callgrind on the gate fixtures:* -0.4% in total, blockblast +0.3%, njrat -0.2%.
 - **(core)** The new checks cost analysis time. A call into a local function now walks the callee to decide
   whether it returns, unless the code after the call uses the result; unwind-record checks run per branch where an
   image has records; ARM reads literal pools and IT blocks around candidate entries. The analysis takes over the
@@ -81,10 +109,8 @@ past roughly six lines it belongs in the PR the entry links.
   fixtures:* -1.0% instructions in total, all fixtures within +0.8% but pe_export (+6.3% on a tiny base).
   *Measured by the Malpedia benchmark (155 files, Python 3.11, same runner), which times the analysis only:*
   median paired time per file +6.7%.
-
-### Deprecated
-
-### Removed
+- **(core)** `_getDisasmWindowBuffer` is now public as `getDisasmWindowBuffer`, since the x86 analyzers outside
+  the disassembler read code bytes through it.
 
 ### Fixed
 - **(core)** Function starts and extents now match symbol, unwind and debug-info tables on every architecture and
@@ -132,10 +158,25 @@ past roughly six lines it belongs in the PR the entry links.
   to `lea ecx, [esp+4]`, or to the CET pad in front of it, when a return or alignment fill precedes it; 32-bit
   only. *Measured against `9aae986` on 221 stripped Malpedia ELF and Mach-O samples scored by their own symbols
   (not bundled):* `main` found in 7 samples, nothing else moves.
-
-### Security
+- **(core)** Eight defects found by fuzzing with checks on the report, not only on crashes. A block ran on
+  across a gap when an unresolved indirect jump had the function's entry behind it, and a block start nothing
+  refers to (a landing pad behind a call that does not return) was also kept as the tail of the block in front,
+  so its instructions were in the function twice. An ELF header that declares executable ranges far larger than
+  the image made the ARM and AArch64 scans walk them for the whole time budget (a 284-byte file); code areas are
+  now cut to the mapped image. A Mach-O without an entry command got a negative `oep`, which
+  `SmdaReport.fromDict` refuses; it is `None` now. A Mach-O section name that is not UTF-8 comes back from lief as bytes and raised
+  `TypeError` in the ARM stub scan; Mach-O section flags lief has no name for raised in the code-area
+  walk (the flags are now asked for one by one); a Mach-O cpu type lief has no name for comes back as a plain
+  int, and comparing it with the enum raised `TypeError`; an ARM ELF whose `PT_ARM_EXIDX` segment has no entry
+  raised `ValueError` in the pairing of its starts. All four ended as an error report. The fuzz targets fail on a small image that times out, on those block
+  faults and on an error report whose traceback ends in a defect exception. *Measured against the previous head on the 50 bundled fixtures:* function and instruction
+  sets identical, blocks of 5 functions change (`cxx_eh_elf_x64_O2`, `elf_cxx_landing_pads_x64`); callgrind gate
+  +0.22% instructions.
 
 ### Compatibility
+- The `pic_hash` and block hashes of a function that held instructions twice change (5 functions in two bundled
+  C++ fixtures), and a block that ran across a gap is now two. `code_areas` in a report no longer reach past the
+  mapped image. No compatibility constant moved.
 - Recovery output moves on most binaries: functions start, end and split where the image's tables say they do.
   The Malpedia benchmark diff is expected to be non-empty for that reason. No compatibility constant moved.
 
@@ -1304,7 +1345,8 @@ the very bottom predate versioned releases entirely.
  * 2018-11-26: Better handling of multibyte NOPs, ELF loader now provides base addr.
  * 2018-09-28: We now have functional PE/ELF loaders.
 
-[Unreleased]: https://github.com/danielplohmann/smda/compare/v5.1.1...HEAD
+[Unreleased]: https://github.com/danielplohmann/smda/compare/v5.2.0...HEAD
+[v5.2.0]: https://github.com/danielplohmann/smda/compare/v5.1.1...v5.2.0
 [v5.1.1]: https://github.com/danielplohmann/smda/compare/v5.1.0...v5.1.1
 [v5.1.0]: https://github.com/danielplohmann/smda/compare/v5.0.2...v5.1.0
 [v5.0.2]: https://github.com/danielplohmann/smda/compare/v5.0.1...v5.0.2
