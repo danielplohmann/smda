@@ -337,15 +337,16 @@ class MachoFileLoader:
         macho_file = MachoFileLoader._getMachoBinary(binary, parsed)
         if not macho_file:
             return []
+        # Section.flags raises on bits lief has no name for; has() asks for one flag
         ins_flags = (
-            lief.MachO.Section.FLAGS.PURE_INSTRUCTIONS.value
-            + lief.MachO.Section.FLAGS.SELF_MODIFYING_CODE.value
-            + lief.MachO.Section.FLAGS.SOME_INSTRUCTIONS.value
+            lief.MachO.Section.FLAGS.PURE_INSTRUCTIONS,
+            lief.MachO.Section.FLAGS.SELF_MODIFYING_CODE,
+            lief.MachO.Section.FLAGS.SOME_INSTRUCTIONS,
         )
         exec_prot = int(lief.MachO.SegmentCommand.VM_PROTECTIONS.X)
         code_areas = []
         for section in macho_file.sections:
-            if section.flags.value & ins_flags:
+            if any(section.has(flag) for flag in ins_flags):
                 section_start = section.virtual_address
                 section_size = section.size
                 if section.alignment and section_size % section.alignment != 0:

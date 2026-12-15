@@ -247,9 +247,10 @@ class SmdaFuzzRegressionTest(unittest.TestCase):
                 self.assertIn(target_name, TARGETS, f"{path.name} does not name a known target")
                 TARGETS[target_name](decode_fixture(path.read_bytes(), path.name))
 
-    def test_pinned_disassembler_artifacts_finish_within_the_budget(self):
-        # their headers declare code far outside the image, and scanning that range used to
-        # take whatever time the analysis was given
+    def test_pinned_disassembler_artifacts_are_analyzed(self):
+        # headers that declare code far outside the image used to take whatever time the
+        # analysis was given; a section name that is not UTF-8 and section flags lief has no
+        # name for ended it in an error report
         for path in sorted(REGRESSION_DIR.glob("disassembler_*_xored")):
             with self.subTest(artifact=path.name):
                 config = SmdaConfig()

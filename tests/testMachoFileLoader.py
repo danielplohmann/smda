@@ -46,6 +46,9 @@ class _Section:
         self.flags = SimpleNamespace(value=flags)
         self.alignment = alignment
 
+    def has(self, flag):
+        return bool(self.flags.value & flag.value)
+
 
 class _MappableSection(SimpleNamespace):
     """Section double carrying the fields MachoFileLoader.mapBinary actually reads."""

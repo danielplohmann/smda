@@ -11,7 +11,9 @@ provider; the mutation engine explores those bytes like any other, and replay
 stays byte-exact.
 """
 
+import builtins
 import json
+import re
 import struct
 
 import lief
@@ -49,6 +51,10 @@ FUZZING_DEFECT_EXCEPTION_TYPES = (
     ZeroDivisionError,
     struct.error,
 )
+
+# struct.error is left out: an error report does not say which loader raised it
+_REPORTED_DEFECT_TYPES = tuple(cls for cls in FUZZING_DEFECT_EXCEPTION_TYPES if cls is not struct.error)
+_RAISED_RE = re.compile(r"([A-Za-z_]\w*)(?::|$)")
 
 # These are documented malformed-input outcomes across the parser targets.
 FUZZING_ALLOWED_OPERATIONAL_EXCEPTION_TYPES = (ValueError, UnicodeDecodeError)
@@ -116,6 +122,13 @@ def _check_report(report):
         raise AssertionError("analysis of a small image used up the whole time budget")
     if report.status == "ok" and report.architecture in NATIVE_ARCHITECTURES:
         _check_blocks(report)
+    if report.status == "error":
+        # the pipeline turns an exception into this report; the last line of its traceback that
+        # opens with a name is the exception that got out
+        raised = next(filter(None, map(_RAISED_RE.match, reversed((report.message or "").splitlines()))), None)
+        raised = getattr(builtins, raised.group(1), None) if raised else None
+        if isinstance(raised, type) and issubclass(raised, _REPORTED_DEFECT_TYPES):
+            raise AssertionError(f"analysis failed with {raised.__name__}")
 
 
 def _check_blocks(report):

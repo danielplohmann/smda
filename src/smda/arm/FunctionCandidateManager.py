@@ -410,7 +410,7 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             if section.size and section.has(lief.MachO.Section.FLAGS.SOME_INSTRUCTIONS):
                 start = section.virtual_address
                 code_sections.append((start, start + section.size))
-                if "stub" in section.name:
+                if "stub" in str(section.name):
                     # the linker's stubs and lazy-binding helper are A32 in a Thumb image
                     thumb = _codeThumb(bytes(section.content), _STUB_A32_SHARE)
                     if thumb is not None:

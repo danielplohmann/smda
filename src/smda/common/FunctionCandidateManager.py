@@ -753,7 +753,8 @@ class FunctionCandidateManager:
                 (
                     section
                     for section in lief_binary.sections
-                    if section.name.startswith("/") and self._opensWithCie(bytes(section.content[:16]))
+                    # lief hands a name that is not UTF-8 back as bytes
+                    if str(section.name).startswith("/") and self._opensWithCie(bytes(section.content[:16]))
                 ),
                 None,
             )
