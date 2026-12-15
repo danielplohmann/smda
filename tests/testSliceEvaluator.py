@@ -104,6 +104,27 @@ class RelativeTableThroughARegisterTest(_SwitchImage, unittest.TestCase):
         self.assertIn(cases[0], [function.offset for function in report.getFunctions()])
         self.assertFalse(set(cases) & self._blocks(report))
 
+    def test_a_register_added_to_itself_does_not_grow_the_expression_without_end(self):
+        from smda.intel import SliceEvaluator as module
+
+        sizes = []
+        step = module.SliceEvaluator._step
+
+        def recording(evaluator, insn, expr):
+            sizes.append(module._size(expr))
+            return step(evaluator, insn, expr)
+
+        # cmp eax, 9; ja ret; add eax, eax (x16); jmp eax; ret
+        code = bytes.fromhex("83f8097722") + bytes.fromhex("01c0") * 16 + bytes.fromhex("ffe0c3")
+        buffer = bytearray(0x200)
+        buffer[0x100 : 0x100 + len(code)] = code
+        buffer[0x10:0x16] = bytes.fromhex("e8") + struct.pack("<i", 0x100 - 0x15) + bytes.fromhex("c3")
+        with patch.object(module.SliceEvaluator, "_step", recording):
+            report = Disassembler(SmdaConfig()).disassembleBuffer(bytes(buffer), 0, bitness=32)
+        self.assertEqual(report.status, "ok")
+        self.assertTrue(sizes)
+        self.assertLessEqual(max(sizes), module._MAX_SIZE)
+
 
 class TableBaseThroughAFrameSlotTest(_SwitchImage, unittest.TestCase):
     """The table address is spilled to `[ebp - 4]` and read back: the slot carries it."""

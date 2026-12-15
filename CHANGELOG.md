@@ -79,6 +79,12 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+- **(intel)** A register added to itself in front of a bounded `jmp reg` no longer hangs the def-use evaluator.
+  Each `add eax, eax` (or `lea eax, [eax + eax*2]`, or two registers added to each other in turn) doubled the
+  expression on the way back: 22 of them took 19 s, 30 did not finish. Expressions are capped at 64 nodes; the
+  largest on a resolved dispatch was 24. *Measured on `7704fe2`:* 55 built x86/x64 ELF cells (21,486 truth
+  functions) and the bundled fixtures are instruction-identical, crafted chains of 30 finish in under 0.01 s.
+  *The chains were reproduced by a reviewer.*
 
 ### Security
 

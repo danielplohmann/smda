@@ -29,6 +29,8 @@ from smda.intel.definitions import canonicalRegister
 LOGGER = logging.getLogger(__name__)
 
 _MAX_ENTRIES = 4096
+# an expression past this is no dispatch: `add eax, eax` doubles it with every step back
+_MAX_SIZE = 64
 _WINDOW = 40
 _FAR_WINDOW = 160
 # exits a bound check takes for an index past the last case, and the bound each one gives
@@ -81,6 +83,10 @@ def _substitute(expr, leaf, value):
     if expr[0] in ("add", "mul", "ld", "and"):
         return (expr[0], *(_substitute(part, leaf, value) if isinstance(part, tuple) else part for part in expr[1:]))
     return expr
+
+
+def _size(expr):
+    return 1 + sum(_size(part) for part in expr[1:] if isinstance(part, tuple))
 
 
 def _leaves(expr, kind, found):
@@ -460,7 +466,10 @@ class SliceEvaluator:
                     if pc is not None:
                         expr = _substitute(expr, ("r", self._family(insn, pc[0])), ("c", pc[1]))
                         continue
-                expr = self._step(insn, expr)
+                stepped = self._step(insn, expr)
+                if stepped is not expr and _size(stepped) > _MAX_SIZE:
+                    raise _Unresolvable("expression too large")
+                expr = stepped
             if _free(expr):
                 raise _Unresolvable(f"unresolved {expr}")
             if not _indexedLoad(expr):
