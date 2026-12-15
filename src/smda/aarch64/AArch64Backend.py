@@ -126,6 +126,10 @@ def _hasDataRefImmediate(op_str, base_addr, upper_addr, is_in_code_areas):
     return False
 
 
+# exit, exit_group, rt_sigreturn
+_LINUX_EXIT_SYSCALLS = frozenset((93, 94, 139))
+
+
 class AArch64Backend(ArchBackend):
     """AArch64 backend: capstone (CS_ARCH_ARM64) setup, AArch64 collaborators and
     the AArch64 control-flow classifier driving the architecture-agnostic engine.
@@ -572,6 +576,18 @@ class AArch64Backend(ArchBackend):
                 self._cutFunctionBeforeInstruction(state, previous_instruction[0], i_address)
                 return True
 
+        if (
+            previous_instruction is not None
+            and previous_mnemonic in ("mov", "add")
+            and previous_instruction[3].startswith("x29, sp")
+            and d.fc_manager.isFunctionCandidate(i_address)
+            and self._savesFrameRecord(d, instruction)
+        ):
+            # a second frame record right after this one's was set up: the function before is
+            # only a prologue (Zig drops the body of `unreachable`) and runs into the next one
+            self._cutFunctionBeforeInstruction(state, previous_instruction[0], i_address)
+            return True
+
         # Ordered, first-match-wins classifier (verified against capstone arm64).
         if i_mnemonic in RET_INS or i_mnemonic in EXCEPTION_RETURN_INS:
             # function return / exception-level return (incl. PAC retaa/retab, eret*)
@@ -629,5 +645,44 @@ class AArch64Backend(ArchBackend):
                         state.addCodeRef(i_address, target, by_jump=True)
             state.setNextInstructionReachable(False)
             state.setBlockEndingInstruction(True)
+        elif (
+            i_mnemonic == "svc"
+            and self._isExitSyscall(d, i_address)
+            # libc's own `_Exit` keeps the errno path behind the call as its code; only stop
+            # where another routine starts right behind it
+            and d.fc_manager.isFunctionCandidate(i_address + 4)
+        ):
+            self._endFunction(state)
+            LOGGER.debug("  analyzeFunction() found exiting syscall @0x%08x", i_address)
         # else: SEQUENTIAL — engine books it and continues to the next instruction.
+        return False
+
+    @staticmethod
+    def _savesFrameRecord(d, instruction):
+        """Whether `instruction`, or the one after a `sub sp, sp, #imm`, stores x29 and x30."""
+        i_address, _i_size, i_mnemonic, i_op_str = instruction
+        if i_mnemonic == "sub" and i_op_str.startswith("sp, sp, #"):
+            data = d.disassembly.getBytes(i_address + INSTRUCTION_SIZE, INSTRUCTION_SIZE)
+            following = next(d.capstone.disasm_lite(data, i_address + INSTRUCTION_SIZE), None) if data else None
+            if following is None:
+                return False
+            i_mnemonic, i_op_str = following[2], following[3]
+        return i_mnemonic == "stp" and i_op_str.startswith("x29, x30, [sp")
+
+    @staticmethod
+    def _isExitSyscall(d, address):
+        """Whether the Linux syscall at `address` does not return: the nearest `mov w8/x8, #imm`
+        among the three instructions before it selects exit, exit_group or rt_sigreturn."""
+        if d.disassembly.binary_info._getLiefType() != "ELF":
+            return False
+        for back in range(1, 4):
+            word = AArch64Backend._wordAt(d, address - back * INSTRUCTION_SIZE)
+            if word is None:
+                return False
+            if word & 0x1F != 8:
+                continue
+            # movz w8/x8, #imm16 (no shift); any other write to x8 leaves the number unknown
+            if word & 0x7FE00000 != 0x52800000:
+                return False
+            return (word >> 5) & 0xFFFF in _LINUX_EXIT_SYSCALLS
         return False

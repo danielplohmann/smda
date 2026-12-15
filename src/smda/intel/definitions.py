@@ -297,6 +297,7 @@ GAP_SEQUENCES = {
             b"\x66\x0f\x1f\x44\x00\x00",  # NOP6_OVERRIDE_NOP - AMD / nop - INTEL
             b"\x8d\xb6\x00\x00\x00\x00",
             b"\x8d\xbf\x00\x00\x00\x00",  # lea edi, [edi]
+            b"\x8d\x9b\x00\x00\x00\x00",  # lea ebx, [ebx] - MASM align
         }
     ),
     7: frozenset(
@@ -304,6 +305,7 @@ GAP_SEQUENCES = {
             b"\x0f\x1f\x80\x00\x00\x00\x00",  # NOP7_OVERRIDE_NOP - AMD / nop - INTEL,
             b"\x8d\xb4\x26\x00\x00\x00\x00",
             b"\x8d\xbc\x27\x00\x00\x00\x00",
+            b"\x8d\xa4\x24\x00\x00\x00\x00",  # lea esp, [esp] - MASM align
         }
     ),
     8: frozenset(
