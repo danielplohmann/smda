@@ -79,7 +79,7 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
-- **(synthesis)** `synthesizeBinary` no longer raises on a report whose string refs cannot be planted. A function
+- **(report)** `synthesizeBinary` no longer raises on a report whose string refs cannot be planted. A function
   that carries the analyzer's mapping of referencing address to string instead of the list of refs (or entries
   without an integer data address and a text) raised `AttributeError` or `TypeError`; such refs are skipped. In
   a headerless PE, a string ref near 4 GiB above the image base or further raised `struct.error` from the
