@@ -350,6 +350,136 @@ class MipsBufferTest(unittest.TestCase):
             [(0x400000, 2), (0x400008, 9), (0x40002C, 4), (0x40003C, 7)],
         )
 
+    def testTheLuiAddiuThatSetT9CanStandApartFromTheCall(self):
+        # as above, but gcc scheduled the arguments between `lui $t9`, `addiu $t9` and `jalr $t9`
+        die = [0x1000FFFF, 0]
+        args = [0x8C420000, 0x38430002, 0x2402007E]
+        mid = [0x27BDFFE0, 0xAFBF001C, 0x3C190040, 0x2405007F, 0x3C040051, 0x27390000, *args, 0x0320F809, 0]
+        mid += [0x8FBF001C, 0x03E00008, 0x27BD0020]
+        f = [0x27BDFFE0, 0xAFBF001C, 0x0C100002, 0]
+        g = [0x3C020040, 0x3C030040, 0x27BDFFE0, 0xAFBF001C, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        self.assertEqual(
+            self._sizes(self._report([*die, *mid, *f, *g])),
+            [(0x400000, 2), (0x400008, 14), (0x400040, 4), (0x400050, 7)],
+        )
+        # t9 set by something else in between is not that address
+        mid[6] = 0x8C590000
+        self.assertEqual(self._sizes(self._report([*die, *mid, *f, *g]))[-1], (0x400040, 11))
+
+    def testABranchIntoTheCodeThatSetsT9BringsACalleeOfItsOwn(self):
+        # mid: `lui $t9; addiu $t9` to die, five instructions, `jalr $t9`; the other way sets t9
+        # to a function that returns and branches in behind the pair. f calls mid and goes on.
+        words = """1000FFFF 00000000 03E00008 00000000 27BDFFE0 AFBF001C 1080000E AFB00018 3C190040
+            27390000 3C100042 8E060060 00051080 24A50001 0320F809 00C23021 8FBF001C 8E020060 8FB00018
+            03E00008 27BD0020 3C190040 1000FFF3 27390008 27BDFFE0 AFBF001C 14800005 00002025 0C100004
+            00002825 10000002 24020005 24020006 8FBF001C 03E00008 27BD0020 27BDFFE0 AFBF001C 0C100018
+            00000000 8FBF001C 03E00008 27BD0020 00000000"""
+        report = self._report([int(word, 16) for word in words.split()])
+        self.assertIn((0x400060, 12), self._sizes(report))
+
+    def testALoadOfT9InTheDelaySlotOfALikelyBranchIsNotTheCalleeBehindIt(self):
+        # mid: lw $t9, ret; beqzl $a0, loop; lw $t9, die; three li; jalr $t9: the load of die runs
+        # only where the branch is taken, and the call gets the function that returns
+        die, ret = [0x1000FFFF, 0], [0x03E00008, 0]
+        main = [0x27BDFFE0, 0x3C1C0040, 0x279C0100, 0xAFBF001C, 0x0C10001C, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        mid = [0x27BDFFE0, 0xAFBF001C, 0x8F99FFC4, 0x50800009, 0x8F99FFC0, 0x24040001, 0x24050002, 0x24060003]
+        mid += [0x0320F809, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020, 0x1000FFFF, 0]
+        f = [0x27BDFFE0, 0xAFBF001C, 0x0C10000D, 0, 0x00801025, 0x03E00008, 0]
+        words = [*die, *ret, *main, *mid, *f, *[0] * 13, 0x00400000, 0x00400008, 0, 0]
+        disassembler = Disassembler(SmdaConfig())
+        code = b"".join(word.to_bytes(4, "big") for word in words)
+        disassembler.disassembleBuffer(code, 0x400000, bitness=32, architecture="mips")
+        self.assertFalse(disassembler.disassembler.fc_manager.neverReturns(0x400034))
+
+    def _neverReturns(self, words, addr):
+        disassembler = Disassembler(SmdaConfig())
+        code = b"".join(word.to_bytes(4, "big") for word in words)
+        disassembler.disassembleBuffer(code, 0x400000, bitness=32, architecture="mips")
+        return disassembler.disassembler.fc_manager.neverReturns(addr)
+
+    def testTwoCalleesThatNeverReturnCanShareOneCall(self):
+        # gcc -Os `if (x) exit(y); _exit(y);`: beqz $a0, call; lw $t9, die2; lw $t9, die; call: jalr $t9
+        die = [0x1000FFFF, 0]
+        main = [0x27BDFFE0, 0x3C1C0040, 0x279C0100, 0xAFBF001C, 0x0C10000D, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        mid = [0x27BDFFE0, 0xAFBF001C, 0x10800002, 0x8F99FFC4, 0x8F99FFC0, 0x0320F809, 0]
+        words = [*die, *die, *main, *mid, *[0] * 28, 0x00400000, 0x00400008, 0, 0]
+        self.assertTrue(self._neverReturns(words, 0x400034))
+
+    def testALoadOfT9InTheDelaySlotOfACallIsGoneBehindThatCall(self):
+        # mid: jal ret; lw $t9, die; four li; jalr $t9: ret leaves its own t9 behind
+        die, ret = [0x1000FFFF, 0], [0x03E00008, 0x8F99FFC4]
+        main = [0x27BDFFE0, 0x3C1C0040, 0x279C0100, 0xAFBF001C, 0x0C10000D, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        mid = [0x27BDFFE0, 0xAFBF001C, 0x0C100002, 0x8F99FFC0, 0x24040001, 0x24050002, 0x24060003, 0x24070004]
+        mid += [0x0320F809, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        words = [*die, *ret, *main, *mid, *[0] * 22, 0x00400000, 0x00400008, 0, 0]
+        self.assertFalse(self._neverReturns(words, 0x400034))
+
+    def testAWayInFurtherUpBringsItsT9ThroughEveryJoin(self):
+        # beqz $a1, X; nop; beqz $a0, M; lw $t9, ret; lw $t9, die; M: b L; li; X: lw $t9, die; three li;
+        # L: jalr $t9: with a1 != 0 and a0 == 0 the call gets ret
+        die, ret = [0x1000FFFF, 0], [0x03E00008, 0]
+        main = [0x27BDFFE0, 0x3C1C0040, 0x279C0100, 0xAFBF001C, 0x0C10000D, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        mid = [0x27BDFFE0, 0xAFBF001C, 0x10A00006, 0, 0x10800002, 0x8F99FFC4, 0x8F99FFC0, 0x10000005, 0x24040001]
+        mid += [0x8F99FFC0, 0x24040002, 0x24050003, 0x24060004, 0x0320F809, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        words = [*die, *ret, *main, *mid, *[0] * 17, 0x00400000, 0x00400008, 0, 0]
+        self.assertFalse(self._neverReturns(words, 0x400034))
+        # and with die loaded there too, every way brings die
+        words[13 + 5] = 0x8F99FFC0
+        self.assertTrue(self._neverReturns(words, 0x400034))
+
+    def testManyCalleesThatNeverReturnWalkTheCodeBehindTheirJoinAsOne(self):
+        # 64 arms `beqz; lw $t9, die_k` meet in front of 400 plain instructions and one `jalr $t9`;
+        # s0 is written while t9 holds half an address
+        dies = [0x1000FFFF, 0] * 64
+        main = [
+            0x27BDFFE0,
+            0x3C1C0041,
+            0x279C8000,
+            0xAFBF001C,
+            0x0C100000 + 128 + 9,
+            0,
+            0x8FBF001C,
+            0x03E00008,
+            0x27BD0020,
+        ]
+        arms = []
+        for k in range(64):
+            arms += [0x10800000 + 3 * (64 - k) - 1, 0x8F990000 + 4 * k, 0x24840001]
+        mid = [0x3C190040, 0x24100000, 0x27BDFFE0, *arms, *[0x24A50001] * 400, 0x0320F809, 0, 0x03E00008, 0x27BD0020]
+        code = [*dies, *main, *mid]
+        got = [0x400000 + 8 * k for k in range(64)]
+        words = [*code, *[0] * (0x2000 - len(code)), *got]
+        self.assertTrue(self._neverReturns(words, 0x400000 + 4 * (128 + 9)))
+
+    def testASecondT9OverALongFunctionCostsNoMoreOfTheBudget(self):
+        # two arms with a callee each meet in front of 5000 plain instructions and one `jalr $t9`
+        dies = [0x1000FFFF, 0] * 2
+        main = [
+            0x27BDFFE0,
+            0x3C1C0041,
+            0x279C8000,
+            0xAFBF001C,
+            0x0C100000 + 4 + 9,
+            0,
+            0x8FBF001C,
+            0x03E00008,
+            0x27BD0020,
+        ]
+        mid = [
+            0x27BDFFE0,
+            0x10800002,
+            0x8F990000,
+            0x8F990004,
+            *[0x24A50001] * 5000,
+            0x0320F809,
+            0,
+            0x03E00008,
+            0x27BD0020,
+        ]
+        code = [*dies, *main, *mid]
+        words = [*code, *[0] * (0x2000 - len(code)), 0x400000, 0x400008]
+        self.assertTrue(self._neverReturns(words, 0x400000 + 4 * (4 + 9)))
+
     def testACalleeReachedThroughTheGotOffS0CanBeTheOneThatNeverReturns(self):
         # clang keeps gp in s0: mid ends in `lw $t9, got($s0); jalr $t9; move $gp, $s0` to die;
         # f ends in `jal mid` and a leaf with no early return follows

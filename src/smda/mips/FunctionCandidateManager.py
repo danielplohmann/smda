@@ -33,6 +33,7 @@ from .definitions import (
     directTarget,
     flowOf,
     isGpSetupHead,
+    isLikely,
     movesStackForCall,
     opensStackFrame,
     readRegisters,
@@ -54,6 +55,8 @@ _SCHEDULED_REACH = 3
 # how far the no-return walk goes: callees deep, instructions per function
 _NORETURN_DEPTH = 8
 _NORETURN_BUDGET = 8192
+# what t9 may hold at one address before it counts as unknown there
+_T9_STATES = 3
 # `move $gp, $s0` as or / addu / daddu
 _MOVE_GP_S0 = (0x0200E025, 0x0200E021, 0x0200E02D)
 _ADD_T9_TO_GP = (ADDU_GP_GP_T9, DADDU_GP_GP_T9)
@@ -439,13 +442,27 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         return verdict
 
     def _walksWithoutReturn(self, target, depth):
-        queue = [target]
-        seen = set()
+        # what `_t9Behind` knows of t9 is carried along every path: a look back from the `jalr`
+        # would not see the branches that join in between
+        queue = [(target, None)]
+        seen = {}
         while queue:
-            addr = queue.pop()
-            while addr not in seen:
-                seen.add(addr)
-                self._noreturn_budget -= 1
+            addr, t9 = queue.pop()
+            while True:
+                states = seen.setdefault(addr, set())
+                if t9 in states or None in states:
+                    break
+                if not states:
+                    # an address counts once, as it did when t9 was not part of the state
+                    self._noreturn_budget -= 1
+                elif type(t9) is tuple and t9[1] >= 0:
+                    # one more callee where ways in meet: all that never return (-1) walk on as one
+                    t9 = (t9[0], -1) if self._calleeNeverReturns(t9[1], depth) else None
+                    if t9 in states:
+                        break
+                if len(states) >= _T9_STATES:
+                    t9 = None
+                states.add(t9)
                 word = self._wordAt(addr)
                 if self._noreturn_budget < 0:
                     self._noreturn_cut = True
@@ -454,29 +471,32 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                     return False
                 kind = flowOf(word)
                 if not kind:
+                    t9 = self._t9Behind(word, t9)
                     addr += INSTRUCTION_SIZE
                     continue
                 if kind in (FLOW_RETURN, FLOW_JUMP_REG):
                     return False
                 if kind == FLOW_END:
                     break
-                seen.add(addr + INSTRUCTION_SIZE)
+                slot = self._wordAt(addr + INSTRUCTION_SIZE)
                 after = addr + 2 * INSTRUCTION_SIZE
                 if kind == FLOW_JUMP:
-                    addr = directTarget(word, addr)
+                    addr, t9 = directTarget(word, addr), self._t9Behind(slot, t9)
                 elif kind == FLOW_COND:
-                    queue.append(directTarget(word, addr))
-                    addr = after
+                    queue.append((directTarget(word, addr), self._t9Behind(slot, t9)))
+                    # the delay slot of a likely branch runs only where the branch is taken
+                    addr, t9 = after, t9 if isLikely(word) else queue[-1][1]
                 elif kind == FLOW_CALL:
                     callee = directTarget(word, addr)
                     if callee != after and self._calleeNeverReturns(callee, depth):
                         break
-                    addr = after
+                    addr, t9 = after, None
                 else:
-                    callee = self._gotCallee(addr)
-                    if callee is not None and self._calleeNeverReturns(callee, depth):
+                    # clang keeps gp in s0 and hands it to the callee in the delay slot (`move $gp, $s0`)
+                    known = type(t9) is tuple and (t9[0] == "is" or slot in _MOVE_GP_S0)
+                    if known and word | 0x400 == 0x0320FC09 and (t9[1] < 0 or self._calleeNeverReturns(t9[1], depth)):
                         break
-                    addr = after
+                    addr, t9 = after, None
         return True
 
     def _calleeNeverReturns(self, callee, depth):
@@ -490,39 +510,30 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                 return is_noreturn_api(api)
         return self.neverReturns(callee, depth + 1)
 
-    def _gotCallee(self, addr):
-        """What a `jalr $t9` at `addr` calls when the `l[wd] $t9, <off>($gp)` that feeds it is
-        one of the three instructions in front: the import's GOT slot, or the entry's value. Or
-        the address a `lui`/`addiu` pair there puts into t9."""
-        gp = self.module_gp
-        if self._wordAt(addr) not in (0x0320F809, 0x0320F809 | 0x400):
+    def _t9Behind(self, word, t9):
+        """What is known of t9 behind an instruction, given what was known in front of it: None,
+        the upper half from `lui $t9, hi`, or (how, callee). "is" where `addiu $t9, $t9, lo`
+        completes a local address or `l[wd] $t9, <off>($gp)` loads an import's GOT slot or an
+        entry's value, "s0" where clang loads it off s0."""
+        if word is None:
             return None
-        for back in (1, 2, 3):
-            word = self._wordAt(addr - back * INSTRUCTION_SIZE)
-            if word is None:
-                return None
-            # clang keeps gp in s0 and hands it to the callee in the delay slot (`move $gp, $s0`)
-            through_s0 = word >> 16 in (0x8E19, 0xDE19) and self._wordAt(addr + INSTRUCTION_SIZE) in _MOVE_GP_S0
-            if word >> 16 in (0x8F99, 0xDF99) or through_s0:
-                if gp is None:
-                    return None
-                slot = (gp + signed16(word)) & self.getBitMask()
-                if self._resolve_api is not None and self._resolve_api(slot, slot)[1]:
-                    return slot
-                size = 8 if word >> 26 == 0x37 else 4
-                offset = slot - self.disassembly.binary_info.base_addr
-                raw = self.disassembly.binary_info.binary[offset : offset + size] if offset >= 0 else b""
-                return int.from_bytes(raw, self.byteorder) if len(raw) == size else None
-            if word >> 16 == 0x2739:
-                # `lui $t9, hi; addiu $t9, $t9, lo`: a local function called through t9
-                for further in (1, 2, 3):
-                    upper = self._wordAt(addr - (back + further) * INSTRUCTION_SIZE)
-                    if upper is None or writtenRegister(upper) == REG_T9 and upper >> 16 != 0x3C19:
-                        return None
-                    if upper >> 16 == 0x3C19:
-                        return (((upper & 0xFFFF) << 16) + signed16(word)) & self.getBitMask()
-                return None
-        return None
+        top = word >> 16
+        gp = self.module_gp
+        if top == 0x3C19:
+            return (word & 0xFFFF) << 16
+        if top == 0x2739 and type(t9) is int:
+            return "is", (t9 + signed16(word)) & self.getBitMask()
+        if top in (0x8F99, 0xDF99, 0x8E19, 0xDE19) and gp is not None:
+            how = "s0" if top in (0x8E19, 0xDE19) else "is"
+            slot = (gp + signed16(word)) & self.getBitMask()
+            if self._resolve_api is not None and self._resolve_api(slot, slot)[1]:
+                return how, slot
+            size = 8 if word >> 26 == 0x37 else 4
+            offset = slot - self.disassembly.binary_info.base_addr
+            raw = self.disassembly.binary_info.binary[offset : offset + size] if offset >= 0 else b""
+            return (how, int.from_bytes(raw, self.byteorder)) if len(raw) == size else None
+        written = writtenRegister(word)
+        return None if written in (REG_T9, -1) or written == 16 and type(t9) is tuple and t9[0] == "s0" else t9
 
     def pltSlot(self, addr):
         """The .got.plt slot a PLT entry at `addr` jumps through
