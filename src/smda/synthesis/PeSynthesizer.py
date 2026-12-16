@@ -4,6 +4,7 @@ import lief
 
 from smda.common.ExceptionHandling import reraise_non_operational_exception
 from smda.common.labelprovider.OrdinalHelper import OrdinalHelper
+from smda.SmdaConfig import SmdaConfig
 from smda.synthesis.BinarySynthesizer import BinarySynthesizer, align_down, align_up
 from smda.utility.lief_helper import lief_name, safe_lief_parse
 
@@ -552,6 +553,10 @@ class PeSynthesizer(BinarySynthesizer):
         for data_addr in string_addrs:
             rva = data_addr - base
             if any(r["vaddr"] <= rva and rva < r["vaddr"] + r["vsize"] for r in regions):
+                continue
+            # below the image base it has no RVA; the functions sit within MAX_IMAGE_SIZE of it, and a
+            # section further out would push the image end past what an RVA can hold
+            if not 0 <= rva <= SmdaConfig.MAX_IMAGE_SIZE:
                 continue
             uncovered_strings.append(data_addr)
         if uncovered_strings:

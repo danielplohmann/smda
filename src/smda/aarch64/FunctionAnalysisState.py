@@ -23,6 +23,8 @@ class FunctionAnalysisState(_CommonFunctionAnalysisState):
         self.detailed_instructions = {}
         # the last register call's (context, constants before each instruction, final constants)
         self.constants_trace = None
+        # indirect jumps nothing resolved yet, asked again once the rest of the function is decoded
+        self.deferred_dispatches = []
 
     def dropAnalysisCaches(self):
         self.detailed_instructions = {}

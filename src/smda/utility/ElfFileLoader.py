@@ -489,7 +489,10 @@ class ElfFileLoader:
         targets = {}
         try:
             for relocation in parsed.dynamic_relocations:
-                if relocation.type == lief.ELF.Relocation.TYPE.X86_64_RELATIVE:
+                if relocation.type in (
+                    lief.ELF.Relocation.TYPE.X86_64_RELATIVE,
+                    lief.ELF.Relocation.TYPE.AARCH64_RELATIVE,
+                ):
                     targets[relocation.address + delta] = relocation.addend + delta
                 elif relocation.type == lief.ELF.Relocation.TYPE.X86_RELATIVE:
                     # REL form: the addend is the word already stored in the slot

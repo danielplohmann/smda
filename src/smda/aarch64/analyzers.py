@@ -720,6 +720,73 @@ class AArch64JumpTableAnalyzer:
         return declared[1]
 
     def getJumpTargets(self, jump_instruction, state):
+        return self._sliceTargets(jump_instruction, state) or self._contextTargets(jump_instruction, state)
+
+    def getDeferredTargets(self, jump_instruction, state):
+        """A dispatch nothing resolved when it was decoded, asked again with the whole function."""
+        return self._sliceTargets(jump_instruction, state)
+
+    def _sliceTargets(self, jump_instruction, state):
+        """The dispatch evaluated from its operands' definitions (SliceEvaluator); [] if that
+        does not bound a table, which leaves it to the context matching."""
+        evaluator = getattr(self, "_slice_evaluator", None)
+        if evaluator is None:
+            from smda.aarch64.SliceEvaluator import AArch64SliceEvaluator
+
+            evaluator = self._slice_evaluator = AArch64SliceEvaluator(self.disassembler)
+        d = self.disassembler
+        address = jump_instruction[0]
+        start = state.start_addr
+        function_end = self._declaredFunctionEnd(start)
+        if function_end is not None and not start <= address < function_end:
+            function_end = None
+        is_code = d.disassembly.binary_info.isInCodeAreas
+
+        boundary = []
+
+        def endsMaskedTable(target, entry_address):
+            # a mask bounds the index by its width, not by the case count: the table ends where
+            # an entry leaves the function or the next routine begins
+            if not boundary:
+                boundary.append(self._nextKnownBoundary(entry_address))
+            if boundary[0] is not None and entry_address >= boundary[0]:
+                return True
+            if function_end is not None:
+                return not start <= target < function_end
+            return target < start <= address
+
+        evaluator.useState(state)
+        targets, reads = evaluator.resolve(
+            jump_instruction, state, lambda target: not target & 3 and is_code(target), endsMaskedTable
+        )
+        candidates = d.fc_manager.candidates
+        for target in targets:
+            candidate = candidates.get(target)
+            # a table into other functions' entries is a tail-call table, not a switch. An entry is
+            # a symbol or what a `b`/`bl` names: call_ref_sources alone also holds the data words that
+            # point at a target, and an absolute label table books each of its own cases that way
+            # (lua's threaded interpreter, 16 switches of the truth corpus). The ARM analyzer asks
+            # the same of getStrongFunctionStarts(), which this candidate manager does not keep,
+            # so unwind records count there and not here.
+            if candidate is not None and target != start and (candidate.is_symbol or self._isBranchedTo(candidate)):
+                return []
+        for read_address, size in reads:
+            state.addDataRef(address, read_address, size=size, is_table=True)
+        return targets
+
+    def _isBranchedTo(self, candidate):
+        """Whether a `bl` or `b` names the candidate, not just a pointer in some table."""
+        target = candidate.addr
+        for source in candidate.call_ref_sources:
+            raw = self.disassembly.getBytes(source, 4)
+            if raw and len(raw) == 4:
+                word = int.from_bytes(raw, "little")
+                offset = (word & 0x3FFFFFF) - ((word & 0x2000000) << 1)
+                if word & 0x7C000000 == 0x14000000 and source + 4 * offset == target:
+                    return True
+        return False
+
+    def _contextTargets(self, jump_instruction, state):
         jump_instruction_address = jump_instruction[0]
         jump_instruction_size = jump_instruction[1]
 

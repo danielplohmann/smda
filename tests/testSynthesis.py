@@ -627,6 +627,47 @@ class SynthesisLayoutTestSuite(unittest.TestCase):
         assert covering
         assert bytes(covering[0].content).find(b"far away\x00") >= 0
 
+    def test_string_refs_without_a_plantable_shape_are_skipped(self):
+        report = copy.deepcopy(self.pe_report)
+        report.xheader = None
+        base = report.base_addr
+        functions = list(report.xcfg.values())
+        # the analyzer's own mapping of referencing address to string, the form fromDict defaults to
+        functions[0].stringrefs = {str(base + 0x1000): "mapped"}
+        functions[1].stringrefs = [
+            "bare",
+            None,
+            {"data_addr": str(base + 0x80010), "string": "text address"},
+            {"data_addr": base + 0x80020, "string": 5},
+            {"data_addr": base + 0x80000, "string": "kept"},
+        ]
+        functions[2].stringrefs = 7
+        synthesized = report.synthesizeBinary(output_format=FORMAT_PE)
+        parsed = lief.parse(synthesized)
+        covering = [s for s in parsed.sections if s.virtual_address <= 0x80000 < s.virtual_address + s.virtual_size]
+        assert bytes(covering[0].content).find(b"kept\x00") >= 0
+        for output_format in (FORMAT_ELF, FORMAT_MACHO):
+            assert lief.parse(report.synthesizeBinary(output_format=output_format)) is not None
+
+    def test_a_string_ref_outside_the_image_gets_no_section(self):
+        report = copy.deepcopy(self.pe_report)
+        report.xheader = None
+        base = report.base_addr
+        function = next(iter(report.xcfg.values()))
+        # a section just below 4 GiB leaves no room for the import section behind it
+        for far in (base + 0xFFFFDEFF, base + (1 << 32), 1 << 62):
+            function.stringrefs = [{"data_addr": far, "string": "far above"}]
+            parsed = lief.parse(report.synthesizeBinary(output_format=FORMAT_PE))
+            assert parsed.optional_header.sizeof_image < 0x1000000
+        # one ref below the base does not cost the others their section
+        function.stringrefs = [
+            {"data_addr": base + 0x80000, "string": "near"},
+            {"data_addr": base - 0x80000, "string": "below"},
+        ]
+        parsed = lief.parse(report.synthesizeBinary(output_format=FORMAT_PE))
+        covering = [s for s in parsed.sections if s.virtual_address <= 0x80000 < s.virtual_address + s.virtual_size]
+        assert bytes(covering[0].content).find(b"near\x00") >= 0
+
     def test_unnamed_sections_still_reach_the_elf_section_header_table(self):
         report = copy.deepcopy(self.elf_report)
         report.code_sections = [("", start, end) for _, start, end in report.code_sections]
