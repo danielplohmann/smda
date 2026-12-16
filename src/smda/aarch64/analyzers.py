@@ -762,7 +762,12 @@ class AArch64JumpTableAnalyzer:
         candidates = d.fc_manager.candidates
         for target in targets:
             candidate = candidates.get(target)
-            # a table into other functions' entries is a tail-call table, not a switch
+            # a table into other functions' entries is a tail-call table, not a switch. An entry is
+            # a symbol or what a `b`/`bl` names: call_ref_sources alone also holds the data words that
+            # point at a target, and an absolute label table books each of its own cases that way
+            # (lua's threaded interpreter, 16 switches of the truth corpus). The ARM analyzer asks
+            # the same of getStrongFunctionStarts(), which this candidate manager does not keep,
+            # so unwind records count there and not here.
             if candidate is not None and target != start and (candidate.is_symbol or self._isBranchedTo(candidate)):
                 return []
         for read_address, size in reads:

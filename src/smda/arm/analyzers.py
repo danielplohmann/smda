@@ -543,7 +543,10 @@ class ArmJumpTableAnalyzer:
             jump_instruction, state, self.disassembly.binary_info.isInCodeAreas, endsMaskedTable
         )
         # a table into starts that symbols, unwind records or direct calls vouch for is a
-        # tail-call table, not a switch
+        # tail-call table, not a switch. Not any candidate with a reference: the pointer scan
+        # books each case of an absolute label table as one, which took 158 of 390 resolved
+        # switches of the truth corpus for tail-call tables (lua's threaded interpreter). The
+        # AArch64 analyzer asks the same with a symbol or a `b`/`bl` word, for want of this set.
         strong = self.disassembler.fc_manager.getStrongFunctionStarts()
         if any(target in strong and target != start for target in targets):
             return []
