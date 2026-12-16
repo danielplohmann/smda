@@ -79,6 +79,24 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+- **(intel)** Size a jump table by its byte table also when the dispatch goes through a register
+  (`mov eax, [eax*4 + table]; jmp eax`). glibc's printf bounds the character (91 values) and reads one of 30
+  case numbers per character; 91 entries deep, the read ran over zero words into `_IO_helper_jumps` and made
+  blocks of printf out of the functions that table names. Three readings are new: the case-number read is
+  followed through the register load, an absolute byte table is read in 64-bit code, and a bias the compare
+  took off the value (`lea ebx, [eax - 0x20]; cmp bl, 0x5a`, or `sub` on a register the value is then reloaded
+  past) is added back to the table address. A count read one of these ways is checked against the table: when
+  one more code pointer stands right behind the counted entries (gcc and clang `switch (array[i])` with an
+  unreachable default read the array itself), or the count is above the bound, the dispatch is read as before.
+  With them, a bound above 0x400, or one with a `jmp` or `ret` and no compare between it and the read, was not
+  this dispatch's: the table is over at the first entry that is not code, 256 entries or the bound at most. A byte that is
+  range-checked after it was read (`cmp eax, 2; ja`) is the switch value, not a case number. A slot that is null-checked before the jump
+  (`test rax, rax; je`) is a function pointer: the pattern reading stops there and leaves the dispatch to the
+  operand evaluator, which refuses tables of called functions. A computed-goto table with empty slots behind
+  such a check is no longer followed, and one whose bytes are filled in at run time ends at the first empty slot
+  behind the cases its static bytes name. *Measured against the previous head on 221
+  stripped Malpedia ELF and Mach-O samples scored by their own symbols:* 88 missed functions found, none lost,
+  no new extra; the 50 bundled fixtures are unchanged; callgrind gate -0.5% instructions.
 - **(intel)** A register added to itself in front of a bounded `jmp reg` no longer hangs the def-use evaluator.
   Each `add eax, eax` (or `lea eax, [eax + eax*2]`, or two registers added to each other in turn) doubled the
   expression on the way back: 22 of them took 19 s, 30 did not finish. Expressions are capped at 64 nodes; the
