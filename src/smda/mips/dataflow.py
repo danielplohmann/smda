@@ -29,6 +29,8 @@ from .definitions import (
     FLOW_CALL,
     FLOW_CALL_REG,
     FLOW_COND,
+    FLOW_JUMP,
+    FLOW_RETURN,
     INSTRUCTION_SIZE,
     REG_FP,
     REG_GP,
@@ -69,6 +71,10 @@ _INDEX = ("i",)
 # places setting one register or slot that are looked at for a switch table
 _MAX_STORES = 8
 _WRITTEN_STEPS = 256
+# how long a callee may be for a look at what it leaves alone
+_CALLEE_REACH = 256
+# the allowance of a walk up one of the ways to a shared jump
+_VIA_STEPS = 1024
 _STRAIGHT = (0, FLOW_CALL, FLOW_CALL_REG)
 # what a function can keep one value in from its prologue on
 _KEPT = {"r": frozenset((16, 17, 18, 19, 20, 21, 22, 23, REG_FP)), "s": _FRAME, "a": frozenset()}
@@ -243,6 +249,10 @@ class _Dead(_Unresolvable):
     """The walk went back over a call that never returns."""
 
 
+class _Known(Exception):
+    """One way to a shared jump reads the table another way there has brought already."""
+
+
 def _substitute(expr, leaf, value):
     if expr == leaf:
         return value
@@ -341,12 +351,22 @@ class SliceEvaluator:
         except _Unresolvable:
             return None
 
-    def dispatch(self, state, address, register):
+    def dispatch(self, state, address, register, via=None):
         """(targets, table address, table size) of a bounded switch dispatch through
-        `register` at `address`, or None."""
+        `register` at `address`, or None. With `via` (where the ways there meet, predecessor),
+        as reached from that predecessor alone: a jump many dispatches share has a table, or
+        one target, for each of them."""
         try:
             self._any_path = True
-            expr, bound = self._slice(state, address, register)
+            expr, bound = self._slice(state, address, register, via)
+            read = (address, expr, bound, self._open_limit if bound is _OPEN else 0)
+            if via is not None and read in state.dispatched:
+                raise _Known
+            if via is not None and bound is None and not _leaves(expr, set()):
+                target = self._evaluate(expr, None)
+                if target % INSTRUCTION_SIZE or target < state.start_addr or not self._inFunction(target, address):
+                    return None
+                return [target], None, 0
             fc_manager = self._d.fc_manager
             computed_goto = bound is _OPEN and register != REG_T9
             if bound is None:
@@ -424,9 +444,17 @@ class SliceEvaluator:
                         # abicalls code enters a function through t9: a table of functions
                         return None
                     targets.append(target)
+            state.dispatched.add(read)
             return targets, self._evaluate(table[1], 0), table[2] * len(targets)
+        except _Known:
+            return [], None, 0
         except _Unresolvable:
             return None
+
+    def _inFunction(self, target, address):
+        fc_manager = self._d.fc_manager
+        high = fc_manager.nextEntryAfter(address)
+        return fc_manager.isCodeAddress(target) and (high is None or target < high)
 
     def _returnsBelow(self, expr, index, low, bound):
         """Whether one of the table's entries behind `index` points into the function in front
@@ -501,7 +529,7 @@ class SliceEvaluator:
         raise _Unresolvable
 
     # --- the backward walk -----------------------------------------------------
-    def _slice(self, state, address, register):
+    def _slice(self, state, address, register, via=None):
         self._state = state
         self._gp = state.gp
         self._steps = 0
@@ -511,15 +539,29 @@ class SliceEvaluator:
         self._reaching = self._any_path
         self._reached = {}
         self._skipped = 0
+        allowance = 0
         if state.slice_steps > _FUNCTION_STEPS:
             # hostile code can make every walk run its budget dry: one function gets so many
             raise _Unresolvable
         try:
-            result = self._walk(address, ("r", register), (), (), _WINDOW)
+            start = (address, ("r", register), (), ())
+            self._shared = via and address
+            if via is not None:
+                self._steps = allowance = _MAX_STEPS - _VIA_STEPS
+                # down the one way to where the ways meet, then up the one asked for
+                meeting, source = via
+                while start[0] != meeting:
+                    (before,) = (at for at in state.code_refs_to[start[0]] if at in state.instruction_start_bytes)
+                    start = self._step(before, *start)
+                if start[1][0] not in ("r", "s"):
+                    # the table is read behind the meeting: one switch, whichever way it is reached
+                    raise _Unresolvable
+                start = self._step(source, *start)
+            result = self._walk(*start, window=_WINDOW)
         except _Unresolvable:
             result = None
         finally:
-            state.slice_steps += self._steps - self._skipped
+            state.slice_steps += self._steps - self._skipped - allowance
         if result is not None and result[1] is None and self._any_path and register != REG_T9 and len(self._open) == 1:
             # the one path the walk came up had a constant for the index of a table: the other
             # paths have theirs
@@ -551,7 +593,9 @@ class SliceEvaluator:
                     self._skipped = max(0, _MAX_STEPS - _KNOWN_STEPS - self._steps)
                     self._steps += self._skipped
                 # the mask may only show further up the walk
-                self._open[indexed] = min(limit, self._open.get(indexed, limit))
+                self._open[indexed] = limit = min(limit, self._open.get(indexed, limit))
+                if (self._shared, indexed, _OPEN, limit) in self._state.dispatched:
+                    raise _Known
                 return
 
     def _keptConstant(self, leaf, cursor):
@@ -634,10 +678,11 @@ class SliceEvaluator:
             self._visited, self._open, self._reaching, self._steps, self._any_path = outer
         return None
 
-    def _reachingConstant(self, leaf, cursor):
+    def _reachingConstant(self, leaf, cursor, strict=False):
         """The constant in the register or slot `leaf` at `cursor` going by the places that set
         it and reach there, however far up: the one constant among them, or None. A switch
-        reads one table whichever way it is reached."""
+        reads one table whichever way it is reached. `strict` for a register the function does
+        not keep: no way there may come from the entry or across a call without setting it."""
         state = self._state
         d = self._d
         decoded = state.instruction_start_bytes
@@ -647,18 +692,73 @@ class SliceEvaluator:
         queue = [cursor]
         written = []
         while queue:
-            for address in refs_to.get(queue.pop(), ()):
+            reached = queue.pop()
+            if strict and reached == state.start_addr:
+                return None
+            for address in refs_to.get(reached, ()):
                 if address in seen or address not in decoded:
                     continue
                 seen.add(address)
+                if strict:
+                    # the search is on the walk's account
+                    self._steps += 1
+                    if self._steps > _MAX_STEPS:
+                        return None
                 word = d.wordAt(address)
+                before = address - INSTRUCTION_SIZE
+                if strict and before in decoded and not self._callKeeps(before, leaf[1]):
+                    return None
                 if self._storesTo(word, leaf) if is_slot else writtenRegister(word) == leaf[1]:
                     written.append(address)
                 else:
                     queue.append(address)
         values = {self._writtenConstant(leaf, address) for address in written[:_MAX_STORES]}
+        if strict and (None in values or len(written) > _MAX_STORES):
+            return None
         values.discard(None)
         return values.pop() if len(values) == 1 else None
+
+    def _callKeeps(self, call, register):
+        """Whether the instruction at `call` is no call, or a direct one that leaves the
+        caller-saved `register` alone, as a compiler that sees the callee may rely on: the
+        callee, up to the next entry, neither writes it nor leaves that stretch."""
+        word = self._d.wordAt(call)
+        if flowOf(word) != FLOW_CALL:
+            return flowOf(word) != FLOW_CALL_REG
+        target = directTarget(word, call)
+        keeps = self._state.callee_keeps
+        if (target, register) not in keeps:
+            end = self._d.fc_manager.nextEntryAfter(target)
+            kept = False
+            if end is not None and 0 < end - target <= _CALLEE_REACH * INSTRUCTION_SIZE:
+                furthest = target
+                for address in range(target, end, INSTRUCTION_SIZE):
+                    if not self._staysAndKeeps(address, register, target, end):
+                        break
+                    word = self._d.wordAt(address)
+                    flow = flowOf(word)
+                    if flow in (FLOW_JUMP, FLOW_COND):
+                        furthest = max(furthest, directTarget(word, address))
+                    if address - INSTRUCTION_SIZE >= furthest and flowOf(
+                        self._d.wordAt(address - INSTRUCTION_SIZE)
+                    ) in (
+                        FLOW_JUMP,
+                        FLOW_RETURN,
+                    ):
+                        # the delay slot of the last way out: nothing runs on into the next entry
+                        kept = True
+                        break
+            keeps[target, register] = kept
+        return keeps[target, register]
+
+    def _staysAndKeeps(self, address, register, low, high):
+        word = self._d.wordAt(address)
+        if word is None or word & 0xFC00003F == 0x0C or writtenRegister(word) in (register, -1):
+            return False
+        flow = flowOf(word)
+        if flow in (FLOW_JUMP, FLOW_COND):
+            return low <= directTarget(word, address) < high
+        return flow in (0, FLOW_RETURN)
 
     def _settle(self, expr):
         """Replace the registers whose value does not depend on the path."""
@@ -739,6 +839,20 @@ class SliceEvaluator:
                 if self._open is not None:
                     self._noteOpenTable(expr, _leaves(expr, set()))
                 raise _Unresolvable
+            if len(predecessors) > 1 and self._reaching:
+                # where ways meet, a register every one of them set to the same constant
+                settled = expr
+                for leaf in leaves:
+                    if leaf[0] == "r" and leaf not in scaled and leaf[1] not in _KEPT["r"]:
+                        if (leaf, cursor) not in self._reached:
+                            self._reached[leaf, cursor] = self._reachingConstant(leaf, cursor, True)
+                        constant = self._reached[leaf, cursor]
+                        if constant is not None:
+                            settled = _substitute(settled, leaf, ("c", constant))
+                if settled != expr:
+                    expr = settled
+                    window += 1
+                    continue
             if len(predecessors) > 1:
                 results = set()
                 for predecessor in predecessors:
@@ -780,7 +894,7 @@ class SliceEvaluator:
                 # and did not come back: the code behind it is on no way to here
                 raise _Dead
             for leaf in _leaves(expr, set()):
-                if leaf[0] == "r" and leaf[1] not in CALLEE_SAVED:
+                if leaf[0] == "r" and leaf[1] not in CALLEE_SAVED and not self._callKeeps(before, leaf[1]):
                     raise _Unresolvable
             guards = tuple(
                 guard

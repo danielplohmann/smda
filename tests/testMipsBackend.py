@@ -601,6 +601,27 @@ class MipsBufferTest(unittest.TestCase):
         report = self._report([*die, *h, *head, *call])
         self.assertEqual(report.getFunction(0x400010).outrefs[0x40003C], [0x400008])
 
+    def testAJumpTwoDispatchesShareTakesTheTargetOfEach(self):
+        # one way: lui/addiu $t6, A; bal leaf (which leaves $t6 alone); move $a0, $t6; the other: lui/addiu $a0, B
+        head = [0x27BDFFE0, 0xAFBF001C, 0x3C0E0040, 0x10800006, 0x25CE003C]
+        first = [0x0411000F, 0, 0x01C02025, 0x10000004, 0]
+        other = [0x3C040040, 0x10000001, 0x24840044]
+        tail = [0x00800008, 0, 0x10000002, 0x24020001, 0x24020002, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        leaf = [0x03E00008, 0x24820001, 0x27BDFFE0, 0x03E00008, 0x27BD0020]
+        function = self._report([*head, *first, *other, *tail, *leaf]).getFunction(0x400000)
+        self.assertEqual(
+            sorted(function.blocks), [0x400000, 0x400014, 0x400028, 0x400034, 0x40003C, 0x400044, 0x400048]
+        )
+
+    def testACalleeThatRunsOnIntoTheNextFunctionIsNotTrustedToKeepARegister(self):
+        # lui/addiu $t6, A; jal leaf; jr $t6, and `leaf` falls through into a function that sets $t6
+        caller = [0x27BDFFE0, 0xAFBF001C, 0x3C0E0040, 0x25CE0020, 0x0C10000E, 0, 0x01C00008, 0]
+        rest = [0x10000002, 0x24020001, 0x24020002, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        leaves = [0x24840001, 0x3C0E0040, 0x25CE0028, 0x03E00008, 0]
+        other = [0x27BDFFE0, 0xAFBF001C, 0x0C10000F, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020, 0, 0]
+        function = self._report([*caller, *rest, *leaves, *other]).getFunction(0x400000)
+        self.assertEqual(function.blockrefs[0x400000], [])
+
     def testALikelyBranchThatFallsThroughHasNotRunItsDelaySlot(self):
         # lui $v0; addiu $v0, L; beql $a0, $zero, out; li $v0, 0; jr $v0
         words = [0x27BDFFE0, 0x3C020040, 0x24420024, 0x50800003, 0x24020000, 0x00400008, 0x00000000]

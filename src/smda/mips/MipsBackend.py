@@ -47,6 +47,8 @@ _MAX_NOP_RUN = 8
 _MAX_PADDING = 256
 # call payload: the walk over a local callee found no way back
 _NEVER_RETURNS = 2
+# how far in front of a shared `jr` the dispatches that use it come together
+_MEETING_REACH = 32
 _SYSCALL = 0x0000000C
 # `li $v0, n` for exit and exit_group of o32, n64 and n32
 _EXITS = frozenset(0x24020000 | number for number in (4001, 4246, 5058, 5205, 6058, 6205))
@@ -338,6 +340,25 @@ class MipsBackend(ArchBackend):
             targets = d.jumptable_analyzer.getJumpTargets((address, register), state)
             if targets:
                 state.open_jumps.remove(jump)
+                state.shared_jumps[address] = (register, set())
+                for target in targets:
+                    state.addBlockToQueue(target)
+                    state.addCodeRef(address + _DELAY_SLOT, target, by_jump=True)
+        for address, (register, seen) in state.shared_jumps.items():
+            # a jump more than one dispatch branches to: each brings its own table or target
+            meeting = address
+            for _ in range(_MEETING_REACH):
+                sources = [at for at in state.code_refs_to.get(meeting, ()) if at in state.instruction_start_bytes]
+                if len(sources) != 1:
+                    break
+                meeting = sources[0]
+            if len(sources) < 2:
+                continue
+            for source in sources:
+                if source in seen:
+                    continue
+                seen.add(source)
+                targets = d.jumptable_analyzer.getJumpTargets((address, register), state, via=(meeting, source))
                 for target in targets:
                     state.addBlockToQueue(target)
                     state.addCodeRef(address + _DELAY_SLOT, target, by_jump=True)
@@ -401,6 +422,8 @@ class MipsBackend(ArchBackend):
                     payload = ("table", targets)
                 elif payload is None:
                     state.open_jumps.append([address, register, len(state.instructions)])
+            if payload is not None and payload[0] != "api" and register != REG_T9:
+                state.shared_jumps[address] = (register, set())
             if payload is not None and payload[0] == "api":
                 self._recordImport(d, address, payload[1], payload[2])
                 if len(state.instructions) <= 3:

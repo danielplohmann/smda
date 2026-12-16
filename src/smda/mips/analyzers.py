@@ -14,13 +14,16 @@ class MipsJumpTableAnalyzer:
         self.disassembler = disassembler
         self.evaluator = SliceEvaluator(disassembler)
 
-    def getJumpTargets(self, jump_instruction, state):
-        """Targets of the dispatch `(address, register)`; its table is booked as data."""
+    def getJumpTargets(self, jump_instruction, state, via=None):
+        """Targets of the dispatch `(address, register)`, as reached by `via` alone if given
+        (see the evaluator); its table is booked as data."""
         address, register = jump_instruction
-        resolved = self.evaluator.dispatch(state, address, register)
+        resolved = self.evaluator.dispatch(state, address, register, via)
         if resolved is None:
             return []
         targets, table, size = resolved
+        if table is None:
+            return targets
         in_code = self.disassembler.disassembly.binary_info.isInCodeAreas(table)
         state.addDataRef(address, table, size=size, is_table=in_code)
         return targets

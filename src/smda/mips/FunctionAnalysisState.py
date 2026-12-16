@@ -24,6 +24,12 @@ class FunctionAnalysisState(_CommonFunctionAnalysisState):
         self.dead_calls = set()
         # where the function ends when run into: behind the argument area such a call leaves
         self.cut_at = None
+        # resolved `jr` -> (register, the ways there that have been asked for a table of their own)
+        self.shared_jumps = {}
+        # the table readings a dispatch of this function has been resolved from (see dataflow)
+        self.dispatched = set()
+        # (callee, register) -> whether a call of it leaves the register alone (see dataflow)
+        self.callee_keeps = {}
         # (last address, gp or None) of the gp setup being decoded (see dataflow.trackConstants)
         self.gp_setup = None
         # (address, FLOW_* kind, payload) of the last branch, waiting for its delay slot
