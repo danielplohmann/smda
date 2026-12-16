@@ -95,10 +95,10 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
-- **(elf)** An empty section no longer moves the base address. `.mdebug.abi32` of old MIPS toolchains has no
-  size and is not loaded, but carries an address; the base was taken from it and every address of the image came
-  out shifted. *One unstripped MIPS sample decodes 14,062 more instructions; the other backends' fixtures are
-  unchanged.*
+- **(elf)** An empty section no longer moves the base address of a MIPS image. `.mdebug.abi32` of old MIPS
+  toolchains has no size and is not loaded, but carries an address; the base was taken from it and every address
+  of the image came out shifted. Other machines are read as before. *One unstripped MIPS sample decodes 14,062
+  more instructions.*
 
 ### Security
 

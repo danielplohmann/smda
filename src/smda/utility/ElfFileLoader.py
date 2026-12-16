@@ -150,9 +150,11 @@ def _calculate_base_address(elffile):
     if not elffile:
         return base_addr
     if not has_bogus_sections(elffile):
+        header = getattr(elffile, "header", None)
+        mips = header is not None and header.machine_type == lief.ELF.ARCH.MIPS
         for section in elffile.sections:
-            # an empty section that is not loaded can carry an address all the same (`.mdebug.abi32`)
-            if section.virtual_address and section.size:
+            # a MIPS toolchain gives the empty `.mdebug.abi32` an address though nothing loads it
+            if section.virtual_address and (section.size or not mips):
                 addr = section.virtual_address - section.offset
                 if addr >= 0:
                     candidates.append(addr)

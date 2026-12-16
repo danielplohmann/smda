@@ -88,6 +88,15 @@ class TestElfFileLoader(unittest.TestCase):
                 parsed = _HashableNamespace(sections=[text], segments=segments)
                 self.assertEqual(ElfFileLoader.getBaseAddress(b"", parsed=parsed), expected)
 
+    def test_empty_section_with_an_address_is_skipped_on_mips_only(self):
+        text = SimpleNamespace(virtual_address=0x400100, offset=0x100, size=0x78)
+        mdebug = SimpleNamespace(virtual_address=0x400090, offset=0x1000, size=0)
+        for machine, expected in ((lief.ELF.ARCH.MIPS, 0x400000), (lief.ELF.ARCH.X86_64, 0x3FF090)):
+            with self.subTest(machine=machine):
+                header = SimpleNamespace(machine_type=machine)
+                parsed = _HashableNamespace(sections=[text, mdebug], segments=[], header=header)
+                self.assertEqual(ElfFileLoader.getBaseAddress(b"", parsed=parsed), expected)
+
     def test_header_segment_without_sections_is_mapped(self):
         # AArch64 ELF whose first PT_LOAD holds only the ELF and program headers, built with
         #   clang --target=aarch64-linux-gnu -O1 -ffreestanding -nostdlib -static -fuse-ld=lld -Wl,--build-id=none
