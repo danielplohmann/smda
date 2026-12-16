@@ -198,10 +198,15 @@ class BinarySynthesizer:
     def _iterStringRefs(self):
         strings = []
         for smda_function in self.report.getFunctions():
-            for stringref in smda_function.stringrefs or []:
+            # a report can also carry the analyzer's mapping of referencing address to string,
+            # which has no data address to plant at
+            stringrefs = smda_function.stringrefs
+            for stringref in stringrefs if isinstance(stringrefs, list) else []:
+                if not isinstance(stringref, dict):
+                    continue
                 data_addr = stringref.get("data_addr")
                 string = stringref.get("string")
-                if data_addr is None or not string:
+                if type(data_addr) is not int or not isinstance(string, str) or not string:
                     continue
                 encoding = "utf-8" if stringref.get("type") == "utf8" else "ascii"
                 strings.append((data_addr, string.encode(encoding, errors="ignore")))
