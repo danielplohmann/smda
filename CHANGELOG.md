@@ -79,6 +79,14 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+
+### Security
+
+### Compatibility
+
+## [v5.2.1] - 2026-12-16
+
+### Fixed
 - **(intel)** Size a jump table by its byte table also when the dispatch goes through a register
   (`mov eax, [eax*4 + table]; jmp eax`). glibc's printf bounds the character (91 values) and reads one of 30
   case numbers per character; 91 entries deep, the read ran over zero words into `_IO_helper_jumps` and made
@@ -105,8 +113,16 @@ past roughly six lines it belongs in the PR the entry links.
   *The chains were reproduced by a reviewer.*
 
 ### Security
+- **(labels)** demangle 0.9.4 -> 0.9.6 (#480). A crafted symbol name can no longer take minutes or gigabytes to
+  demangle: D, Swift, Itanium, MSVC vftable, Delphi, g++ 2.x, Rust v0 and Objective-C names each had a shape that
+  did, and smda demangles the names of the binaries it is given. A demangled name that would carry a C1 control
+  (`\x9b`, a terminal's CSI) or a bidirectional override (U+202A to U+202E, U+2066 to U+2069) is now refused.
 
 ### Compatibility
+- Labels change only for MSVC C++/CLI names: those with `$$F`, `$$H` or `$$Q` after the name, and handles,
+  tracking references, `pin_ptr` and `cli::array`, were refused and are now read as dbghelp reads them. That
+  reaches mixed-mode binaries analysed with their PDB. Everything else demangles as before (demangle's own check
+  over 1.09 million names); the bundled fixtures are unchanged.
 
 ## [v5.2.0] - 2026-12-15
 
@@ -1369,7 +1385,8 @@ the very bottom predate versioned releases entirely.
  * 2018-11-26: Better handling of multibyte NOPs, ELF loader now provides base addr.
  * 2018-09-28: We now have functional PE/ELF loaders.
 
-[Unreleased]: https://github.com/danielplohmann/smda/compare/v5.2.0...HEAD
+[Unreleased]: https://github.com/danielplohmann/smda/compare/v5.2.1...HEAD
+[v5.2.1]: https://github.com/danielplohmann/smda/compare/v5.2.0...v5.2.1
 [v5.2.0]: https://github.com/danielplohmann/smda/compare/v5.1.1...v5.2.0
 [v5.1.1]: https://github.com/danielplohmann/smda/compare/v5.1.0...v5.1.1
 [v5.1.0]: https://github.com/danielplohmann/smda/compare/v5.0.2...v5.1.0
