@@ -350,6 +350,32 @@ class MipsBufferTest(unittest.TestCase):
             [(0x400000, 2), (0x400008, 9), (0x40002C, 4), (0x40003C, 7)],
         )
 
+    def testARunOfDeadBranchesBackIntoAFunctionIsNoRunOfFunctions(self):
+        # behind f's return: three times `b <f's epilogue>; li $v0, n` that nothing reaches
+        f = [0x27BDFFE0, 0xAFBF001C, 0x24020000, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        dead = [0x1000FFFC, 0x24020001, 0x1000FFFA, 0x24020003, 0x1000FFF8, 0x24020005]
+        g = [0x27BDFFE0, 0xAFBF001C, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        self.assertEqual(self._sizes(self._report([*f, *dead, *g])), [(0x400000, 6), (0x400030, 5)])
+
+    def testDeadCodeOfOneImageSaysNothingAboutTheNext(self):
+        # the run of dead branches above, then on the same disassembler an image with a thunk
+        # (`j <f2>; li $a0, 1`) at the address behind where that run began
+        f = [0x27BDFFE0, 0xAFBF001C, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        dead = [0x1000FFFC, 0x24020001, 0x1000FFFA, 0x24020003, 0x1000FFF8, 0x24020005]
+        first = [*f[:2], 0x24020000, *f[2:], *dead, *f]
+        second = [*f, *f, 0, 0, 0x08100005, 0x24040001, *f]
+        disassembler = Disassembler(SmdaConfig())
+        for words in (first, second):
+            code = b"".join(word.to_bytes(4, "big") for word in words)
+            report = disassembler.disassembleBuffer(code, 0x400000, bitness=32, architecture="mips")
+        self.assertIn((0x400030, 2), self._sizes(report))
+
+    def testATrapBehindDeadCodeIsNotLeftToTheFunctionInFrontOfThat(self):
+        # f; break; jr $ra; nop; break; a leaf; g: the second trap and the leaf keep their starts
+        f = [0x27BDFFE0, 0xAFBF001C, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        report = self._report([*f, 0x0000000D, 0x03E00008, 0, 0x0000000D, 0x00851021, 0x03E00008, 0x00451023, *f])
+        self.assertEqual(self._sizes(report), [(0x400000, 5), (0x400020, 1), (0x400024, 3), (0x400030, 5)])
+
     def testACalleeReachedThroughTheGotOffS0CanBeTheOneThatNeverReturns(self):
         # clang keeps gp in s0: mid ends in `lw $t9, got($s0); jalr $t9; move $gp, $s0` to die;
         # f ends in `jal mid` and a leaf with no early return follows

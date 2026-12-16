@@ -2,7 +2,7 @@ from typing import Literal
 
 from smda.common.RecursiveDisassembler import RecursiveDisassembler
 
-from .definitions import INSTRUCTION_SIZE, UNCONDITIONAL, flowOf
+from .definitions import FLOW_JUMP, INSTRUCTION_SIZE, directTarget, flowOf
 from .MipsBackend import MipsBackend
 
 DECODE_WINDOW = 32
@@ -18,6 +18,8 @@ class MipsDisassembler(RecursiveDisassembler):
     def __init__(self, config, big_endian=True, forced_bitness=None):
         super().__init__(config, MipsBackend(big_endian), forced_bitness=forced_bitness)
         self.byteorder: Literal["little", "big"] = "big" if big_endian else "little"
+        # (image, address behind it, function) of the dead branch last left to the function in front
+        self._island = (None, 0, 0)
 
     @property
     def pointer_size(self):
@@ -27,6 +29,10 @@ class MipsDisassembler(RecursiveDisassembler):
     def address_mask(self):
         return 0xFFFFFFFFFFFFFFFF if self.disassembly.binary_info.bitness == 64 else 0xFFFFFFFF
 
+    def _branchesBackInto(self, addr, owner):
+        word = self.wordAt(addr) or 0
+        return flowOf(word) == FLOW_JUMP and owner <= directTarget(word, addr) < addr
+
     def _deadCodeIslandEnd(self, addr):
         # glibc sets a wrapper's error exit in front of its entry, so code of one function on
         # both sides is no sign of an island where a gp setup opens the stretch
@@ -34,6 +40,17 @@ class MipsDisassembler(RecursiveDisassembler):
             return None
         end = super()._deadCodeIslandEnd(addr)
         owner = self.disassembly.ins2fn.get(addr - INSTRUCTION_SIZE)
+        image, behind, island_owner = self._island
+        self._island = (None, 0, 0)
+        if (
+            owner is None
+            and image is self.disassembly
+            and addr == behind
+            and self._branchesBackInto(addr, island_owner)
+        ):
+            # a run of `b <back>; <delay slot>` that nothing reaches: the piece in front was
+            # left to that function and is decoded for nobody
+            owner = island_owner
         if (
             end is None
             and owner is not None
@@ -44,12 +61,8 @@ class MipsDisassembler(RecursiveDisassembler):
             # code nothing reaches that leans on the frame of the function in front of it: what
             # the compiler left behind a call it did not know never returns
             end = addr
-            while end not in self.disassembly.ins2fn and end not in self.fc_manager.candidates and self.wordAt(end):
-                end += INSTRUCTION_SIZE
-                if flowOf(self.wordAt(end - INSTRUCTION_SIZE)) in UNCONDITIONAL:
-                    # it ends with the jump back into the function, or its return
-                    end += INSTRUCTION_SIZE
-                    break
+            if self._branchesBackInto(addr, owner):
+                self._island = (self.disassembly, addr + 2 * INSTRUCTION_SIZE, owner)
         return end
 
     def valueAt(self, address, size, signed):

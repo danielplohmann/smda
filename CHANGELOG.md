@@ -111,6 +111,10 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+- **(mips)** A run of unreachable `b <back>; <delay slot>` pieces behind a function is left to that function as a
+  whole. Only the first piece was, and each one behind it became a function of two instructions. *lighttpd 1.4.49
+  built with gcc -O3: 6 extra starts behind `strftime_cache_get`, now none. Function starts unchanged on the 516
+  binaries of the earlier sets.*
 - **(report)** `synthesizeBinary` no longer raises on a report whose string refs cannot be planted. A function
   that carries the analyzer's mapping of referencing address to string instead of the list of refs (or entries
   without an integer data address and a text) raised `AttributeError` or `TypeError`; such refs are skipped. In
