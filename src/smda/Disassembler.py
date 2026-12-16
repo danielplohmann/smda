@@ -18,6 +18,7 @@ from smda.dalvik.DalvikDisassembler import DalvikDisassembler
 from smda.export.Exporter import Exporter
 from smda.ida.IdaExporter import IdaExporter
 from smda.intel.IntelDisassembler import IntelDisassembler
+from smda.mips.definitions import looksLikeMips
 from smda.SmdaConfig import SmdaConfig
 from smda.utility.DexFileLoader import DexFileLoader
 from smda.utility.ElfFileLoader import ElfFileLoader
@@ -29,6 +30,7 @@ from smda.utility.StringExtractor import extract_strings
 
 if TYPE_CHECKING:
     from smda.cil.CilDisassembler import CilDisassembler
+    from smda.mips.MipsDisassembler import MipsDisassembler
 
 LOGGER = logging.getLogger(__name__)
 
@@ -36,7 +38,7 @@ LOGGER = logging.getLogger(__name__)
 #: PE resolves to intel here rather than to cil: its CLR metadata is addressed by file
 #: offset, which a mapped image no longer has, so routing a dump there on the strength
 #: of the header alone would lose it.
-_BACKEND_ARCHITECTURES = ("intel", "aarch64", "arm")
+_BACKEND_ARCHITECTURES = ("intel", "aarch64", "arm", "mips", "mipsel")
 
 
 def _peDeclaredArchitecture(file_content: bytes) -> str:
@@ -77,6 +79,13 @@ def _cilDisassembler(config):
     return CilDisassembler(config)
 
 
+def _mipsDisassembler(config, architecture):
+    # only a MIPS image needs the backend
+    from smda.mips.MipsDisassembler import MipsDisassembler
+
+    return MipsDisassembler(config, big_endian=architecture == "mips")
+
+
 class Disassembler:
     def __init__(self, config: Optional[SmdaConfig] = None, backend: Optional[str] = None) -> None:
         if config is None:
@@ -84,17 +93,27 @@ class Disassembler:
         self.config = config
         self.disassembler: Optional[
             Union[
-                IntelDisassembler, AArch64Disassembler, ArmDisassembler, CilDisassembler, DalvikDisassembler, Exporter
+                IntelDisassembler,
+                AArch64Disassembler,
+                ArmDisassembler,
+                MipsDisassembler,
+                CilDisassembler,
+                DalvikDisassembler,
+                Exporter,
             ]
         ] = None
         self._explicit_backend = bool(backend)
-        self._active_architecture = backend if backend in ("intel", "aarch64", "arm", "cil", "dalvik") else None
+        self._active_architecture = (
+            backend if backend in ("intel", "aarch64", "arm", "mips", "mipsel", "cil", "dalvik") else None
+        )
         if backend == "intel":
             self.disassembler = IntelDisassembler(self.config)
         elif backend == "aarch64":
             self.disassembler = AArch64Disassembler(self.config)
         elif backend == "arm":
             self.disassembler = ArmDisassembler(self.config)
+        elif backend in ("mips", "mipsel"):
+            self.disassembler = _mipsDisassembler(self.config, backend)
         elif backend == "cil":
             self.disassembler = _cilDisassembler(self.config)
         elif backend == "dalvik":
@@ -126,6 +145,8 @@ class Disassembler:
             self.disassembler = AArch64Disassembler(self.config)
         elif architecture == "arm":
             self.disassembler = ArmDisassembler(self.config)
+        elif architecture in ("mips", "mipsel"):
+            self.disassembler = _mipsDisassembler(self.config, architecture)
         elif architecture == "cil":
             self.disassembler = _cilDisassembler(self.config)
         elif architecture == "dalvik":
@@ -364,6 +385,11 @@ class Disassembler:
             elif looksLikeArm(file_content):
                 LOGGER.warning("Buffer contains 32-bit ARM machine code; disassembling as arm rather than intel.")
                 architecture = "arm"
+                if bitness is None:
+                    bitness = 32
+            elif mips := looksLikeMips(file_content):
+                LOGGER.warning("Buffer contains MIPS machine code; disassembling as %s rather than intel.", mips)
+                architecture = mips
                 if bitness is None:
                     bitness = 32
             else:

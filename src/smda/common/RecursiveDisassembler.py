@@ -526,6 +526,7 @@ class RecursiveDisassembler:
             raw_binary = binary_info.binary
             base_addr = binary_info.base_addr
             analyze_instruction = self.backend.analyzeInstruction
+            zero_is_suspicious = self.backend.zero_is_suspicious
             add_instruction = state.addInstruction
             processed_bytes = state.processed_bytes
             table_bytes = state.table_bytes
@@ -562,7 +563,7 @@ class RecursiveDisassembler:
                     # AArch64 `udf #0`) that indicate non-function code. Testing for an
                     # all-zero decoded instruction is architecture-independent; a
                     # fixed-width constant would never match wider fixed-width ISAs.
-                    if i_bytes and not i_bytes[0] and not any(i_bytes):
+                    if i_bytes and not i_bytes[0] and not any(i_bytes) and zero_is_suspicious:
                         if (
                             previous_i is not None
                             and previous_i[2] == "call"

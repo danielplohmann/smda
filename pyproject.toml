@@ -21,6 +21,7 @@ keywords = [
     "memory-dump",
     "x86",
     "aarch64",
+    "mips",
     "cil",
     "dalvik",
 ]

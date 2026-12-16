@@ -70,7 +70,7 @@ def _read_sleb128(data, pos, end):
     return None, pos
 
 
-def _read_encoded_value(data, pos, end, encoding, pointer_size):
+def _read_encoded_value(data, pos, end, encoding, pointer_size, byteorder="little"):
     """Returns (raw value, new pos) for the DW_EH_PE value format bits only
     (application bits are the caller's concern); (None, pos) if unsupported."""
     value_format = encoding & 0x0F
@@ -83,11 +83,11 @@ def _read_encoded_value(data, pos, end, encoding, pointer_size):
         return None, pos
     if pos + size > end:
         return None, pos
-    value = int.from_bytes(data[pos : pos + size], "little", signed=signed)
+    value = int.from_bytes(data[pos : pos + size], byteorder, signed=signed)
     return value, pos + size
 
 
-def _read_lsda_value(data, pos, end, encoding, pointer_size):
+def _read_lsda_value(data, pos, end, encoding, pointer_size, byteorder="little"):
     """Like _read_encoded_value, but also accepts the leb128 formats.
 
     Kept separate rather than widening _read_encoded_value: leb128 pointers really are rare in
@@ -100,7 +100,7 @@ def _read_lsda_value(data, pos, end, encoding, pointer_size):
         return _read_uleb128(data, pos, end)
     if value_format == DW_EH_PE_sleb128:
         return _read_sleb128(data, pos, end)
-    return _read_encoded_value(data, pos, end, encoding, pointer_size)
+    return _read_encoded_value(data, pos, end, encoding, pointer_size, byteorder)
 
 
 class _CieInfo:
@@ -116,7 +116,7 @@ class _CieInfo:
         self.lsda_encoding = lsda_encoding
 
 
-def _parse_cie(data, pos, end, pointer_size):
+def _parse_cie(data, pos, end, pointer_size, byteorder="little"):
     """Parses the CIE body starting after the id field; returns a _CieInfo."""
     unsupported = _CieInfo(DW_EH_PE_omit, False)
     if pos >= end:
@@ -165,7 +165,9 @@ def _parse_cie(data, pos, end, pointer_size):
             elif char == "P":
                 personality_encoding = data[pos]
                 pos += 1
-                personality, pos = _read_encoded_value(data, pos, aug_data_end, personality_encoding, pointer_size)
+                personality, pos = _read_encoded_value(
+                    data, pos, aug_data_end, personality_encoding, pointer_size, byteorder
+                )
                 if personality is None:
                     # unknown personality-pointer size: the cursor cannot advance
                     # past it, so any following 'R' byte would be misread
@@ -182,7 +184,7 @@ def _parse_cie(data, pos, end, pointer_size):
     return _CieInfo(fde_encoding, True, lsda_encoding, augmentation.startswith("z"))
 
 
-def _walkEhFrameFdes(data, pointer_size, max_records):
+def _walkEhFrameFdes(data, pointer_size, max_records, byteorder="little"):
     """Yields ``(cie, body_pos, record_end)`` for every FDE whose CIE parsed.
 
     CIE records are consumed into a local table rather than yielded. A zero-length terminator,
@@ -196,7 +198,7 @@ def _walkEhFrameFdes(data, pointer_size, max_records):
         if pos + 4 > total:
             return
         record_start = pos
-        length = int.from_bytes(data[pos : pos + 4], "little")
+        length = int.from_bytes(data[pos : pos + 4], byteorder)
         pos += 4
         if length == 0:
             return  # ZERO terminator
@@ -205,7 +207,7 @@ def _walkEhFrameFdes(data, pointer_size, max_records):
             # 8-byte extended length; read it so oversized records can be skipped
             if pos + 8 > total:
                 return
-            length = int.from_bytes(data[pos : pos + 8], "little")
+            length = int.from_bytes(data[pos : pos + 8], byteorder)
             pos += 8
             # in the 64-bit DWARF format the CIE id / CIE pointer widens with the length
             id_size = 8
@@ -213,12 +215,12 @@ def _walkEhFrameFdes(data, pointer_size, max_records):
         if length > total or record_end > total:
             return  # malformed/truncated record: cannot trust the cursor anymore
         id_pos = pos
-        cie_id = int.from_bytes(data[pos : pos + id_size], "little") if pos + id_size <= record_end else None
+        cie_id = int.from_bytes(data[pos : pos + id_size], byteorder) if pos + id_size <= record_end else None
         pos += id_size
         if cie_id is None:
             return
         if cie_id == 0:
-            cies[record_start] = _parse_cie(data, pos, record_end, pointer_size)
+            cies[record_start] = _parse_cie(data, pos, record_end, pointer_size, byteorder)
         else:
             cie = cies.get(id_pos - cie_id)
             if cie is not None and cie.supported:
@@ -226,7 +228,7 @@ def _walkEhFrameFdes(data, pointer_size, max_records):
         pos = record_end
 
 
-def decodeEhFrameFdeRanges(data, section_va, pointer_size=8, max_records=MAX_RECORDS):
+def decodeEhFrameFdeRanges(data, section_va, pointer_size=8, max_records=MAX_RECORDS, byteorder="little"):
     """Decodes FDE <initial_location, address_range> pairs from .eh_frame bytes.
 
     ``section_va`` is the virtual address the section bytes live at in the
@@ -236,10 +238,12 @@ def decodeEhFrameFdeRanges(data, section_va, pointer_size=8, max_records=MAX_REC
     length ends the scan.
     """
     ranges = []
-    for cie, pos, record_end in _walkEhFrameFdes(data, pointer_size, max_records):
+    for cie, pos, record_end in _walkEhFrameFdes(data, pointer_size, max_records, byteorder):
         field_pos = pos
-        initial_location, pos = _read_encoded_value(data, pos, record_end, cie.fde_encoding, pointer_size)
-        address_range, pos = _read_encoded_value(data, pos, record_end, cie.fde_encoding & 0x0F, pointer_size)
+        initial_location, pos = _read_encoded_value(data, pos, record_end, cie.fde_encoding, pointer_size, byteorder)
+        address_range, pos = _read_encoded_value(
+            data, pos, record_end, cie.fde_encoding & 0x0F, pointer_size, byteorder
+        )
         if initial_location is None or address_range is None:
             continue
         if (cie.fde_encoding & 0x70) == DW_EH_PE_pcrel:
@@ -258,7 +262,7 @@ _CFA_RESTATE_OPCODES = frozenset((0x05, 0x07, 0x09, 0x0C, 0x0D, 0x0E, 0x0F, 0x10
 _CFA_NOP = 0x00
 
 
-def decodeEhFrameFragmentStarts(data, section_va, pointer_size=8, max_records=MAX_RECORDS):
+def decodeEhFrameFragmentStarts(data, section_va, pointer_size=8, max_records=MAX_RECORDS, byteorder="little"):
     """The FDE starts whose first row is not a function's entry state.
 
     At a function's entry the CIE's initial instructions describe the frame completely, so an
@@ -267,10 +271,12 @@ def decodeEhFrameFragmentStarts(data, section_va, pointer_size=8, max_records=MA
     offset, saved registers - before any advance. Those starts are pieces of another routine.
     """
     starts = set()
-    for cie, pos, record_end in _walkEhFrameFdes(data, pointer_size, max_records):
+    for cie, pos, record_end in _walkEhFrameFdes(data, pointer_size, max_records, byteorder):
         field_pos = pos
-        initial_location, pos = _read_encoded_value(data, pos, record_end, cie.fde_encoding, pointer_size)
-        address_range, pos = _read_encoded_value(data, pos, record_end, cie.fde_encoding & 0x0F, pointer_size)
+        initial_location, pos = _read_encoded_value(data, pos, record_end, cie.fde_encoding, pointer_size, byteorder)
+        address_range, pos = _read_encoded_value(
+            data, pos, record_end, cie.fde_encoding & 0x0F, pointer_size, byteorder
+        )
         if initial_location is None or address_range is None:
             continue
         if (cie.fde_encoding & 0x70) == DW_EH_PE_pcrel:
@@ -336,7 +342,7 @@ def _isSupportedApplication(encoding):
     return (encoding & 0x70) in (0x00, DW_EH_PE_pcrel)
 
 
-def _decodeLsdaLandingPads(data, lsda_va, function_start, pointer_size, budget=None):
+def _decodeLsdaLandingPads(data, lsda_va, function_start, pointer_size, budget=None, byteorder="little"):
     """Landing-pad addresses one LSDA declares, or None if it does not decode.
 
     An empty set is a real answer: a function may have an LSDA with no call sites. Only None
@@ -358,7 +364,7 @@ def _decodeLsdaLandingPads(data, lsda_va, function_start, pointer_size, budget=N
     if lpstart_encoding != DW_EH_PE_omit:
         if not _isSupportedApplication(lpstart_encoding):
             return None
-        value, pos = _read_lsda_value(data, pos, total, lpstart_encoding, pointer_size)
+        value, pos = _read_lsda_value(data, pos, total, lpstart_encoding, pointer_size, byteorder)
         if value is None:
             return None
         landing_pad_start = value + (lsda_va + 1 if (lpstart_encoding & 0x70) == DW_EH_PE_pcrel else 0)
@@ -394,9 +400,9 @@ def _decodeLsdaLandingPads(data, lsda_va, function_start, pointer_size, budget=N
         budget[0] -= table_length
     pads = set()
     while pos < table_end:
-        _start, pos = _read_lsda_value(data, pos, table_end, call_site_encoding, pointer_size)
-        _length, pos = _read_lsda_value(data, pos, table_end, call_site_encoding, pointer_size)
-        landing_pad, pos = _read_lsda_value(data, pos, table_end, call_site_encoding, pointer_size)
+        _start, pos = _read_lsda_value(data, pos, table_end, call_site_encoding, pointer_size, byteorder)
+        _length, pos = _read_lsda_value(data, pos, table_end, call_site_encoding, pointer_size, byteorder)
+        landing_pad, pos = _read_lsda_value(data, pos, table_end, call_site_encoding, pointer_size, byteorder)
         _action, pos = _read_uleb128(data, pos, table_end)
         if landing_pad is None or _action is None:
             return None
@@ -423,6 +429,7 @@ def decodeEhFrameLandingPads(
     max_records=MAX_RECORDS,
     max_table_bytes=MAX_LSDA_TABLE_BYTES,
     max_failed_read_bytes=MAX_LSDA_FAILED_READ_BYTES,
+    byteorder="little",
 ):
     """Every exception landing pad the image's own LSDAs declare.
 
@@ -454,20 +461,42 @@ def decodeEhFrameLandingPads(
     unreadable = set()
     budget = [max_table_bytes]
     read_budget = [max_failed_read_bytes]
-    for cie, pos, record_end in _walkEhFrameFdes(data, pointer_size, max_records):
+    for cie, pos, record_end in _walkEhFrameFdes(data, pointer_size, max_records, byteorder):
         if cie.lsda_encoding != DW_EH_PE_omit:
             pads |= _fdeLandingPads(
-                data, pos, record_end, section_va, cie, read_va, pointer_size, decoded, unreadable, budget, read_budget
+                data,
+                pos,
+                record_end,
+                section_va,
+                cie,
+                read_va,
+                pointer_size,
+                decoded,
+                unreadable,
+                budget,
+                read_budget,
+                byteorder,
             )
     return pads
 
 
 def _fdeLandingPads(
-    data, pos, record_end, section_va, cie, read_va, pointer_size, decoded, unreadable, budget, read_budget
+    data,
+    pos,
+    record_end,
+    section_va,
+    cie,
+    read_va,
+    pointer_size,
+    decoded,
+    unreadable,
+    budget,
+    read_budget,
+    byteorder="little",
 ):
     field_pos = pos
-    initial_location, pos = _read_encoded_value(data, pos, record_end, cie.fde_encoding, pointer_size)
-    address_range, pos = _read_encoded_value(data, pos, record_end, cie.fde_encoding & 0x0F, pointer_size)
+    initial_location, pos = _read_encoded_value(data, pos, record_end, cie.fde_encoding, pointer_size, byteorder)
+    address_range, pos = _read_encoded_value(data, pos, record_end, cie.fde_encoding & 0x0F, pointer_size, byteorder)
     if initial_location is None or address_range is None:
         return set()
     if (cie.fde_encoding & 0x70) == DW_EH_PE_pcrel:
@@ -476,7 +505,7 @@ def _fdeLandingPads(
     if not augmentation_length:
         return set()
     lsda_field_pos = pos
-    lsda_pointer, _pos = _read_lsda_value(data, pos, record_end, cie.lsda_encoding, pointer_size)
+    lsda_pointer, _pos = _read_lsda_value(data, pos, record_end, cie.lsda_encoding, pointer_size, byteorder)
     if not lsda_pointer:
         return set()
     lsda_va = lsda_pointer
@@ -499,7 +528,7 @@ def _fdeLandingPads(
             return set()
         # an exhausted budget reads as "declares nothing" from here on, which costs recall on
         # a section built to exhaust it and never invents a pad
-        pads = _decodeLsdaLandingPads(lsda_bytes, lsda_va, initial_location, pointer_size, budget) or set()
+        pads = _decodeLsdaLandingPads(lsda_bytes, lsda_va, initial_location, pointer_size, budget, byteorder) or set()
         # charged on yielding no pads rather than on failing, which is broader than the name;
         # see MAX_LSDA_FAILED_READ_BYTES for what that costs a real image
         if not pads:
@@ -516,6 +545,7 @@ def _fdeLandingPads(
 PT_GNU_EH_FRAME = 0x6474E550
 EI_DATA = 5
 ELFDATA2LSB = 1
+ELFDATA2MSB = 2
 _EH_FRAME_HDR_VERSION = 1
 _EH_FRAME_HDR_TABLE_ENC = 0x3B  # DW_EH_PE_datarel | DW_EH_PE_sdata4
 _EH_FRAME_HDR_COUNT_ENC = 0x03  # DW_EH_PE_udata4
@@ -524,40 +554,40 @@ _EH_FRAME_HDR_ENTRY_SIZE = 8
 MAX_HDR_ENTRIES = MAX_RECORDS
 
 
-def _readImageWord(image, offset, size):
+def _readImageWord(image, offset, size, byteorder="little"):
     if offset < 0 or offset + size > len(image):
         return None
-    return int.from_bytes(image[offset : offset + size], "little")
+    return int.from_bytes(image[offset : offset + size], byteorder)
 
 
-def _ehFrameHdrAddress(image, pointer_size):
+def _ehFrameHdrAddress(image, pointer_size, byteorder="little"):
     """Virtual address .eh_frame_hdr is mapped at, read from the program headers.
 
-    Every field is read little-endian, so a big-endian image is rejected rather than
-    decoded into byte-swapped offsets that address unrelated bytes.
+    Every field is read in the given byte order, so an image of the other one is rejected
+    rather than decoded into byte-swapped offsets that address unrelated bytes.
     """
     if len(image) < 64 or image[:4] != b"\x7fELF":
         return None
-    if image[EI_DATA] != ELFDATA2LSB:
+    if image[EI_DATA] != (ELFDATA2LSB if byteorder == "little" else ELFDATA2MSB):
         return None
     if pointer_size == 8:
-        phoff = _readImageWord(image, 0x20, 8)
+        phoff = _readImageWord(image, 0x20, 8, byteorder)
         entsize_off, num_off, vaddr_off = 0x36, 0x38, 0x10
     else:
-        phoff = _readImageWord(image, 0x1C, 4)
+        phoff = _readImageWord(image, 0x1C, 4, byteorder)
         entsize_off, num_off, vaddr_off = 0x2A, 0x2C, 0x08
-    entry_size = _readImageWord(image, entsize_off, 2)
-    entry_count = _readImageWord(image, num_off, 2)
+    entry_size = _readImageWord(image, entsize_off, 2, byteorder)
+    entry_count = _readImageWord(image, num_off, 2, byteorder)
     if not phoff or not entry_size or not entry_count:
         return None
     for index in range(entry_count):
         header = phoff + index * entry_size
-        if _readImageWord(image, header, 4) == PT_GNU_EH_FRAME:
-            return _readImageWord(image, header + vaddr_off, pointer_size)
+        if _readImageWord(image, header, 4, byteorder) == PT_GNU_EH_FRAME:
+            return _readImageWord(image, header + vaddr_off, pointer_size, byteorder)
     return None
 
 
-def decodeEhFrameHdrStarts(disassembly, pointer_size=8, max_entries=MAX_HDR_ENTRIES):
+def decodeEhFrameHdrStarts(disassembly, pointer_size=8, max_entries=MAX_HDR_ENTRIES, byteorder="little"):
     """FDE start addresses read from .eh_frame_hdr's binary search table.
 
     PT_GNU_EH_FRAME points at that table, and program headers survive in a memory image
@@ -569,7 +599,7 @@ def decodeEhFrameHdrStarts(disassembly, pointer_size=8, max_entries=MAX_HDR_ENTR
     image = binary_info.binary
     if not image:
         return set()
-    hdr_vaddr = _ehFrameHdrAddress(bytes(image[:0x1000]), pointer_size)
+    hdr_vaddr = _ehFrameHdrAddress(bytes(image[:0x1000]), pointer_size, byteorder)
     if hdr_vaddr is None:
         return set()
     for hdr_address in (hdr_vaddr, binary_info.base_addr + hdr_vaddr):
@@ -581,7 +611,7 @@ def decodeEhFrameHdrStarts(disassembly, pointer_size=8, max_entries=MAX_HDR_ENTR
             continue
         if header[2] != _EH_FRAME_HDR_COUNT_ENC or header[3] != _EH_FRAME_HDR_TABLE_ENC:
             continue
-        count = min(int.from_bytes(header[8:12], "little"), max_entries)
+        count = min(int.from_bytes(header[8:12], byteorder), max_entries)
         table = disassembly.getBytes(hdr_address + _EH_FRAME_HDR_HEADER_SIZE, count * _EH_FRAME_HDR_ENTRY_SIZE)
         if not table:
             continue
@@ -589,13 +619,13 @@ def decodeEhFrameHdrStarts(disassembly, pointer_size=8, max_entries=MAX_HDR_ENTR
         starts = set()
         for index in range(min(count, len(table) // _EH_FRAME_HDR_ENTRY_SIZE)):
             offset = index * _EH_FRAME_HDR_ENTRY_SIZE
-            location = int.from_bytes(table[offset : offset + 4], "little", signed=True)
+            location = int.from_bytes(table[offset : offset + 4], byteorder, signed=True)
             starts.add(hdr_address + location)
         return starts
     return set()
 
 
-def ehFrameRangeFromHdr(disassembly, pointer_size=8, max_size=1 << 24):
+def ehFrameRangeFromHdr(disassembly, pointer_size=8, max_size=1 << 24, byteorder="little"):
     """(address, size) of `.eh_frame` as `.eh_frame_hdr` points at it, or None.
 
     An ELF without section headers (sstripped, unpacked, dumped) still has PT_GNU_EH_FRAME, and
@@ -605,20 +635,20 @@ def ehFrameRangeFromHdr(disassembly, pointer_size=8, max_size=1 << 24):
     image = binary_info.binary
     if not image:
         return None
-    hdr_vaddr = _ehFrameHdrAddress(bytes(image[:0x1000]), pointer_size)
+    hdr_vaddr = _ehFrameHdrAddress(bytes(image[:0x1000]), pointer_size, byteorder)
     if hdr_vaddr is None:
         return None
     for hdr_address in (hdr_vaddr, binary_info.base_addr + hdr_vaddr):
         header = disassembly.getBytes(hdr_address, 8)
         if not header or len(header) < 8 or header[0] != _EH_FRAME_HDR_VERSION or header[1] != 0x1B:
             continue
-        start = hdr_address + 4 + int.from_bytes(bytes(header[4:8]), "little", signed=True)
+        start = hdr_address + 4 + int.from_bytes(bytes(header[4:8]), byteorder, signed=True)
         cursor = start
         while cursor - start < max_size:
             length = disassembly.getBytes(cursor, 4)
             if not length or len(length) < 4:
                 break
-            length = int.from_bytes(bytes(length), "little")
+            length = int.from_bytes(bytes(length), byteorder)
             if length == 0 or length == 0xFFFFFFFF:
                 break
             cursor += 4 + length

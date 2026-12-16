@@ -108,8 +108,9 @@ finally:
 
 `disassembleFile` reads the instruction set from the container header. `disassembleBuffer` has no
 header to read, so it guesses: a mapped image still begins with its own headers and those are read
-first, DEX, AArch64 and little-endian 32-bit ARM are recognized from the bytes, and anything else is
-analyzed as x86. A buffer holding big-endian ARM32, MIPS, PowerPC, SPARC, SH4, m68k, Xtensa, NIOS2 or OpenRISC code is recognized as well
+first, DEX, AArch64, little-endian 32-bit ARM and MIPS of either byte order are recognized from the
+bytes, and anything else is analyzed as x86. A buffer holding big-endian ARM32, PowerPC, SPARC, SH4,
+m68k, Xtensa, NIOS2 or OpenRISC code is recognized as well
 and comes back as `status == "error"` naming the instruction set, rather than as a report whose
 every block is wrong.
 
@@ -131,6 +132,22 @@ the image's unwind index as well (`.ARM.exidx`, or `.pdata` on ARMNT), switch ta
 their condition. `SmdaInstruction.getDetailed()` decodes in the function's own instruction set.
 Big-endian ARM has no backend.
 
+#### MIPS
+
+A big-endian image is reported as `mips` and a little-endian one as `mipsel`; `bitness` is the ELF
+class, so an n32 image is 32 bit although its code uses 64-bit registers. MIPS I to MIPS64 release 5
+are decoded, in the o32, n32 and n64 calling conventions, as position-independent (abicalls) or
+absolute code. A branch and its delay slot stay together: the slot is the last instruction of the
+block and the block's edges leave from it. Calls and jumps through a register (`jalr $t9`, `jr`) are
+resolved by following the register back to the `$gp`-relative GOT load, the `lui` pair or the table
+load that set it, which is also how switch tables and imports are found, with `.MIPS.stubs` and PLT
+entries reported as API thunks. Byte forms for `pic_hash` and `opc_hash` are written most significant
+byte first in both byte orders, so the same code built big and little endian hashes alike.
+In `pic_hash`, jump and branch targets and both halves of an address are wildcarded; the lower half is not
+told from another displacement off a register, so those go too, except off `$sp`, `$fp` and `$zero`.
+Files flagged as MIPS release 6, microMIPS or MIPS16 have no backend. Capstone 5 does not decode a floating-point
+compare into `$fcc1`..`$fcc7`: the backend names those itself, and `getDetailed()` raises for them.
+
 ### Command line
 
 ```
@@ -143,7 +160,7 @@ else is treated as a raw buffer. Passing `-a/--base_addr` or `-i/--oep` says the
 with a known mapping and selects raw buffer mode even for a file that starts with a container
 header, while `-p/--parse_header` forces mapping in turn. The flags worth knowing:
 `-a/--base_addr` (base address for a dump; also inferred from a `_0x<addr>` filename),
-`-b/--bitness`, `-r/--architecture` (`intel`, `aarch64`, `arm`, `cil`, `dalvik`; default auto),
+`-b/--bitness`, `-r/--architecture` (`intel`, `aarch64`, `arm`, `mips`, `mipsel`, `cil`, `dalvik`; default auto),
 `-p/--parse_header`, `-d/--pdb_path`, `-i/--oep`, `-s/--strings`, `-v/--verbose`.
 
 ### Batch mode
@@ -200,6 +217,7 @@ Backends:
 | `intel` | x86 / x64 | production, benchmarked against other disassemblers |
 | `aarch64` | ARM64 | consistent; matches IDA closely on the test corpora |
 | `arm` | 32-bit ARM, A32 and Thumb/T32 | recent, measured against symbol tables of stripped clang builds |
+| `mips`, `mipsel` | MIPS 32 / 64, big and little endian | recent, measured against symbol tables of stripped gcc, clang and Go builds |
 | `cil` | .NET / CIL, via `dnfile` / `dncil` | recent, solid on regular code, not benchmarked against obfuscated code |
 | `dalvik` | Android DEX bytecode | recent, same caveat |
 
@@ -208,13 +226,13 @@ Containers:
 | input | notes |
 | --- | --- |
 | PE | x86, x64, ARM64, ARMNT; a CLR header routes to the `cil` backend |
-| ELF | x86, x64, AArch64, 32-bit ARM (little-endian) |
+| ELF | x86, x64, AArch64, 32-bit ARM (little-endian), MIPS (o32, n32, n64) |
 | Mach-O | x86, x64, ARM64, 32-bit ARM, including fat/universal binaries |
 | DEX | raw single-DEX files (`dex\n`) only |
 | IDR knowledge base | Delphi `IDR Knowledge Base File` dumps |
 | raw memory dump | any buffer, via `disassembleBuffer` with a base address |
 
-Other machine types (big-endian ARM32, MIPS, PowerPC, SPARC, RISC-V, SH, m68k, Xtensa, NIOS2, OpenRISC) are
+Other machine types (big-endian ARM32, MIPS release 6, microMIPS and MIPS16, PowerPC, SPARC, RISC-V, SH, m68k, Xtensa, NIOS2, OpenRISC) are
 *recognized* by the loaders so report metadata stays truthful, but there is no backend for them.
 
 APK and multi-dex containers are not first-class Dalvik workflows, and ODEX (`dey\n`) / CDEX

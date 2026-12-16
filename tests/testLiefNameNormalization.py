@@ -36,6 +36,7 @@ def _decode(path):
 class _FakeElfBinary:
     def __init__(self, relocations):
         self.relocations = relocations
+        self.header = SimpleNamespace()
 
 
 class _FakeMachoBinary:

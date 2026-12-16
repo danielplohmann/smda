@@ -14,6 +14,7 @@ import bisect
 import itertools
 import logging
 import struct
+from typing import Literal
 
 import lief
 
@@ -51,6 +52,7 @@ class FunctionCandidateManager:
     #: instruction-start alignment a recovered candidate address has to satisfy
     CANDIDATE_ALIGNMENT = 1
     _object_image = None
+    byteorder: Literal["little", "big"] = "little"
 
     # filled on first use from the image's unwind records
     _declared_routine_starts = None
@@ -742,19 +744,18 @@ class FunctionCandidateManager:
         if eh_frame is None and isinstance(lief_binary, lief.ELF.Binary):
             # no section table (sstripped, unpacked, dumped): `.eh_frame_hdr` still points at it
             pointer_size = 8 if self.disassembly.binary_info.bitness == 64 else 4
-            return ehFrameRangeFromHdr(self.disassembly, pointer_size=pointer_size)
+            return ehFrameRangeFromHdr(self.disassembly, pointer_size=pointer_size, byteorder=self.byteorder)
         if eh_frame is None or not eh_frame.virtual_address or not eh_frame.size:
             return None
         return image_base + eh_frame.virtual_address, eh_frame.size
 
-    @staticmethod
-    def _opensWithCie(head):
+    def _opensWithCie(self, head):
         """Whether `head` is the start of a DWARF CIE: a length, CIE id 0, version 1 or 3, then
         an augmentation string that is empty or opens with 'z'."""
         if len(head) < 10:
             return False
-        length = int.from_bytes(head[0:4], "little")
-        cie_id = int.from_bytes(head[4:8], "little")
+        length = int.from_bytes(head[0:4], self.byteorder)
+        cie_id = int.from_bytes(head[4:8], self.byteorder)
         return 8 <= length < 0x10000 and cie_id == 0 and head[8] in (1, 3) and head[9:10] in (b"\x00", b"z")
 
     def ehFrameFdeRanges(self):
@@ -778,7 +779,7 @@ class FunctionCandidateManager:
                 ranges = sorted(
                     (start, start + length)
                     for start, length in decodeEhFrameFdeRanges(
-                        bytes(section_bytes), eh_frame_va, pointer_size=pointer_size
+                        bytes(section_bytes), eh_frame_va, pointer_size=pointer_size, byteorder=self.byteorder
                     )
                     if length
                 )
@@ -811,6 +812,7 @@ class FunctionCandidateManager:
                     eh_frame_va,
                     lambda addr, length: bytes(self.disassembly.getBytes(addr, length) or b""),
                     pointer_size=pointer_size,
+                    byteorder=self.byteorder,
                 )
         pads = pads | self._compactUnwindLandingPads()
         self._declared_landing_pads = pads
@@ -1154,7 +1156,9 @@ class FunctionCandidateManager:
         # program headers but not its section table, so .eh_frame_hdr is the only route
         # there; and the section decoder skips records whose CIE it cannot read, so a
         # partial section result would otherwise hide the starts the search table still names.
-        starts = section_starts | decodeEhFrameHdrStarts(self.disassembly, pointer_size=pointer_size)
+        starts = section_starts | decodeEhFrameHdrStarts(
+            self.disassembly, pointer_size=pointer_size, byteorder=self.byteorder
+        )
         return starts - self.ehFrameFragmentStarts()
 
     #: what gcc puts ahead of a landing pad that opens a `.cold` part: one nop (x86, AArch64)
@@ -1206,7 +1210,9 @@ class FunctionCandidateManager:
             section_bytes = self.disassembly.getBytes(eh_frame_va, eh_frame_size)
             if section_bytes:
                 pointer_size = 8 if self.disassembly.binary_info.bitness == 64 else 4
-                starts = decodeEhFrameFragmentStarts(bytes(section_bytes), eh_frame_va, pointer_size=pointer_size)
+                starts = decodeEhFrameFragmentStarts(
+                    bytes(section_bytes), eh_frame_va, pointer_size=pointer_size, byteorder=self.byteorder
+                )
         starts |= self._padLedFdeStarts()
         self._eh_frame_fragment_starts = starts
         return starts

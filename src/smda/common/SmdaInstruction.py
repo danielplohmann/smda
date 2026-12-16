@@ -155,8 +155,8 @@ class SmdaInstruction:
         if self.smda_function is None or self.smda_function.smda_report is None:
             raise ValueError("SmdaFunction or SmdaReport not set on instruction")
         arch = self.smda_function.smda_report.architecture
-        if arch is not None and arch not in {"intel", "aarch64", "arm"}:
-            raise NotImplementedError(f"getDetailed() is only available for Intel, AArch64 and ARM, not '{arch}'")
+        if arch is not None and arch not in {"intel", "aarch64", "arm", "mips", "mipsel"}:
+            raise NotImplementedError(f"getDetailed() is only available for Intel, AArch64, ARM and MIPS, not '{arch}'")
         if self.detailed is None:
             thumb = False
             if arch == "arm":
