@@ -741,12 +741,10 @@ class ArmBackend(ArchBackend):
                 state.setSanelyEnding(True)
         else:
             targets = d.jumptable_analyzer.getJumpTargets(instruction, state)
-            for target in targets:
-                if d.disassembly.isAddrWithinMemoryImage(target):
-                    state.addBlockToQueue(target)
-                    state.addCodeRef(i_address, target, by_jump=True)
+            self._followDispatch(d, state, i_address, targets)
             if not targets:
                 state.arm_indirect_jumps.append(i_address)
+                state.deferred_dispatches.append(instruction)
                 state.setSanelyEnding(True)
         if conditional:
             self._endBlockKeepingFallthrough(state, i_address, i_size)
@@ -825,6 +823,18 @@ class ArmBackend(ArchBackend):
         state.setBlockEndingInstruction(True)
 
     # --- engine entry point ----------------------------------------------
+    def resumeAnalysis(self, disassembler, state):
+        pending = state.deferred_dispatches
+        state.deferred_dispatches = []
+        for instruction in pending:
+            targets = disassembler.jumptable_analyzer.getDeferredTargets(instruction, state)
+            if targets:
+                self._followDispatch(disassembler, state, instruction[0], targets)
+                state.arm_indirect_jumps.remove(instruction[0])
+            else:
+                state.deferred_dispatches.append(instruction)
+        return state.hasUnprocessedBlocks()
+
     def analyzeInstruction(self, disassembler, instruction, state, previous_instruction, start_addr):
         del start_addr
         d = disassembler

@@ -131,7 +131,7 @@ class UnindexedSlotLoadTest(unittest.TestCase):
         instructions = [(i.address, i.size, i.mnemonic, i.op_str, i.bytes) for i in capstone.disasm(raw, 0x2102E4)]
         self.assertEqual([i[2] for i in instructions], ["adrp", "ldr", "br"])
         analyzer = AArch64JumpTableAnalyzer(backend)
-        self.assertEqual(analyzer.getJumpTargets(instructions[-1], _State(instructions)), [])
+        self.assertEqual(analyzer._contextTargets(instructions[-1], _State(instructions)), [])
 
 
 class NopPrefixedFunctionStartTest(unittest.TestCase):

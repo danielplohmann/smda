@@ -2075,7 +2075,7 @@ class TestAArch64Analyzers(unittest.TestCase):
         fake_state = FakeState(instructions)
         analyzer = AArch64JumpTableAnalyzer(fake_disassembler)
 
-        targets = analyzer.getJumpTargets(instructions[-1], fake_state)
+        targets = analyzer._contextTargets(instructions[-1], fake_state)
         self.assertEqual(targets[:3], [0x411120, 0x411140, 0x4110E0])
 
     def test_aarch64_indirect_call_resolution(self):
@@ -2315,7 +2315,7 @@ class TestAArch64Analyzers(unittest.TestCase):
         fake_state = FakeState(instructions)
         analyzer = AArch64JumpTableAnalyzer(fake_disassembler)
 
-        targets = analyzer.getJumpTargets(instructions[-1], fake_state)
+        targets = analyzer._contextTargets(instructions[-1], fake_state)
         self.assertEqual(targets[:3], [0x411120, 0x411140, 0x4110E0])
 
     def _buildIndirectCallCrossBlockFixture(self):
@@ -2478,7 +2478,7 @@ class TestAArch64Analyzers(unittest.TestCase):
         fake_state = FakeState(instructions)
         analyzer = AArch64JumpTableAnalyzer(fake_disassembler)
 
-        targets = analyzer.getJumpTargets(instructions[-1], fake_state)
+        targets = analyzer._contextTargets(instructions[-1], fake_state)
         self.assertEqual(targets[:3], [0x411120, 0x411140, 0x4110E0])
 
     def test_aarch64_jump_table_sxtw_extend_chain_resolution(self):
@@ -2552,7 +2552,7 @@ class TestAArch64Analyzers(unittest.TestCase):
         fake_state = FakeState(instructions)
         analyzer = AArch64JumpTableAnalyzer(fake_disassembler)
 
-        targets = analyzer.getJumpTargets(instructions[-1], fake_state)
+        targets = analyzer._contextTargets(instructions[-1], fake_state)
         self.assertEqual(targets[:3], [0x411120, 0x411140, 0x4110E0])
 
     def test_aarch64_jump_table_ubfx_uxtw_extend_chain_resolution(self):
@@ -2625,7 +2625,7 @@ class TestAArch64Analyzers(unittest.TestCase):
         fake_state = FakeState(instructions)
         analyzer = AArch64JumpTableAnalyzer(fake_disassembler)
 
-        targets = analyzer.getJumpTargets(instructions[-1], fake_state)
+        targets = analyzer._contextTargets(instructions[-1], fake_state)
         self.assertEqual(targets[:3], [0x411120, 0x411140, 0x411160])
 
     def test_aarch64_movz_movk_indirect_call_resolution(self):
@@ -2867,7 +2867,7 @@ class TestAArch64Analyzers(unittest.TestCase):
         fake_state = FakeState(instructions)
         analyzer = AArch64JumpTableAnalyzer(fake_disassembler)
 
-        targets = analyzer.getJumpTargets(instructions[-1], fake_state)
+        targets = analyzer._contextTargets(instructions[-1], fake_state)
         self.assertEqual(targets, [0x411120, 0x411140, 0x4110E0, 0x411160])
 
 

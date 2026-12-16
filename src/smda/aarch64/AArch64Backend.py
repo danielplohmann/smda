@@ -540,6 +540,17 @@ class AArch64Backend(ArchBackend):
         return walk[1] if walk is not None else None
 
     # --- engine entry point ----------------------------------------------
+    def resumeAnalysis(self, disassembler, state):
+        pending = state.deferred_dispatches
+        state.deferred_dispatches = []
+        for instruction in pending:
+            targets = disassembler.jumptable_analyzer.getDeferredTargets(instruction, state)
+            if targets:
+                self._followDispatch(disassembler, state, instruction[0], targets)
+            else:
+                state.deferred_dispatches.append(instruction)
+        return state.hasUnprocessedBlocks()
+
     def analyzeInstruction(self, disassembler, instruction, state, previous_instruction, start_addr):
         del start_addr
         d = disassembler
@@ -639,10 +650,9 @@ class AArch64Backend(ArchBackend):
                 state.setSanelyEnding(True)
             else:
                 jumptable_targets = d.jumptable_analyzer.getJumpTargets(instruction, state)
-                for target in jumptable_targets:
-                    if d.disassembly.isAddrWithinMemoryImage(target):
-                        state.addBlockToQueue(target)
-                        state.addCodeRef(i_address, target, by_jump=True)
+                if not jumptable_targets:
+                    state.deferred_dispatches.append(instruction)
+                self._followDispatch(d, state, i_address, jumptable_targets)
             state.setNextInstructionReachable(False)
             state.setBlockEndingInstruction(True)
         elif (
