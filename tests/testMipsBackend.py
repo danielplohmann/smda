@@ -601,6 +601,15 @@ class MipsBufferTest(unittest.TestCase):
         report = self._report([*die, *h, *head, *call])
         self.assertEqual(report.getFunction(0x400010).outrefs[0x40003C], [0x400008])
 
+    def testAMaskLoadedIntoARegisterBoundsTheTable(self):
+        # clang -O0: srl $v0, $a0, 0; li $v1, 3; and $v0, $v0, $v1; the word behind the table points into a case
+        jump = [0x00041002, 0x24030003, 0x00431024, 0x00021080, 0x3C010040, 0x24210050, 0x00220821, 0x8C210000]
+        cases = [0x10000006, 0x24020001, 0x10000004, 0x24020002, 0x10000002, 0x24020003, 0x24020004]
+        table = [0x0040002C, 0x00400034, 0x0040003C, 0x00400044, 0x00400030]
+        words = [0x27BDFFE0, *jump, 0x00200008, 0, *cases, 0x03E00008, 0x27BD0020, *table]
+        function = self._report(words).getFunction(0x400000)
+        self.assertEqual(sorted(function.blocks), [0x400000, 0x40002C, 0x400034, 0x40003C, 0x400044, 0x400048])
+
     def testAJumpTwoDispatchesShareTakesTheTargetOfEach(self):
         # one way: lui/addiu $t6, A; bal leaf (which leaves $t6 alone); move $a0, $t6; the other: lui/addiu $a0, B
         head = [0x27BDFFE0, 0xAFBF001C, 0x3C0E0040, 0x10800006, 0x25CE003C]
@@ -612,6 +621,17 @@ class MipsBufferTest(unittest.TestCase):
         self.assertEqual(
             sorted(function.blocks), [0x400000, 0x400014, 0x400028, 0x400034, 0x40003C, 0x400044, 0x400048]
         )
+
+    def testAMaskSetInADelaySlotIsNotTheMaskOfTheNextInstruction(self):
+        # li $v1, 7; beql $a1, $zero, out; li $v1, 3; and $v0, $a0, $v1: the table has 8 entries
+        head = [0x27BDFFE0, 0x24030007, 0x50A00018, 0x24030003, 0x00831024, 0x00021080]
+        jump = [0x3C010040, 0x24210074, 0x00220821, 0x8C210000, 0x00200008, 0]
+        cases = [word for value in range(7) for word in (0x1000000E - 2 * value, 0x24020000 | value)]
+        table = [0x400030 + 8 * index for index in range(8)]
+        function = self._report(
+            [*head, *jump, *cases, 0x24020007, 0x03E00008, 0x27BD0020, *table, 0, 0, 0]
+        ).getFunction(0x400000)
+        self.assertEqual(function.blockrefs[0x400010], table)
 
     def testACalleeThatRunsOnIntoTheNextFunctionIsNotTrustedToKeepARegister(self):
         # lui/addiu $t6, A; jal leaf; jr $t6, and `leaf` falls through into a function that sets $t6

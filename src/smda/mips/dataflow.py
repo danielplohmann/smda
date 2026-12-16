@@ -103,6 +103,8 @@ _FN_DADDU = 0x2D
 _FN_DSLL = 0x38
 _FN_DSLL32 = 0x3C
 _FN_DSRL32 = 0x3E
+_FN_SRL = 0x02
+_FN_AND = 0x24
 _ADD_T9_TO_GP = (ADDU_GP_GP_T9, DADDU_GP_GP_T9)
 _GP_SETUP_REACH = 12
 # and how far behind the entry a shrink-wrapped setup is still taken to see the entry in t9
@@ -967,6 +969,22 @@ class SliceEvaluator:
                 value = ("shl", ("r", rt), ((word >> 6) & 0x1F) + (32 if funct == _FN_DSLL32 else 0))
                 if wide and funct == _FN_SLL:
                     value = ("sx", value)
+            elif funct == _FN_SRL and not rs and not word >> 6 & 0x1F:
+                # clang -O0 extracts a bit field at bit 0 with a shift by nothing
+                value = ("sx", ("r", rt)) if wide else ("r", rt)
+            elif funct == _FN_AND:
+                # the mask in a register, loaded right in front (clang -O0)
+                loaded = self._d.wordAt(address - INSTRUCTION_SIZE) or 0
+                mask = rt_field(loaded)
+                if (
+                    loaded >> 16 in (0x2400 | mask, 0x3400 | mask)
+                    and mask in (rs, rt)
+                    and rs != rt
+                    and not loaded & 0x8000
+                    and tuple(self._state.code_refs_to.get(address, ())) == (address - INSTRUCTION_SIZE,)
+                    and not flowOf(self._d.wordAt(address - 2 * INSTRUCTION_SIZE) or 0)
+                ):
+                    value = ("and", ("r", rs if mask == rt else rt), loaded & 0xFFFF)
             elif funct == _FN_DSRL32 and not rs and not word >> 6 & 0x1F:
                 # behind `dsll32 r, r, 0`: an index zero-extended
                 value = ("and", ("shl", ("r", rt), -32), 0xFFFFFFFF)
