@@ -388,6 +388,7 @@ class SliceEvaluator:
                 # computed goto's table of labels is only constant if it was declared so
                 return None
             targets = []
+            entries = 0
             low = state.start_addr
             high = fc_manager.nextEntryAfter(address)
             if bound is _OPEN:
@@ -414,6 +415,9 @@ class SliceEvaluator:
                         and (self._returnsBelow(expr, index, low, high) or (target == high and not framed))
                     ):
                         high = fc_manager.nextEntryAfter(high)
+                    if target == high and self._returnsBelow(expr, index, address, high):
+                        # clang's label of a default that cannot be reached: the function's end
+                        continue
                     if target % INSTRUCTION_SIZE or target < low or (high is not None and target >= high):
                         break
                     if not fc_manager.isCodeAddress(target) or not self._d.wordAt(target):
@@ -433,11 +437,13 @@ class SliceEvaluator:
                             break
                         reached = target
                     targets.append(target)
+                    entries = index + 1
                 if len(targets) < _MIN_OPEN_ENTRIES:
                     return None
             elif not isinstance(bound, int) or not 0 < bound <= _MAX_ENTRIES:
                 return None
             else:
+                entries = bound
                 for index in range(bound):
                     target = self._evaluate(expr, index)
                     if target % INSTRUCTION_SIZE or not fc_manager.isCodeAddress(target):
@@ -447,7 +453,7 @@ class SliceEvaluator:
                         return None
                     targets.append(target)
             state.dispatched.add(read)
-            return targets, self._evaluate(table[1], 0), table[2] * len(targets)
+            return targets, self._evaluate(table[1], 0), table[2] * entries
         except _Known:
             return [], None, 0
         except _Unresolvable:

@@ -622,6 +622,28 @@ class MipsBufferTest(unittest.TestCase):
             sorted(function.blocks), [0x400000, 0x400014, 0x400028, 0x400034, 0x40003C, 0x400044, 0x400048]
         )
 
+    def testAnUnreachableDefaultAtTheEndOfTheFunctionIsNotTheEndOfTheTable(self):
+        # clang's table for a switch whose default cannot happen: {4 cases, the next function, a 5th case}
+        caller = [0x27BDFFE0, 0xAFBF001C, 0x0C10001A, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        jump = [0x27BDFFE0, 0x00041080, 0x3C010040, 0x24210074, 0x00220821, 0x8C210000, 0x00200008, 0]
+        cases = [0x10000008, 0x24020001, 0x10000006, 0x24020002, 0x10000004, 0x24020003, 0x10000002, 0x24020004]
+        tail = [0x24020005, 0x03E00008, 0x27BD0020, 0x27BDFFE0, 0x03E00008, 0x27BD0020]
+        table = [0x0040003C, 0x00400044, 0x0040004C, 0x00400054, 0x00400068, 0x0040005C]
+        function = self._report([*caller, *jump, *cases, *tail, *table]).getFunction(0x40001C)
+        self.assertEqual(
+            sorted(function.blocks), [0x40001C, 0x40003C, 0x400044, 0x40004C, 0x400054, 0x40005C, 0x400060]
+        )
+
+    def testATableWithoutBoundEndsAtAPointerToTheNextFunction(self):
+        # {4 cases}, then pointers that are not the table's: the next function, this function's entry
+        caller = [0x27BDFFE0, 0xAFBF001C, 0x0C10001A, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        jump = [0x27BDFFE0, 0x00041080, 0x3C010040, 0x24210074, 0x00220821, 0x8C210000, 0x00200008, 0]
+        cases = [0x10000008, 0x24020001, 0x10000006, 0x24020002, 0x10000004, 0x24020003, 0x10000002, 0x24020004]
+        tail = [0x24020005, 0x03E00008, 0x27BD0020, 0x27BDFFE0, 0x03E00008, 0x27BD0020]
+        table = [0x0040003C, 0x00400044, 0x0040004C, 0x00400054, 0x00400068, 0x0040001C]
+        function = self._report([*caller, *jump, *cases, *tail, *table]).getFunction(0x40001C)
+        self.assertEqual(function.blockrefs[0x40001C], [0x40003C, 0x400044, 0x40004C, 0x400054])
+
     def testAMaskSetInADelaySlotIsNotTheMaskOfTheNextInstruction(self):
         # li $v1, 7; beql $a1, $zero, out; li $v1, 3; and $v0, $a0, $v1: the table has 8 entries
         head = [0x27BDFFE0, 0x24030007, 0x50A00018, 0x24030003, 0x00831024, 0x00021080]
