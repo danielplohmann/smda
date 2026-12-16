@@ -168,6 +168,7 @@ class InteriorPrologueSuppressionTest(unittest.TestCase):
         for buffer, bitness in (
             (PAD + b"\x90" * 7 + realign[7:] + body + PAD, 32),
             (PAD + b"\x53\x56\x57" + realign + body + PAD, 32),
+            (PAD + b"\x53\xf3\x0f\x1e\xfb" + realign + body + PAD, 32),
             (PAD + realign + body + PAD, 64),
         ):
             self.assertEqual(seededStarts(buffer, bitness=bitness) & set(range(entry, entry + 16)), set())
