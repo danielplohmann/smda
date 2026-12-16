@@ -325,8 +325,10 @@ class MipsBackend(ArchBackend):
         candidate = d.fc_manager.candidates.get(address)
         return candidate is None or not (candidate.is_symbol or candidate.call_ref_sources)
 
-    @staticmethod
-    def _retryJumps(d, state):
+    def resumeAnalysis(self, disassembler, state):
+        # the blocks are decoded last-in first-out, so a dispatch can be reached before the
+        # path that sets its table up: ask again once there is nothing else left to decode
+        d = disassembler
         for jump in state.open_jumps[:]:
             address, register, decoded = jump
             if decoded == len(state.instructions):
@@ -339,6 +341,7 @@ class MipsBackend(ArchBackend):
                 for target in targets:
                     state.addBlockToQueue(target)
                     state.addCodeRef(address + _DELAY_SLOT, target, by_jump=True)
+        return state.hasUnprocessedBlocks()
 
     # --- the two halves of a branch -----------------------------------------
     def _startFlow(self, d, state, word, address, kind):
@@ -398,7 +401,6 @@ class MipsBackend(ArchBackend):
                     payload = ("table", targets)
                 elif payload is None:
                     state.open_jumps.append([address, register, len(state.instructions)])
-                    state.retryJumps = lambda state: self._retryJumps(d, state)
             if payload is not None and payload[0] == "api":
                 self._recordImport(d, address, payload[1], payload[2])
                 if len(state.instructions) <= 3:

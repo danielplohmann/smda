@@ -18,13 +18,12 @@ class FunctionAnalysisState(_CommonFunctionAnalysisState):
         # the function's gp, once its entry has set it up or the image has named one
         self.gp = None
         # [jr address, register, instructions decoded at the last try] of the jumps through
-        # a register that did not resolve, and the backend's way to try them again
+        # a register that did not resolve (see MipsBackend.resumeAnalysis)
         self.open_jumps = []
         # the calls that never return: the code behind one is decoded, and leads nowhere
         self.dead_calls = set()
         # where the function ends when run into: behind the argument area such a call leaves
         self.cut_at = None
-        self.retryJumps = None
         # (last address, gp or None) of the gp setup being decoded (see dataflow.trackConstants)
         self.gp_setup = None
         # (address, FLOW_* kind, payload) of the last branch, waiting for its delay slot
@@ -37,13 +36,6 @@ class FunctionAnalysisState(_CommonFunctionAnalysisState):
         self.open_tables = set()
         # register or sp slot -> the constant the function keeps there, or None (see dataflow)
         self.kept = {}
-
-    def hasUnprocessedBlocks(self):
-        # the blocks are decoded last-in first-out, so a dispatch can be reached before the
-        # path that sets its table up: ask again once there is nothing else left to decode
-        if not self._queued_blocks and self.open_jumps and self.retryJumps:
-            self.retryJumps(self)
-        return bool(self._queued_blocks)
 
     def addUnreferencedBlock(self, block_start):
         # decoded behind everything the entry reaches: a landing pad reloads the gp that the
