@@ -162,8 +162,8 @@ past roughly six lines it belongs in the PR the entry links.
   behind `push [ecx-4]` as body, which is right, but seeded nothing for the realignment in front of it, so in a
   stripped static image whose `_start` only pushes the address (uClibc) `main` was missed. The candidate now goes
   to `lea ecx, [esp+4]`, or to the CET pad in front of it, when a return or alignment fill precedes it; 32-bit
-  only. *Measured against the previous head on 221 stripped Malpedia ELF and Mach-O samples scored by their own
-  symbols:* `main` found in 7 samples, nothing else moves.
+  only. *Measured against `9aae986` on 221 stripped Malpedia ELF and Mach-O samples scored by their own symbols
+  (not bundled):* `main` found in 7 samples, nothing else moves.
 - **(core)** Eight defects found by fuzzing with checks on the report, not only on crashes. A block ran on
   across a gap when an unresolved indirect jump had the function's entry behind it, and a block start nothing
   refers to (a landing pad behind a call that does not return) was also kept as the tail of the block in front,
