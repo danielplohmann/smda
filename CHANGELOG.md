@@ -82,11 +82,13 @@ past roughly six lines it belongs in the PR the entry links.
   written most significant byte first in both byte orders. *Measured against the symbol tables of the unstripped
   twins of 213 stripped binaries (156 gcc 12 / clang 18 builds of zlib, lz4, Lua and a C++ program at -O0 to -O3
   and -Os, static and dynamic, 44 Debian packages for mips, mipsel and mips64el, 13 malware samples that ship
-  with symbols), 142,895 functions:* 20 starts missed, 52 reported that no symbol names. The misses are labels
+  with symbols), 142,895 functions:* 20 starts missed, 49 reported that no symbol names. The misses are labels
   inside glibc's hand-written `__clone` family, a data symbol typed as a function and two signal-return
   trampolines; the extras are unreferenced syscall error exits that glibc places outside any symbol and a few
-  dead two-instruction blocks. The 48 fixtures of the other backends produce the same blocks, references and
-  hashes as before.
+  dead two-instruction blocks. *On a second set built from application code (busybox, inetutils and lighttpd
+  with gcc 12 and clang 18 at -O0, -O2 and -O3; 303 binaries, 45,290 functions, not bundled):* no start missed,
+  86 reported that no symbol names, each the same unreachable return at the end of one gnulib function. The 48
+  fixtures of the other backends produce the same blocks, references and hashes as before.
 
 ### Changed
 

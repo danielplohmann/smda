@@ -33,6 +33,7 @@ from .definitions import (
     directTarget,
     flowOf,
     isGpSetupHead,
+    movesStackForCall,
     opensStackFrame,
     readRegisters,
     rs_field,
@@ -49,9 +50,12 @@ _TIMEOUT_POLL_INTERVAL = 4096
 _GP_OFFSET = 0x7FF0
 # how far back a forward branch is looked for that jumps over a function-like opening
 _BRANCH_OVER_WINDOW = 16
+_SCHEDULED_REACH = 3
 # how far the no-return walk goes: callees deep, instructions per function
 _NORETURN_DEPTH = 8
 _NORETURN_BUDGET = 8192
+# `move $gp, $s0` as or / addu / daddu
+_MOVE_GP_S0 = (0x0200E025, 0x0200E021, 0x0200E02D)
 _ADD_T9_TO_GP = (ADDU_GP_GP_T9, DADDU_GP_GP_T9)
 _GP_SUM_REACH = 12
 _MAX_PADDING = 8
@@ -293,6 +297,10 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
             candidate is not None and (candidate.is_symbol or candidate.call_ref_sources)
         )
 
+    def opensFrameAt(self, addr):
+        """Whether a function's frame opens at `addr`, not just the room for one call's arguments."""
+        return opensStackFrame(self._wordAt(addr) or 0) and not movesStackForCall(self._wordAt, addr)
+
     def leavesFunction(self, start, jump, target):
         """Whether the jump at `jump` to the later `target` is a tail call: the frame is taken
         down in the straight-line code before it or in its delay slot, a known entry lies
@@ -309,7 +317,21 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                 # a branch, or the delay slot of one: what lies before is another path
                 return False
             if closesStackFrame(word):
-                return True
+                return not self._givesCallAreaBack(start, min(cursor, jump))
+        return False
+
+    def _givesCallAreaBack(self, start, pop):
+        """Whether the `addiu $sp, $sp, n` at `pop` gives back the argument area of a call in
+        the straight-line code before it (clang, in a frame of variable size) and takes no
+        frame down: a function that has called reloads ra before it leaves."""
+        first = max(start, pop - _TEARDOWN_WINDOW * INSTRUCTION_SIZE)
+        for cursor in range(pop - INSTRUCTION_SIZE, first, -INSTRUCTION_SIZE):
+            word = self._wordAt(cursor)
+            if word is None or word >> 16 in (0x8FBF, 0xDFBF):
+                return False
+            flow = flowOf(self._wordAt(cursor - INSTRUCTION_SIZE) or 0)
+            if flow:
+                return flow in (FLOW_CALL, FLOW_CALL_REG)
         return False
 
     def isGpSetupAt(self, addr, absolute=False):
@@ -470,15 +492,20 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
 
     def _gotCallee(self, addr):
         """What a `jalr $t9` at `addr` calls when the `l[wd] $t9, <off>($gp)` that feeds it is
-        one of the three instructions in front: the import's GOT slot, or the entry's value."""
+        one of the three instructions in front: the import's GOT slot, or the entry's value. Or
+        the address a `lui`/`addiu` pair there puts into t9."""
         gp = self.module_gp
-        if gp is None or self._wordAt(addr) not in (0x0320F809, 0x0320F809 | 0x400):
+        if self._wordAt(addr) not in (0x0320F809, 0x0320F809 | 0x400):
             return None
         for back in (1, 2, 3):
             word = self._wordAt(addr - back * INSTRUCTION_SIZE)
             if word is None:
                 return None
-            if word >> 16 in (0x8F99, 0xDF99):
+            # clang keeps gp in s0 and hands it to the callee in the delay slot (`move $gp, $s0`)
+            through_s0 = word >> 16 in (0x8E19, 0xDE19) and self._wordAt(addr + INSTRUCTION_SIZE) in _MOVE_GP_S0
+            if word >> 16 in (0x8F99, 0xDF99) or through_s0:
+                if gp is None:
+                    return None
                 slot = (gp + signed16(word)) & self.getBitMask()
                 if self._resolve_api is not None and self._resolve_api(slot, slot)[1]:
                     return slot
@@ -486,6 +513,15 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                 offset = slot - self.disassembly.binary_info.base_addr
                 raw = self.disassembly.binary_info.binary[offset : offset + size] if offset >= 0 else b""
                 return int.from_bytes(raw, self.byteorder) if len(raw) == size else None
+            if word >> 16 == 0x2739:
+                # `lui $t9, hi; addiu $t9, $t9, lo`: a local function called through t9
+                for further in (1, 2, 3):
+                    upper = self._wordAt(addr - (back + further) * INSTRUCTION_SIZE)
+                    if upper is None or writtenRegister(upper) == REG_T9 and upper >> 16 != 0x3C19:
+                        return None
+                    if upper >> 16 == 0x3C19:
+                        return (((upper & 0xFFFF) << 16) + signed16(word)) & self.getBitMask()
+                return None
         return None
 
     def pltSlot(self, addr):
@@ -580,9 +616,9 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                 if found < 0:
                     break
                 index = first + found
-                if not opensStackFrame(words[index]):
-                    continue
                 addr = base + index * INSTRUCTION_SIZE
+                if not self.opensFrameAt(addr):
+                    continue
                 for back in (3, 2):
                     if index >= back and self.isGpSetupAt(addr - back * INSTRUCTION_SIZE):
                         addr -= back * INSTRUCTION_SIZE
@@ -592,9 +628,25 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                         # clang's gp setup starts in front of the frame: `lui $r, hi; addiu $r, $r,
                         # lo`, with `addu $gp, $r, $t9` to follow
                         addr -= 2 * INSTRUCTION_SIZE
+                    else:
+                        addr = self._scheduledStart(addr)
                 if self._followsFunctionEnd(addr) and self._passesCodeFilter(addr):
                     self.addPrologueCandidate(addr)
                     self.setInitialCandidate(addr)
+
+    def _scheduledStart(self, opening):
+        """Where the function that opens its frame at `opening` starts: the compiler may have
+        moved up to three plain instructions in front of the frame (gcc -O2 and up), right
+        behind the end of the function before."""
+        for back in range(1, _SCHEDULED_REACH + 1):
+            addr = opening - back * INSTRUCTION_SIZE
+            word = self._wordAt(addr)
+            if word is None or word in NOPS or flowOf(word) or opensStackFrame(word):
+                break
+            owner = self._wordAt(addr - 2 * INSTRUCTION_SIZE)
+            if owner is not None and flowOf(owner) in UNCONDITIONAL:
+                return addr if self._followsFunctionEnd(addr) else opening
+        return opening
 
     @staticmethod
     def _loadsOffsetPair(first, second):

@@ -39,6 +39,7 @@ from .definitions import (
     directTarget,
     flowOf,
     isLikely,
+    movesStackForCall,
     opensStackFrame,
     rd_field,
     rs_field,
@@ -167,6 +168,10 @@ def trackConstants(disassembler, state, word, address):
             return
         if opcode == _OP_ORI:
             value = base | (word & 0xFFFF)
+        elif rt == rs == REG_GP and base == state.gp and word & 0xFFFF and not (base ^ word) & 0xFFFF:
+            # the low half of gp's setup in a block of its own (gcc, behind an early exit), on a
+            # gp that is whole already
+            return
         elif wide and opcode == _OP_ADDIU:
             value = _signExtend32(base + signed16(word))
         else:
@@ -232,6 +237,10 @@ def _recordDataRef(disassembler, state, address, value):
 
 class _Unresolvable(Exception):
     pass
+
+
+class _Dead(_Unresolvable):
+    """The walk went back over a call that never returns."""
 
 
 def _substitute(expr, leaf, value):
@@ -575,7 +584,7 @@ class SliceEvaluator:
                 if address > reached:
                     # the next function's prologue
                     break
-                opened += 1
+                opened += not movesStackForCall(d.wordAt, address)
             elif is_slot:
                 if self._storesTo(word, leaf):
                     if written_at is not None or opened != 1 or signed16(word) != leaf[2]:
@@ -714,10 +723,12 @@ class SliceEvaluator:
             self._visited.add(key)
             sources = state.code_refs_to.get(cursor)
             predecessors = [source for source in sources if source in state.instruction_start_bytes] if sources else ()
-            if not predecessors:
-                if cursor != state.start_addr or ("r", REG_T9) not in leaves:
+            at_entry = cursor == state.start_addr and ("r", REG_T9) in leaves
+            if not predecessors or at_entry:
+                if not at_entry:
                     raise _Unresolvable
-                # an abicalls function is entered with its own address in t9
+                # an abicalls function is entered with its own address in t9, also where it
+                # calls itself or loops back to its first instruction
                 expr = _substitute(expr, ("r", REG_T9), ("c", cursor))
                 for guard, bound in guards:
                     indexed = _substitute(expr, guard, _INDEX)
@@ -733,6 +744,8 @@ class SliceEvaluator:
                 for predecessor in predecessors:
                     try:
                         result = self._walk(*self._step(predecessor, cursor, expr, guards, conditions), window=window)
+                    except _Dead:
+                        continue
                     except _Unresolvable:
                         # a switch reads one table whichever way it is reached, so the ways
                         # that can be followed speak for the ones that cannot
@@ -763,6 +776,9 @@ class SliceEvaluator:
             owner_flow == FLOW_CALL and directTarget(owner, before) == address + INSTRUCTION_SIZE
         ):
             # `address` is a call's delay slot: the callee ran after it
+            if before in state.dead_calls:
+                # and did not come back: the code behind it is on no way to here
+                raise _Dead
             for leaf in _leaves(expr, set()):
                 if leaf[0] == "r" and leaf[1] not in CALLEE_SAVED:
                     raise _Unresolvable

@@ -24,6 +24,7 @@ from .definitions import (
     REG_GP,
     REG_RA,
     REG_T9,
+    closesStackFrame,
     decodeFpCompare,
     decodeIndexedFp,
     directTarget,
@@ -176,6 +177,9 @@ class MipsBackend(ArchBackend):
         if cls._isKnownFunctionStart(d, addr) or d.fc_manager.isUnwindStart(addr):
             return addr
         cursor = addr
+        if closesStackFrame(d.wordAt(cursor) or 0):
+            # the call's argument area given back (dead, if the call never returns)
+            cursor += INSTRUCTION_SIZE
         while d.wordAt(cursor) in NOPS:
             cursor += INSTRUCTION_SIZE
         word = d.wordAt(cursor)
@@ -192,8 +196,8 @@ class MipsBackend(ArchBackend):
         # a frame opens after a call only where the next function starts
         following = d.wordAt(cursor + INSTRUCTION_SIZE)
         if (
-            opensStackFrame(word)
-            or (not flowOf(word) and following is not None and opensStackFrame(following))
+            d.fc_manager.opensFrameAt(cursor)
+            or (not flowOf(word) and following is not None and d.fc_manager.opensFrameAt(cursor + INSTRUCTION_SIZE))
             or d.fc_manager.isGpSetupAt(cursor)
             or (not flowOf(word) and d.fc_manager.isGpSetupAt(cursor + INSTRUCTION_SIZE))
         ):
@@ -399,6 +403,8 @@ class MipsBackend(ArchBackend):
                 self._recordImport(d, address, payload[1], payload[2])
                 if len(state.instructions) <= 3:
                     state.setThunkCall(True)
+        if kind in (FLOW_CALL, FLOW_CALL_REG) and (payload is True or payload == _NEVER_RETURNS):
+            state.dead_calls.add(address)
         state.flow = (address, kind, payload)
 
     def _finishFlow(self, d, state, flow, address):
@@ -446,8 +452,11 @@ class MipsBackend(ArchBackend):
         else:
             # a call: what the callee may have changed is unknown from here on
             state.consts = {register: value for register, value in state.consts.items() if register in CALLEE_SAVED}
-            if payload is True:
-                # an import known not to return
+            if payload is True and closesStackFrame(d.wordAt(address + INSTRUCTION_SIZE) or 0):
+                # an import known not to return: the argument area given back behind the call
+                # is dead, and this function's all the same
+                state.cut_at = address + 2 * INSTRUCTION_SIZE
+            elif payload is True:
                 self._endFunction(state)
 
     def _finishJump(self, d, state, address, target):
@@ -511,9 +520,16 @@ class MipsBackend(ArchBackend):
                     and self._allocatesOnStack(d, state, opening)
                     else self._callFallthroughFunctionStart(d, address, state.start_addr, never_returns)
                 )
-                if boundary is not None:
+                if boundary is not None and boundary != address and closesStackFrame(word):
+                    # the next function starts behind the argument area given back, which is
+                    # still this function's
+                    state.cut_at = address + INSTRUCTION_SIZE
+                elif boundary is not None:
                     # the callee does not return: the next function starts here
                     return self._cutBefore(state, previous_instruction, address)
+        if address == state.cut_at and previous_instruction is not None:
+            # run into from the dead instruction in front; a branch to here still counts
+            return self._cutBefore(state, previous_instruction, address)
         if not in_delay_slot and previous_instruction is not None:
             candidate = d.fc_manager.candidates.get(address)
             if candidate is not None and candidate.is_symbol:

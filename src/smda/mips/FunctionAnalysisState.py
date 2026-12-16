@@ -20,6 +20,10 @@ class FunctionAnalysisState(_CommonFunctionAnalysisState):
         # [jr address, register, instructions decoded at the last try] of the jumps through
         # a register that did not resolve, and the backend's way to try them again
         self.open_jumps = []
+        # the calls that never return: the code behind one is decoded, and leads nowhere
+        self.dead_calls = set()
+        # where the function ends when run into: behind the argument area such a call leaves
+        self.cut_at = None
         self.retryJumps = None
         # (last address, gp or None) of the gp setup being decoded (see dataflow.trackConstants)
         self.gp_setup = None

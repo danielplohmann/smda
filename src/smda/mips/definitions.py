@@ -8,6 +8,8 @@ MIPS16 and microMIPS use other encodings and are not decoded.
 from smda.common.instruction_set_probe import MIN_RETURN_SITES, hasDenseReturnRun
 
 INSTRUCTION_SIZE = 4
+# how far behind an `addiu $sp` the call it makes room for stands
+_CALL_AREA_REACH = 12
 
 REG_ZERO = 0
 REG_T9 = 25
@@ -196,6 +198,28 @@ def opensStackFrame(word):
 def closesStackFrame(word):
     """`addiu $sp, $sp, n` / `daddiu $sp, $sp, n`."""
     return word & 0xFFFF8000 in (0x27BD0000, 0x67BD0000) and word & 0x7FFF != 0
+
+
+def movesStackForCall(wordAt, address):
+    """Whether the `addiu $sp, $sp, -n` at `address` only makes room for the arguments of the
+    call that follows: clang, in a function whose frame has no fixed size. A function that
+    opens a frame saves ra before it calls anything (gcc and clang do so even where the
+    function never returns)."""
+    for step in range(1, _CALL_AREA_REACH):
+        word = wordAt(address + step * INSTRUCTION_SIZE)
+        if word is None:
+            return False
+        flow = flowOf(word)
+        if flow in (FLOW_CALL, FLOW_CALL_REG):
+            return not _savesRa(wordAt(address + (step + 1) * INSTRUCTION_SIZE) or 0)
+        if flow or opensStackFrame(word) or _savesRa(word):
+            return False
+    return False
+
+
+def _savesRa(word):
+    """`sw`/`sd $ra, <offset>($sp)`."""
+    return word & 0xFFFF0000 in (0xAFBF0000, 0xFFBF0000)
 
 
 def isGpSetupHead(word):

@@ -23,8 +23,10 @@ from smda.mips.definitions import (
     flowOf,
     jumpTarget,
     looksLikeMips,
+    movesStackForCall,
 )
 from smda.mips.FunctionCandidateManager import FunctionCandidateManager
+from smda.mips.MipsBackend import MipsBackend
 from smda.mips.MipsInstructionEscaper import MipselInstructionEscaper, MipsInstructionEscaper
 from smda.SmdaConfig import SmdaConfig
 from smda.utility.ElfFileLoader import _resolve_elf_machine
@@ -303,6 +305,145 @@ class MipsBufferTest(unittest.TestCase):
         self.assertEqual(
             sorted(function.blocks), [0x400000, 0x400024, 0x40002C, 0x400034, 0x40003C, 0x400044, 0x400048]
         )
+
+    def testAFunctionThatCallsItselfIsStillEnteredWithItsAddressInT9(self):
+        # lui/addiu $v0, table - f; addu $s1, $v0, $t9; a switch on a table at $s1; elsewhere `bal f`
+        head = [0x3C020000, 0x24420070, 0x27BDFFE0, 0xAFBF001C, 0xAFB10018, 0x10A00009, 0x00598821]
+        jump = [0x2C810003, 0x1020000F, 0, 0x00040880, 0x00310821, 0x8C210000, 0x00200008, 0]
+        again = [0x0411FFF0, 0x24050001, 0x10000006, 0]
+        tail = [0x8FBF001C, 0x8FB10018, 0x03E00008, 0x27BD0020, 0x0040004C, 0x00400054, 0x0040005C]
+        cases = [0x10000004, 0x24020000, 0x10000002, 0x24020001, 0x24020002]
+        function = self._report([*head, *jump, *again, *cases, *tail]).getFunction(0x400000)
+        self.assertEqual(
+            sorted(function.blocks),
+            [0x400000, 0x40001C, 0x400028, 0x40003C, 0x40004C, 0x400054, 0x40005C, 0x400060],
+        )
+
+    def testGivingBackACallsArgumentAreaIsNotAnEpilogue(self):
+        # clang moves sp around a call in a function with a variable-size frame:
+        # addiu $sp, $sp, -16; jal g; nop; addiu $sp, $sp, 16; b on
+        head = [0x27BDFFE0, 0xAFBF001C, 0x10800007, 0]
+        call = [0x27BDFFF0, 0x0C100010, 0, 0x27BD0010, 0x10000003, 0, 0x03E00008, 0x27BD0020]
+        leave = [0x8FBF001C, 0x03E00008, 0x27BD0020, 0, 0x03E00008, 0]
+        report = self._report([*head, *call, *leave])
+        self.assertEqual(sorted(function.offset for function in report.getFunctions()), [0x400000, 0x400040])
+        self.assertIn(0x400030, report.getFunction(0x400000).blocks)
+
+    @staticmethod
+    def _sizes(report):
+        return [(function.offset, function.num_instructions) for function in report.getFunctions()]
+
+    def testAFunctionStartsAtWhatIsScheduledInFrontOfItsFrame(self):
+        # jr $ra; nop; then lui $v0; lw $v1, 0x100($v0); addiu $sp, $sp, -32; sw $ra; ...
+        words = [0x03E00008, 0, 0x3C020040, 0x8C430100, 0x27BDFFE0, 0xAFBF001C, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        self.assertEqual(self._sizes(self._report(words)), [(0x400000, 2), (0x400008, 7)])
+
+    def testACalleeReachedThroughLuiAddiuT9CanBeTheOneThatNeverReturns(self):
+        # die: b die. mid calls it with `lui $t9; addiu $t9; jalr $t9` and has a return behind
+        # that; f ends in `jal mid`; g follows with two instructions in front of its frame
+        die = [0x1000FFFF, 0]
+        mid = [0x27BDFFE0, 0xAFBF001C, 0x3C190040, 0x27390000, 0x0320F809, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        f = [0x27BDFFE0, 0xAFBF001C, 0x0C100002, 0]
+        g = [0x3C020040, 0x3C030040, 0x27BDFFE0, 0xAFBF001C, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        self.assertEqual(
+            self._sizes(self._report([*die, *mid, *f, *g])),
+            [(0x400000, 2), (0x400008, 9), (0x40002C, 4), (0x40003C, 7)],
+        )
+
+    def testACalleeReachedThroughTheGotOffS0CanBeTheOneThatNeverReturns(self):
+        # clang keeps gp in s0: mid ends in `lw $t9, got($s0); jalr $t9; move $gp, $s0` to die;
+        # f ends in `jal mid` and a leaf with no early return follows
+        die = [0x1000FFFF, 0]
+        main = [0x27BDFFE0, 0x3C1C0040, 0x279C0100, 0xAFBF001C, 0x0C100014, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        mid = [0x27BDFFE0, 0xAFBF001C, 0xAFB00018, 0x03808025, 0x8E19FFC4, 0x0320F809, 0x0200E025, 0x03E00008, 0]
+        f = [0x27BDFFE0, 0xAFBF001C, 0x0C10000B, 0]
+        leaf = [0x24A30001, *[0x24630001] * 18, 0x10800002, 0, 0x8C820000, 0x03E00008, 0]
+        report = self._report([*die, *main, *mid, *f, *leaf, 0, 0x00400000, 0, 0])
+        self.assertEqual(self._sizes(report)[-2:], [(0x400050, 4), (0x400060, 24)])
+        # without `move $gp, $s0` in the delay slot s0 is any register
+        mid[6] = 0
+        report = self._report([*die, *main, *mid, *f, *leaf, 0, 0x00400000, 0, 0])
+        self.assertEqual(self._sizes(report)[-1], (0x400050, 28))
+
+    def testTheNextFunctionStartsBehindTheArgumentAreaGivenBack(self):
+        # f: ...; addiu $sp, $sp, -16; jal die; nop; addiu $sp, $sp, 16; then g opens its frame
+        die = [0x1000FFFF, 0]
+        f = [0x27BDFFE0, 0xAFBF001C, 0x27BDFFF0, 0x0C100000, 0, 0x27BD0010]
+        g = [0x27BDFFE0, 0xAFBF001C, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        self.assertEqual(self._sizes(self._report([*die, *f, *g])), [(0x400000, 2), (0x400008, 6), (0x400020, 5)])
+
+    def testLoadsBetweenACallAndItsArgumentAreaGivenBackAreNoTailCall(self):
+        # addiu $sp, $sp, -16; jal h; nop; lw; lw; addiu $sp, $sp, 16; b on: the jump stays inside
+        h = [0x03E00008, 0]
+        head = [0x27BDFFE0, 0xAFBF001C, 0xAFBE0018, 0x03A0F025]
+        call = [0x27BDFFF0, 0x0C100000, 0, 0x8FC20010, 0x8FC30014, 0x27BD0010, 0x10000003, 0, 0, 0]
+        leave = [0x03C0E825, 0x8FBE0018, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        self.assertEqual(self._sizes(self._report([*h, *head, *call, *leave])), [(0x400000, 2), (0x400008, 17)])
+        # with ra reloaded in between it is the frame that goes: a tail call
+        call[3] = 0x8FBF001C
+        self.assertEqual(self._sizes(self._report([*h, *head, *call, *leave]))[1], (0x400008, 12))
+
+    def testAnArgumentAreaOpenedInADelaySlotOrFarFromItsEndSplitsNothing(self):
+        # jal h; addiu $sp, $sp, -16 (delay slot); addiu $sp, $sp, 16; sw; addiu $sp, $sp, -16;
+        # jal h; nop; five loads; addiu $sp, $sp, 16
+        h = [0x03E00008, 0]
+        head = [0x27BDFFE0, 0xAFBF001C, 0xAFBE0018, 0x03A0F025]
+        calls = [0x0C100000, 0x27BDFFF0, 0x27BD0010, 0xAFC20010, 0x27BDFFF0, 0x0C100000, 0]
+        loads = [0x8FC20010, 0x8FC30010, 0x8FC40010, 0x8FC50010, 0x8FC60010, 0x27BD0010]
+        leave = [0x03C0E825, 0x8FBE0018, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        report = self._report([*h, *head, *calls, *loads, *leave])
+        self.assertEqual(self._sizes(report), [(0x400000, 2), (0x400008, 22)])
+
+    def testASmallFunctionBehindACallThatNeverReturnsOpensAFrame(self):
+        # f ends in `jal die`; g: addiu $sp, $sp, -32; sw $ra; jalr $t9; nop; lw $ra; jr $ra; addiu $sp
+        die = [0x1000FFFF, 0]
+        f = [0x27BDFFE0, 0xAFBF001C, 0x0C100000, 0]
+        g = [0x27BDFFE0, 0xAFBF001C, 0x0320F809, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        self.assertEqual(self._sizes(self._report([*die, *f, *g])), [(0x400000, 2), (0x400008, 4), (0x400018, 7)])
+
+    def testWhatMakesRoomForACallSavesNoRa(self):
+        def at(words):
+            return lambda address: words[address // 4] if address // 4 < len(words) else None
+
+        # addiu $sp, $sp, -16; sw $a1, 16($sp); jal; nop
+        self.assertTrue(movesStackForCall(at([0x27BDFFF0, 0xAFA50010, 0x0C100000, 0]), 0))
+        # a frame: ra saved in front of the call, or in its delay slot
+        self.assertFalse(movesStackForCall(at([0x27BDFFE0, 0xAFBF001C, 0x0C100000, 0]), 0))
+        self.assertFalse(movesStackForCall(at([0x27BDFFE0, 0x0C100000, 0xAFBF001C]), 0))
+        # a leaf's frame: it returns before it calls
+        self.assertFalse(movesStackForCall(at([0x27BDFFE0, 0xAFA40000, 0x03E00008, 0x27BD0020]), 0))
+
+    def testTheLowHalfOfGpInABlockOfItsOwnIsAddedOnce(self):
+        # main sets gp whole. f: beqz $a0, cold; lui $gp (delay slot); jr $ra. cold: addiu $sp;
+        # addiu $gp, $gp, lo; sw $ra; lw $t9, got($gp); jalr $t9 to die; g follows
+        die = [0x1000FFFF, 0]
+        main = [0x27BDFFE0, 0x3C1C0040, 0x279C0100, 0xAFBF001C, 0x0C10000B, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        f = [0x10800003, 0x3C1C0040, 0x03E00008, 0, 0x27BDFFE0, 0x279C0100, 0xAFBF001C, 0x8F99FF80, 0x0320F809, 0]
+        g = [0x2484FFFF, 0x1480FFFE, 0, 0x08100000, 0]
+        report = self._report([*die, *main, *f, *g, *[0] * 6, 0x00400000, 0, 0, 0])
+        self.assertEqual(self._sizes(report), [(0x400000, 2), (0x400008, 9), (0x40002C, 10), (0x400054, 5)])
+
+    def testTheArgumentAreaGivenBackBehindAnImportThatNeverReturnsStaysInTheFunction(self):
+        # bnez $a0, call; b out. call: addiu $sp, $sp, -16; lw $t9, got($gp); jalr $t9 (exit);
+        # nop; addiu $sp, $sp, 16. out: the epilogue, which the jump still reaches
+        head = [0x27BDFFE0, 0x3C1C0040, 0x279C0100, 0xAFBF001C, 0x14800003, 0, 0x10000006, 0]
+        call = [0x27BDFFF0, 0x8F99FF50, 0x0320F809, 0, 0x27BD0010]
+        words = [0x03E00008, 0, *head, *call, 0x8FBF001C, 0x03E00008, 0x27BD0020, 0, 0, 0x00400000, 0]
+
+        def exits(_backend, _disassembler, slot):
+            return ("libc.so.6", "exit") if slot == 0x400050 else None
+
+        with patch.object(MipsBackend, "_importAt", exits):
+            self.assertEqual(self._sizes(self._report(words)), [(0x400000, 2), (0x400008, 16)])
+
+    def testTheCodeBehindACallThatNeverReturnsIsNoWayToACall(self):
+        # beqz $a0, cold; lui $s1 (delay slot); addiu $s1, $s1, lo; b call. cold: jal die; nop.
+        # call: move $t9, $s1; jalr $t9: s1 is whole on the one way that gets there
+        die, h = [0x1000FFFF, 0], [0x03E00008, 0]
+        head = [0x27BDFFE0, 0xAFBF001C, 0xAFB10018, 0x10800004, 0x3C110040, 0x26310008, 0x10000003, 0]
+        call = [0x0C100000, 0, 0x0220C825, 0x0320F809, 0, 0x8FB10018, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        report = self._report([*die, *h, *head, *call])
+        self.assertEqual(report.getFunction(0x400010).outrefs[0x40003C], [0x400008])
 
     def testALikelyBranchThatFallsThroughHasNotRunItsDelaySlot(self):
         # lui $v0; addiu $v0, L; beql $a0, $zero, out; li $v0, 0; jr $v0
