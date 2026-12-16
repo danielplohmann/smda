@@ -2,6 +2,7 @@ import bisect
 import logging
 import re
 import struct
+from itertools import pairwise
 
 from smda.intel.definitions import (
     CALL_INS,
@@ -61,6 +62,7 @@ _SCALED_INDEX_RE = re.compile(r"\[(?:[a-z][a-z0-9]{1,3} \+ )?(?P<index>[a-z][a-z
 _IMMEDIATE_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)$")
 _NEGATIVE_IMMEDIATE_RE = re.compile(r"^-(0x[0-9a-f]+|[0-9]+)$")
 _REBASED_INDEX_RE = re.compile(r"^\[([a-z][a-z0-9]{1,4}) \+ (0x[0-9a-f]+|[0-9]+)\]$")
+_REBASING_LEA_RE = re.compile(r"^\[([a-z][a-z0-9]{1,4}) - (0x[0-9a-f]+|[0-9]+)\]$")
 # The byte table of a two-level switch, which maps the switch value to the case number that
 # indexes the jump table. MSVC emits it for a switch with many values and few cases, and places
 # it after the jump table: absolute on x86, an RVA off a register holding the image base on x64.
@@ -189,6 +191,7 @@ class JumpTableAnalyzer:
     _bound_is_untied = False
     #: whether a compare on the dispatch's index bounds it directly (not through a cmov)
     _bound_is_tied = False
+    _count_is_checked = False
     #: the table starts the image's dispatches name, set per analysis in __init__
     table_offsets = frozenset()
 
@@ -772,7 +775,7 @@ class JumpTableAnalyzer:
             return not (mnemonic == "add" and position and ordered[position - 1][2] == "call")
         return mnemonic in _STACK_MOVING
 
-    def _caseNumberBound(self, backtracked, index_keys, bound):
+    def _caseNumberBound(self, backtracked, index_keys, bound, extended=True):
         """The jump table's size when its index comes out of a byte table, else bound unchanged.
 
         A two-level switch bounds the value it reads the byte table with, so the compare the
@@ -780,8 +783,14 @@ class JumpTableAnalyzer:
         switch reads 91 bytes holding case numbers up to 30, and 91 entries read from its jump
         table run on into the next function's table. The bytes themselves say how many cases
         there are.
+
+        None when the index is a case number and `bound` cannot be what bounds it.
+
+        `extended` allows the readings whose count getJumpTargets checks against the table: the
+        index followed through a register load, an absolute byte table in 64-bit code, a bias.
         """
-        if not bound or bound > 0x400 or not index_keys:
+        self._count_is_checked = False
+        if not bound or not index_keys:
             return bound
         index_registers = {key for key in index_keys if canonicalRegister(key)}
         for position, instruction in enumerate(backtracked[::-1][:_INDEX_TABLE_WINDOW]):
@@ -789,7 +798,32 @@ class JumpTableAnalyzer:
             operands = instruction[3]
             match = _CASE_NUMBER_READ_RE.match(operands) if mnemonic == "movzx" else None
             if match is not None and canonicalRegister(match.group("destination")) in index_registers:
-                preceding = backtracked[: len(backtracked) - 1 - position]
+                destination = canonicalRegister(match.group("destination"))
+                behind = backtracked[len(backtracked) - position :]
+                if any(
+                    later[2] == "cmp"
+                    and canonicalRegister(later[3].split(", ")[0]) == destination
+                    and _IMMEDIATE_RE.match(later[3].split(", ")[-1])
+                    and following[2] in ("ja", "jae", "jb", "jbe")
+                    for later, following in pairwise(behind)
+                ):
+                    # range-checked after it was read, the byte is the switch value itself
+                    return bound
+                window = backtracked[: len(backtracked) - position]
+                preceding = window[:-1]
+                # a jmp to the instruction behind it stays on the way here
+                path = next(
+                    (
+                        at
+                        for at in range(len(preceding) - 1, -1, -1)
+                        if preceding[at][2] == "ret"
+                        or (preceding[at][2] == "jmp" and preceding[at][3] != hex(window[at + 1][0]))
+                    ),
+                    -1,
+                )
+                astray = bound > 0x400 or (
+                    path >= 0 and not any(previous[2] in ("cmp", "and") for previous in preceding[path + 1 :])
+                )
                 source = operands.split(", ", 1)[-1]
                 if any(
                     previous[2] == "cmp" and stripFlatSegmentOverride(previous[3]).startswith(source + ", ")
@@ -800,12 +834,32 @@ class JumpTableAnalyzer:
                     return bound
                 address = self._caseNumberTableAddress(match, preceding)
                 if address is None:
-                    return bound
+                    return None if astray and self._count_is_checked else bound
+                bias = self._caseNumberBias(match.group("first"), preceding) if extended else 0
+                address += bias
+                self._count_is_checked = bool(
+                    bias
+                    or self._count_is_checked
+                    or (match.group("displacement") and self.disassembly.binary_info.bitness != 32)
+                )
+                if not (self._count_is_checked and extended):
+                    if self._count_is_checked or bound > 0x400:
+                        return bound
+                elif astray:
+                    # no compare bounds a byte to that, or none lies on the way here: the walk
+                    # took one from another path
+                    return None
                 case_numbers = self.disassembly.getBytes(address, bound)
                 if case_numbers is None or len(case_numbers) != bound:
                     return bound
-                return max(case_numbers) + 1
-            if any(self._writesRegister(mnemonic, operands, register) is not False for register in index_registers):
+                count = max(case_numbers) + 1
+                return bound if self._count_is_checked and count > bound else count
+            scaled = _SCALED_INDEX_RE.search(operands) if mnemonic == "mov" else None
+            if extended and scaled and canonicalRegister(operands.split(", ")[0]) in index_registers:
+                # `mov eax, [eax*4 + table]; jmp eax`: the case number is the scaled register
+                index_registers = {canonicalRegister(scaled.group("index"))}
+                self._count_is_checked = True
+            elif any(self._writesRegister(mnemonic, operands, register) is not False for register in index_registers):
                 return bound
         return bound
 
@@ -814,9 +868,7 @@ class JumpTableAnalyzer:
         if displacement is not None:
             # an absolute byte table indexed by one register; a base register here holds the
             # image base (MSVC x64), which _recordIndexTable resolves on its own
-            if second is not None or self.disassembly.binary_info.bitness != 32:
-                return None
-            return int(displacement, 16)
+            return None if second is not None else int(displacement, 16)
         if second is None:
             return None
         for base in (first, second):
@@ -824,6 +876,45 @@ class JumpTableAnalyzer:
             if address is not None:
                 return address
         return None
+
+    def _caseNumberBias(self, index, preceding):
+        """What the bound compare took off the switch value when the byte table is read with the
+        value itself, so that the table address has it folded in.
+
+        gcc: `lea ebx, [eax - 0x20]; cmp bl, 0x5a; ja; movzx eax, byte ptr [eax + table - 0x20]`.
+        glibc's printf: `sub edx, 0x20; cmp dl, 0x5a; ja`, then the character is loaded again
+        into another register and that one reads the table.
+        """
+        index = canonicalRegister(index)
+        position = next((at for at in range(len(preceding) - 1, 0, -1) if preceding[at][2] == "cmp"), None)
+        if position is None:
+            return 0
+        compared = canonicalRegister(preceding[position][3].split(", ")[0])
+        mnemonic, operands = preceding[position - 1][2:4]
+        destination, _, source = operands.partition(", ")
+        if canonicalRegister(destination) != compared:
+            return 0
+        if mnemonic == "lea":
+            folded = _REBASING_LEA_RE.match(source)
+            if not folded or canonicalRegister(folded.group(1)) != index or compared == index:
+                return 0
+            rewritten = any(
+                self._writesRegister(later[2].split(" ")[-1], later[3], index) is not False
+                for later in preceding[position + 1 :]
+            )
+            return 0 if rewritten else int(folded.group(2), 0)
+        if mnemonic != "sub" or not _IMMEDIATE_RE.match(source) or compared == index:
+            return 0
+
+        def loaded(register, instructions):
+            for instruction in reversed(instructions):
+                target, _, memory = instruction[3].partition(", ")
+                if canonicalRegister(target) == register:
+                    return memory.partition("[")[2] if instruction[2] in ("mov", "movzx", "movsx") else None
+            return None
+
+        reloaded = loaded(index, preceding[position + 1 :])
+        return int(source, 0) if reloaded and reloaded == loaded(compared, preceding[: position - 1]) else 0
 
     def _recordIndexTable(self, jump_instruction, state, backtracked):
         """Book the byte table a two-level switch reads its case number from as data.
@@ -1263,6 +1354,17 @@ class JumpTableAnalyzer:
                 jumptable_addresses.append(table_entry)
         return jumptable_addresses
 
+    def _tableRunsOn(self, pending, count):
+        """Whether one more target stands behind the `count` entries read: then the bytes the
+        count came from were not case numbers (a data array switched on directly) or not all of
+        them, and the table is read again without the extended readings."""
+        entries = sorted((address, size) for _, address, size, is_table in pending.refs if is_table)
+        if len(entries) != count:
+            return False
+        address, size = entries[-1]
+        entry = self.disassembly.getBytes(address + size, size)
+        return entry is not None and len(entry) == size and self._isCodePointer(int.from_bytes(entry, "little"))
+
     def _nextCandidateAfter(self, address):
         """The nearest called function candidate behind `address`, or None. Only a call
         vouches for an entry here: pointers into code also name the case bodies themselves."""
@@ -1349,7 +1451,7 @@ class JumpTableAnalyzer:
                 pending.commit(state)
         return table_offsets
 
-    def _textJumpTargets(self, jump_instruction, state):
+    def _textJumpTargets(self, jump_instruction, state, extended=True):
         (
             jump_instruction_address,
             jump_instruction_size,
@@ -1371,15 +1473,31 @@ class JumpTableAnalyzer:
         # memory only; it is not part of the dispatch the sequence below is matched against
         while len(backtracked) > 1 and _isPlainStore(backtracked[-1]):
             backtracked.pop()
+        # `test rax, rax; je skip; jmp rax`: a slot checked for null holds a function pointer, not
+        # what a compare bounds; the operand evaluator may still find a table of labels here
+        if (
+            len(backtracked) > 1
+            and backtracked[-1][2] == "je"
+            and backtracked[-2][2] == "test"
+            and backtracked[-2][3] == f"{jump_instruction_op_str}, {jump_instruction_op_str}"
+        ):
+            return []
         backtracked_sequence = "-".join([ins[2] for ins in backtracked[::-1]][:3])
         pending = _DeferredDataRefs()
         index_keys = self._dispatchIndexKeys(stripFlatSegmentOverride(jump_instruction_op_str))
         jumptable_size = self._findJumpTableSize(backtracked, index_keys)
-        case_count = self._caseNumberBound(backtracked, index_keys, jumptable_size)
-        if case_count != jumptable_size:
+        case_count = self._caseNumberBound(backtracked, index_keys, jumptable_size, extended)
+        counted = extended and self._count_is_checked and case_count not in (None, jumptable_size)
+        if case_count is None:
+            # a byte selects 256 entries at most, and without a count the table is over at its
+            # first entry that is not code
+            jumptable_size, self._bound_is_mask = min(jumptable_size, 0x100), True
+            self._bound_is_untied = False
+        elif case_count != jumptable_size:
             jumptable_size = case_count
             self._bound_is_mask = False
-            self._bound_is_untied = False
+            # a checked count keeps the guards the bound it replaces had
+            self._bound_is_untied = counted and self._bound_is_untied
         # if False and jump_instruction_address:
         #     print("0x%x %s %s -> %s" % (jump_instruction_address, jump_instruction_mnemonic, jump_instruction_op_str, backtracked_sequence))
         slot_read = _BASE_PLUS_DISPLACEMENT_RE.search(jump_instruction_op_str)
@@ -1399,6 +1517,8 @@ class JumpTableAnalyzer:
                 state,
             )
         if pic_offsets:
+            if counted and self._tableRunsOn(pending, case_count):
+                return self._textJumpTargets(jump_instruction, state, extended=False)
             pending.commit(state)
             return pic_offsets
         # a PIC guess that read no table leaves neither its refs nor its bound reading behind
@@ -1474,6 +1594,8 @@ class JumpTableAnalyzer:
                 jump_instruction_address, jump_instruction_op_str, pending, backtracked, jumptable_size
             )
         if table_offsets:
+            if counted and self._tableRunsOn(pending, case_count):
+                return self._textJumpTargets(jump_instruction, state, extended=False)
             table_offsets = self._withoutUnreachableDefault(table_offsets, jump_instruction_address)
             pending.commit(state)
             self._recordIndexTable(jump_instruction, state, backtracked)

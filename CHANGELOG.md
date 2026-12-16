@@ -104,6 +104,46 @@ past roughly six lines it belongs in the PR the entry links.
 
 ### Compatibility
 
+## [v5.2.1] - 2026-12-16
+
+### Fixed
+- **(intel)** Size a jump table by its byte table also when the dispatch goes through a register
+  (`mov eax, [eax*4 + table]; jmp eax`). glibc's printf bounds the character (91 values) and reads one of 30
+  case numbers per character; 91 entries deep, the read ran over zero words into `_IO_helper_jumps` and made
+  blocks of printf out of the functions that table names. Three readings are new: the case-number read is
+  followed through the register load, an absolute byte table is read in 64-bit code, and a bias the compare
+  took off the value (`lea ebx, [eax - 0x20]; cmp bl, 0x5a`, or `sub` on a register the value is then reloaded
+  past) is added back to the table address. A count read one of these ways is checked against the table: when
+  one more code pointer stands right behind the counted entries (gcc and clang `switch (array[i])` with an
+  unreachable default read the array itself), or the count is above the bound, the dispatch is read as before.
+  With them, a bound above 0x400, or one with a `jmp` or `ret` and no compare between it and the read, was not
+  this dispatch's: the table is over at the first entry that is not code, 256 entries or the bound at most. A byte that is
+  range-checked after it was read (`cmp eax, 2; ja`) is the switch value, not a case number. A slot that is null-checked before the jump
+  (`test rax, rax; je`) is a function pointer: the pattern reading stops there and leaves the dispatch to the
+  operand evaluator, which refuses tables of called functions. A computed-goto table with empty slots behind
+  such a check is no longer followed, and one whose bytes are filled in at run time ends at the first empty slot
+  behind the cases its static bytes name. *Measured against the previous head on 221
+  stripped Malpedia ELF and Mach-O samples scored by their own symbols:* 88 missed functions found, none lost,
+  no new extra; the 50 bundled fixtures are unchanged; callgrind gate -0.5% instructions.
+- **(intel)** A register added to itself in front of a bounded `jmp reg` no longer hangs the def-use evaluator.
+  Each `add eax, eax` (or `lea eax, [eax + eax*2]`, or two registers added to each other in turn) doubled the
+  expression on the way back: 22 of them took 19 s, 30 did not finish. Expressions are capped at 64 nodes; the
+  largest on a resolved dispatch was 24. *Measured on `7704fe2`:* 55 built x86/x64 ELF cells (21,486 truth
+  functions) and the bundled fixtures are instruction-identical, crafted chains of 30 finish in under 0.01 s.
+  *The chains were reproduced by a reviewer.*
+
+### Security
+- **(labels)** demangle 0.9.4 -> 0.9.6 (#480). A crafted symbol name can no longer take minutes or gigabytes to
+  demangle: D, Swift, Itanium, MSVC vftable, Delphi, g++ 2.x, Rust v0 and Objective-C names each had a shape that
+  did, and smda demangles the names of the binaries it is given. A demangled name that would carry a C1 control
+  (`\x9b`, a terminal's CSI) or a bidirectional override (U+202A to U+202E, U+2066 to U+2069) is now refused.
+
+### Compatibility
+- Labels change only for MSVC C++/CLI names: those with `$$F`, `$$H` or `$$Q` after the name, and handles,
+  tracking references, `pin_ptr` and `cli::array`, were refused and are now read as dbghelp reads them. That
+  reaches mixed-mode binaries analysed with their PDB. Everything else demangles as before (demangle's own check
+  over 1.09 million names); the bundled fixtures are unchanged.
+
 ## [v5.2.0] - 2026-12-15
 
 ### Added
@@ -176,8 +216,8 @@ past roughly six lines it belongs in the PR the entry links.
   behind `push [ecx-4]` as body, which is right, but seeded nothing for the realignment in front of it, so in a
   stripped static image whose `_start` only pushes the address (uClibc) `main` was missed. The candidate now goes
   to `lea ecx, [esp+4]`, or to the CET pad in front of it, when a return or alignment fill precedes it; 32-bit
-  only. *Measured against the previous head on 221 stripped Malpedia ELF and Mach-O samples scored by their own
-  symbols:* `main` found in 7 samples, nothing else moves.
+  only. *Measured against `9aae986` on 221 stripped Malpedia ELF and Mach-O samples scored by their own symbols
+  (not bundled):* `main` found in 7 samples, nothing else moves.
 - **(core)** Eight defects found by fuzzing with checks on the report, not only on crashes. A block ran on
   across a gap when an unresolved indirect jump had the function's entry behind it, and a block start nothing
   refers to (a landing pad behind a call that does not return) was also kept as the tail of the block in front,
@@ -1365,7 +1405,8 @@ the very bottom predate versioned releases entirely.
  * 2018-11-26: Better handling of multibyte NOPs, ELF loader now provides base addr.
  * 2018-09-28: We now have functional PE/ELF loaders.
 
-[Unreleased]: https://github.com/danielplohmann/smda/compare/v5.2.0...HEAD
+[Unreleased]: https://github.com/danielplohmann/smda/compare/v5.2.1...HEAD
+[v5.2.1]: https://github.com/danielplohmann/smda/compare/v5.2.0...v5.2.1
 [v5.2.0]: https://github.com/danielplohmann/smda/compare/v5.1.1...v5.2.0
 [v5.1.1]: https://github.com/danielplohmann/smda/compare/v5.1.0...v5.1.1
 [v5.1.0]: https://github.com/danielplohmann/smda/compare/v5.0.2...v5.1.0
