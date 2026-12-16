@@ -6,7 +6,7 @@ from smda.common.arch.ArchBackend import ArchBackend
 from smda.common.noreturn import is_noreturn_api
 
 from .analyzers import MipsIndirectCallAnalyzer, MipsJumpTableAnalyzer, MipsTfIdf
-from .dataflow import trackConstants
+from .dataflow import _FUNCTION_STEPS, trackConstants
 from .definitions import (
     CALLEE_SAVED,
     FLOW_CALL,
@@ -340,7 +340,8 @@ class MipsBackend(ArchBackend):
             targets = d.jumptable_analyzer.getJumpTargets((address, register), state)
             if targets:
                 state.open_jumps.remove(jump)
-                state.shared_jumps[address] = (register, set())
+                if register != REG_T9:
+                    state.shared_jumps[address] = (register, set())
                 for target in targets:
                     state.addBlockToQueue(target)
                     state.addCodeRef(address + _DELAY_SLOT, target, by_jump=True)
@@ -349,9 +350,13 @@ class MipsBackend(ArchBackend):
             meeting = address
             for _ in range(_MEETING_REACH):
                 sources = [at for at in state.code_refs_to.get(meeting, ()) if at in state.instruction_start_bytes]
+                # looking is on the account of the function's walks
+                state.slice_steps += 1
                 if len(sources) != 1:
                     break
                 meeting = sources[0]
+            if state.slice_steps > _FUNCTION_STEPS:
+                break
             if len(sources) < 2:
                 continue
             for source in sources:

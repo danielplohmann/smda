@@ -366,7 +366,9 @@ class SliceEvaluator:
                 raise _Known
             if via is not None and bound is None and not _leaves(expr, set()):
                 target = self._evaluate(expr, None)
-                if target % INSTRUCTION_SIZE or target < state.start_addr or not self._inFunction(target, address):
+                # a label of this function lies inside what is decoded of it; the leaf behind
+                # the function is jumped to the same way
+                if target % INSTRUCTION_SIZE or not state.start_addr <= target <= max(state.instruction_start_bytes):
                     return None
                 return [target], None, 0
             fc_manager = self._d.fc_manager
@@ -683,6 +685,7 @@ class SliceEvaluator:
         except _Unresolvable:
             pass
         finally:
+            self._written_steps = self._steps - (_MAX_STEPS - _WRITTEN_STEPS)
             self._visited, self._open, self._reaching, self._steps, self._any_path = outer
         return None
 
@@ -720,7 +723,14 @@ class SliceEvaluator:
                     written.append(address)
                 else:
                     queue.append(address)
-        values = {self._writtenConstant(leaf, address) for address in written[:_MAX_STORES]}
+        values = set()
+        for address in written[:_MAX_STORES]:
+            values.add(self._writtenConstant(leaf, address))
+            if strict:
+                # as are the walks from the places that set it
+                self._steps += self._written_steps
+                if self._steps > _MAX_STEPS:
+                    return None
         if strict and (None in values or len(written) > _MAX_STORES):
             return None
         values.discard(None)

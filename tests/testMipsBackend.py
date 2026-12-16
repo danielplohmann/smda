@@ -338,6 +338,26 @@ class MipsBufferTest(unittest.TestCase):
         words = [0x03E00008, 0, 0x3C020040, 0x8C430100, 0x27BDFFE0, 0xAFBF001C, 0x8FBF001C, 0x03E00008, 0x27BD0020]
         self.assertEqual(self._sizes(self._report(words)), [(0x400000, 2), (0x400008, 7)])
 
+    def testAConstantOneWayToASharedJumpBringsIsALabelOnlyInsideTheFunction(self):
+        # f: `jr $v0` reached with lui/addiu of g on one way and of h on the other; g is a leaf
+        # right behind f that nothing calls, h is called elsewhere
+        words = """03E00008 24020001 27BDFFE0 AFBF001C 0C10001B 00000000 8FBF001C 03E00008 27BD0020 27BDFFE0
+            AFBF001C 0C100000 00000000 8FBF001C 10400004 00000000 3C020040 10000003 2442005C 3C020040 2442006C
+            00400008 27BD0020 3C030041 8C620000 03E00008 24420001 3C030041 8C620004 03E00008 24420002 00000000"""
+        report = self._report([int(word, 16) for word in words.split()])
+        self.assertEqual(self._sizes(report)[2:], [(0x400024, 14), (0x40005C, 4), (0x40006C, 4)])
+
+    def testAJumpThroughT9ResolvedLateIsNotAskedPerWayIn(self):
+        # f: one `jr $t9` reached with `move $t9, $a1`, a table load and lui/addiu of g, which
+        # follows f's cases: the tail call to g does not make g a label of f
+        words = """03E00008 24020001 27BDFFE0 AFBF001C 14E0000E 00000000 14C00009 00000000 2C810004 10200014
+            3C010040 0004C880 242100A0 0039C821 10000005 8F390000 3C190040 10000002 27390084 00A0C825 8FBF001C
+            03200008 27BD0020 10000006 24050001 10000004 24050002 10000002 24050003 24050004 00A01025 03E00008
+            27BD0020 3C030041 8C620000 03E00008 24420001 00000000 00000000 00000000 0040005C 00400064 0040006C
+            00400074 00000000 00000000 00000000 00000000"""
+        report = self._report([int(word, 16) for word in words.split()])
+        self.assertIn((0x400084, 4), self._sizes(report))
+
     def testACalleeReachedThroughLuiAddiuT9CanBeTheOneThatNeverReturns(self):
         # die: b die. mid calls it with `lui $t9; addiu $t9; jalr $t9` and has a return behind
         # that; f ends in `jal mid`; g follows with two instructions in front of its frame
