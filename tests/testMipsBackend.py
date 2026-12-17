@@ -198,6 +198,19 @@ class MipsBufferTest(unittest.TestCase):
         self.assertEqual(report.status, "ok")
         self.assertLess(time.monotonic() - started, 5)
 
+    def testAnExpressionThatDoublesOnTheWayToASharedJumpIsGivenUp(self):
+        # two table bases meet; 25 times addu $s1, $s1, $s1; sltiu $v1, $s1, 4; beqz $v1, out;
+        # sll $v0, $s1, 2; addu $v0, $v0, $a3; lw $v0, 0($v0); jr $v0
+        bases = [0x14C00004, 0, 0x3C070040, 0x10000003, 0x24E700EC, 0x3C070040, 0x24E700FC]
+        jump = [0x2E230004, 0x10600016, 0, 0x00111080, 0x00471021, 0x8C420000, 0x00400008, 0]
+        cases = [word for value in range(8) for word in (0x1000000F - 2 * value, 0x24020000 | value)]
+        table = [0x4000A4 + 8 * index for index in range(8)]
+        words = [0x27BDFFE0, *bases, *[0x02318821] * 25, *jump, *cases, 0x03E00008, 0x27BD0020, *table, 0, 0]
+        started = time.monotonic()
+        report = self._report(words)
+        self.assertEqual(report.status, "ok")
+        self.assertLess(time.monotonic() - started, 5)
+
     def testABoundCheckOnWhatDoublesIsGivenUp(self):
         # 40 times addu $v0, $v0, $v0; sltiu $v1, $v0, 5; beqz $v1, out; a table jump on $a0
         table_jump = [0x00044080, 0x3C010040, 0x24210100, 0x01014021, 0x8D080000, 0x01000008, 0x00000000]

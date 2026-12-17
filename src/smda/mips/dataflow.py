@@ -572,6 +572,7 @@ class SliceEvaluator:
                         # a case found since then lands between the meeting and the jump
                         raise _Unresolvable
                     start = self._step(befores[0], *start)
+                    _leaves(start[1], set())
                 if start[1][0] not in ("r", "s"):
                     # the table is read behind the meeting: one switch, whichever way it is reached
                     raise _Unresolvable
