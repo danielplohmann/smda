@@ -10,6 +10,7 @@ import lief
 from capstone import CS_ARCH_MIPS, CS_MODE_BIG_ENDIAN, CS_MODE_MIPS64, Cs
 
 from smda.Disassembler import Disassembler
+from smda.mips.dataflow import SliceEvaluator
 from smda.mips.definitions import (
     CALL_MNEMONICS,
     FLOW_CALL,
@@ -205,6 +206,24 @@ class MipsBufferTest(unittest.TestCase):
         report = self._report([*words, 0x03E00008, 0x27BD0020])
         self.assertEqual(report.status, "ok")
         self.assertLess(time.monotonic() - started, 5)
+
+    def testAWalkFromAWriterGivesUpOnWhatIsNoConstant(self):
+        # two ways meet in front of a dispatch off $v1, each behind 60 times addu $v1, $v1, $a1
+        chain = [0x00651821] * 60
+        jump = [0x2C810004, 0x10200006, 0, 0x00041080, 0x00431021, 0x8C420000, 0x00400008, 0]
+        words = [0x27BDFFE0, *chain, 0x14C0003D, 0, *chain, *jump, 0x03E00008, 0x27BD0020]
+        nested = []
+        step = SliceEvaluator._step
+
+        def counted(evaluator, *args):
+            if evaluator._outer is not None:
+                nested.append(args[0])
+            return step(evaluator, *args)
+
+        with patch.object(SliceEvaluator, "_step", counted):
+            self._report(words)
+        # a constant takes a handful of instructions: neither walk goes up its whole chain
+        self.assertLessEqual(len(nested), 32)
 
     def testACallOfTheNextFunctionNamesIt(self):
         # addiu $sp, -32; sw $ra; jal next; nop; next: addiu $sp, -32; jr $ra; addiu $sp, 32

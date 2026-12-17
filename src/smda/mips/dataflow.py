@@ -71,6 +71,7 @@ _INDEX = ("i",)
 # places setting one register or slot that are looked at for a switch table
 _MAX_STORES = 8
 _WRITTEN_STEPS = 256
+_WRITTEN_NODES = 32
 # how long a callee may be for a look at what it leaves alone
 _CALLEE_REACH = 256
 # the allowance of a walk up one of the ways to a shared jump
@@ -542,6 +543,7 @@ class SliceEvaluator:
         self._steps = 0
         # the steps the walk had taken where it first went on past a place it used to end at
         self._plain = self._outer = None
+        self._nodes = _MAX_NODES
         self._visited = set()
         self._open = {}
         # a switch looks further for its table than the walk reaches (see _reachingConstant)
@@ -689,6 +691,7 @@ class SliceEvaluator:
         # that every path has to agree on
         self._visited, self._open, self._reaching, self._any_path = set(), None, False, False
         self._steps = _MAX_STEPS - _WRITTEN_STEPS
+        self._nodes = _WRITTEN_NODES
         try:
             if leaf[0] == "s":
                 if signed16(self._d.wordAt(address)) != leaf[2]:
@@ -704,6 +707,7 @@ class SliceEvaluator:
             self._written_steps = self._steps - (_MAX_STEPS - _WRITTEN_STEPS)
             self._visited, self._open, self._reaching, self._steps, self._any_path = outer
             self._outer = nested
+            self._nodes = _MAX_NODES
         return None
 
     def _reachingConstant(self, leaf, cursor, strict=False):
@@ -813,7 +817,7 @@ class SliceEvaluator:
         while True:
             window -= 1
             expr = self._settle(expr)
-            leaves = _leaves(expr, set())
+            leaves = _leaves(expr, set(), [self._nodes])
             if window < 0:
                 raise _Unresolvable
             # a table index is left alone: a switch on a value the function keeps still has
