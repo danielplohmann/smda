@@ -79,6 +79,13 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+- **(mips)** More switch dispatches resolved. A `jr` that several table loads branch to (printf in busybox and
+  uClibc) took the table of the first way decoded; it is asked again for each way in. Where ways meet, a
+  caller-saved register that every reaching write sets to the same constant is that constant, also across a
+  direct call to a leaf that leaves it alone. clang's -O0 index forms (`srl r, r, 0`, a mask from `li`) are read,
+  and the entry clang writes for an unreachable default (the end of the function) is skipped instead of ending
+  the table. *On the 213 binaries with symbols: 27,669 more instructions decoded inside known functions, none
+  lost, 4 false starts fewer (Lua's interpreter loop at clang -O0), no start missed that was found before.*
 
 ### Security
 
@@ -134,13 +141,6 @@ past roughly six lines it belongs in the PR the entry links.
   dumps and the 50 fixtures:* output identical. *Callgrind on three truth binaries:* within 0.15%.
 
 ### Fixed
-- **(mips)** More switch dispatches resolved. A `jr` that several table loads branch to (printf in busybox and
-  uClibc) took the table of the first way decoded; it is asked again for each way in. Where ways meet, a
-  caller-saved register that every reaching write sets to the same constant is that constant, also across a
-  direct call to a leaf that leaves it alone. clang's -O0 index forms (`srl r, r, 0`, a mask from `li`) are read,
-  and the entry clang writes for an unreachable default (the end of the function) is skipped instead of ending
-  the table. *On the 213 binaries with symbols: 27,669 more instructions decoded inside known functions, none
-  lost, 4 false starts fewer (Lua's interpreter loop at clang -O0), no start missed that was found before.*
 - **(mips)** The check for functions that never return carries t9 along each path it walks. It used to look for
   the `lui`/`addiu` pair or GOT load in the three instructions in front of a `jalr $t9`, which missed a pair that
   gcc -O2 schedules further away and did not see a branch that joins in between with another t9. A wrapper ending
