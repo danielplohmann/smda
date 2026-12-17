@@ -122,6 +122,10 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+- **(mips)** A run of unreachable `b <back>; <delay slot>` pieces behind a function is left to that function as a
+  whole. Only the first piece was, and each one behind it became a function of two instructions. *lighttpd 1.4.49
+  built with gcc -O3: 6 extra starts behind `strftime_cache_get`, now none. Function starts unchanged on the 516
+  binaries of the earlier sets.*
 - **(report)** PE synthesis of a report without a PE header skips an import slot that lies further from the
   functions than `MAX_IMAGE_SIZE`. `.smdaIAT` spans all slots, so one slot 1 GiB out cost a 1 GiB file, one near
   4 GiB raised `struct.error` and one at 2^40 `MemoryError`. An import whose library or function name is not
