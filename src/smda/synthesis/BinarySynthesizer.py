@@ -189,6 +189,8 @@ class BinarySynthesizer:
         for key, value in imports.items():
             if not isinstance(value, (list, tuple)) or len(value) < 2 or not value[1]:
                 continue
+            if not isinstance(value[1], str) or not isinstance(value[0] or "", str):
+                continue
             try:
                 import_map[int(str(key))] = (value[0] or "", value[1])
             except (TypeError, ValueError):
