@@ -522,6 +522,11 @@ class PeSynthesizer(BinarySynthesizer):
         )
 
         import_map = self._getImportMap() if with_imports else {}
+        # no image keeps a slot further from its code than MAX_IMAGE_SIZE; .smdaIAT would span the gap
+        first_offset = min(offsets)
+        for addr in [addr for addr in import_map if abs(addr - first_offset) > SmdaConfig.MAX_IMAGE_SIZE]:
+            self._warn("import slot 0x%x is too far from the functions, skipped", addr)
+            del import_map[addr]
         string_addrs = [data_addr for data_addr, _ in self._iterStringRefs()] if with_strings else []
 
         # a slot below the image base has no RVA; _buildImportSection drops it too, and keeping

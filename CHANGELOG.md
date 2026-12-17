@@ -122,6 +122,11 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+- **(report)** PE synthesis of a report without a PE header skips an import slot that lies further from the
+  functions than `MAX_IMAGE_SIZE`. `.smdaIAT` spans all slots, so one slot 1 GiB out cost a 1 GiB file, one near
+  4 GiB raised `struct.error` and one at 2^40 `MemoryError`. An import whose library or function name is not
+  text raised `AttributeError` in PE output; it is skipped for every output format. *Found while sweeping the
+  sibling fields of the string-ref crash; both inputs are pinned under `tests/fuzz_regressions/`.*
 - **(report)** `synthesizeBinary` no longer raises on a report whose string refs cannot be planted. A function
   that carries the analyzer's mapping of referencing address to string instead of the list of refs (or entries
   without an integer data address and a text) raised `AttributeError` or `TypeError`; such refs are skipped. In
