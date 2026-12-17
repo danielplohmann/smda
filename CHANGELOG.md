@@ -71,6 +71,22 @@ past roughly six lines it belongs in the PR the entry links.
 ## [Unreleased]
 
 ### Added
+
+### Changed
+
+### Deprecated
+
+### Removed
+
+### Fixed
+
+### Security
+
+### Compatibility
+
+## [v6.0.0] - 2026-12-17
+
+### Added
 - **(mips)** MIPS backend: `mips` (big endian) and `mipsel` reports for 32- and 64-bit ELF files (o32, n32, n64)
   and for buffers, which are routed there when they are dense in `jr $ra` words. MIPS I to MIPS64 release 5;
   release 6, microMIPS and MIPS16 files come back as "no backend". A branch's edges are booked on its delay slot, so
@@ -117,10 +133,6 @@ past roughly six lines it belongs in the PR the entry links.
   *Measured against the parent on 55 x86/x64 truth binaries, 65 distribution ELF binaries, 66 Malpedia Windows
   dumps and the 50 fixtures:* output identical. *Callgrind on three truth binaries:* within 0.15%.
 
-### Deprecated
-
-### Removed
-
 ### Fixed
 - **(mips)** The check for functions that never return carries t9 along each path it walks. It used to look for
   the `lui`/`addiu` pair or GOT load in the three instructions in front of a `jalr $t9`, which missed a pair that
@@ -149,9 +161,12 @@ past roughly six lines it belongs in the PR the entry links.
   of the image came out shifted. Other machines are read as before. *One unstripped MIPS sample decodes 14,062
   more instructions.*
 
-### Security
-
 ### Compatibility
+- None of the three constants moves; escaped-block shingles, minhashes and `pic_hash` values of x86 and CIL
+  functions are unchanged.
+- Recovery output moves on ARM and AArch64 binaries with switch dispatches: function starts stay, and
+  instructions a resolved table reaches move into the function that dispatches to them. x86 and x64 output is
+  identical. MIPS files had no backend before this release, so there is no earlier MIPS output to differ from.
 
 ## [v5.2.1] - 2026-12-16
 
@@ -1454,7 +1469,8 @@ the very bottom predate versioned releases entirely.
  * 2018-11-26: Better handling of multibyte NOPs, ELF loader now provides base addr.
  * 2018-09-28: We now have functional PE/ELF loaders.
 
-[Unreleased]: https://github.com/danielplohmann/smda/compare/v5.2.1...HEAD
+[Unreleased]: https://github.com/danielplohmann/smda/compare/v6.0.0...HEAD
+[v6.0.0]: https://github.com/danielplohmann/smda/compare/v5.2.1...v6.0.0
 [v5.2.1]: https://github.com/danielplohmann/smda/compare/v5.2.0...v5.2.1
 [v5.2.0]: https://github.com/danielplohmann/smda/compare/v5.1.1...v5.2.0
 [v5.1.1]: https://github.com/danielplohmann/smda/compare/v5.1.0...v5.1.1
