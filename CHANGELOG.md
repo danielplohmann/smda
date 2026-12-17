@@ -122,6 +122,11 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+- **(mips)** The check for functions that never return carries t9 along each path it walks. It used to look for
+  the `lui`/`addiu` pair or GOT load in the three instructions in front of a `jalr $t9`, which missed a pair that
+  gcc -O2 schedules further away and did not see a branch that joins in between with another t9. A wrapper ending
+  in such a call was taken to return and its caller ran on into the next function. *busybox 1.20.2 built with gcc
+  -O2 and -O3: `s_term` missed, now found. Function starts unchanged on the 516 binaries of the earlier sets.*
 - **(mips)** A run of unreachable `b <back>; <delay slot>` pieces behind a function is left to that function as a
   whole. Only the first piece was, and each one behind it became a function of two instructions. *lighttpd 1.4.49
   built with gcc -O3: 6 extra starts behind `strftime_cache_get`, now none. Function starts unchanged on the 516
