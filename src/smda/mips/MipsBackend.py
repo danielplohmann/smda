@@ -345,17 +345,20 @@ class MipsBackend(ArchBackend):
                 for target in targets:
                     state.addBlockToQueue(target)
                     state.addCodeRef(address + _DELAY_SLOT, target, by_jump=True)
+        if state.hasUnprocessedBlocks():
+            # what follows comes last, on steps of its own: it takes nothing from the walks above
+            return True
         for address, (register, seen) in state.shared_jumps.items():
             # a jump more than one dispatch branches to: each brings its own table or target
             meeting = address
             for _ in range(_MEETING_REACH):
-                sources = [at for at in state.code_refs_to.get(meeting, ()) if at in state.instruction_start_bytes]
-                # looking is on the account of the function's walks
-                state.slice_steps += 1
+                refs = state.code_refs_to.get(meeting, ())
+                state.via_steps += len(refs) + 1
+                sources = [at for at in refs if at in state.instruction_start_bytes]
                 if len(sources) != 1:
                     break
                 meeting = sources[0]
-            if state.slice_steps > _FUNCTION_STEPS:
+            if state.via_steps > _FUNCTION_STEPS:
                 break
             if len(sources) < 2:
                 continue

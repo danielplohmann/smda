@@ -38,6 +38,8 @@ class FunctionAnalysisState(_CommonFunctionAnalysisState):
         self.frame_pointer = False
         # steps the backward walks of this function have taken (see dataflow._FUNCTION_STEPS)
         self.slice_steps = 0
+        # and the walks from a jump that dispatches share, one way in at a time
+        self.via_steps = 0
         # the unbounded tables a dispatch of this function was walked to the end for (see dataflow)
         self.open_tables = set()
         # register or sp slot -> the constant the function keeps there, or None (see dataflow)

@@ -630,18 +630,6 @@ class MipsBufferTest(unittest.TestCase):
         function = self._report(words).getFunction(0x400000)
         self.assertEqual(sorted(function.blocks), [0x400000, 0x40002C, 0x400034, 0x40003C, 0x400044, 0x400048])
 
-    def testAJumpTwoDispatchesShareTakesTheTargetOfEach(self):
-        # one way: lui/addiu $t6, A; bal leaf (which leaves $t6 alone); move $a0, $t6; the other: lui/addiu $a0, B
-        head = [0x27BDFFE0, 0xAFBF001C, 0x3C0E0040, 0x10800006, 0x25CE003C]
-        first = [0x0411000F, 0, 0x01C02025, 0x10000004, 0]
-        other = [0x3C040040, 0x10000001, 0x24840044]
-        tail = [0x00800008, 0, 0x10000002, 0x24020001, 0x24020002, 0x8FBF001C, 0x03E00008, 0x27BD0020]
-        leaf = [0x03E00008, 0x24820001, 0x27BDFFE0, 0x03E00008, 0x27BD0020]
-        function = self._report([*head, *first, *other, *tail, *leaf]).getFunction(0x400000)
-        self.assertEqual(
-            sorted(function.blocks), [0x400000, 0x400014, 0x400028, 0x400034, 0x40003C, 0x400044, 0x400048]
-        )
-
     def testAnUnreachableDefaultAtTheEndOfTheFunctionIsNotTheEndOfTheTable(self):
         # clang's table for a switch whose default cannot happen: {4 cases, the next function, a 5th case}
         caller = [0x27BDFFE0, 0xAFBF001C, 0x0C10001A, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020]
