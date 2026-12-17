@@ -399,6 +399,7 @@ class SliceEvaluator:
                 # a frame opening is taken for an entry on sight, an alloca's too
                 while high is not None and fc_manager.isOpeningOnly(high) and not self._opensForeignFrame(high, framed):
                     high = fc_manager.nextEntryAfter(high)
+                returns = 0
                 for index in range(self._open_limit):
                     try:
                         target = self._evaluate(expr, index)
@@ -415,9 +416,12 @@ class SliceEvaluator:
                         and (self._returnsBelow(expr, index, low, high) or (target == high and not framed))
                     ):
                         high = fc_manager.nextEntryAfter(high)
-                    if target == high and self._returnsBelow(expr, index, address, high):
+                    if target == high:
                         # clang's label of a default that cannot be reached: the function's end
-                        continue
+                        if index >= returns:
+                            returns = self._returnsBelow(expr, index, address, high)
+                        if index < returns:
+                            continue
                     if target % INSTRUCTION_SIZE or target < low or (high is not None and target >= high):
                         break
                     if not fc_manager.isCodeAddress(target) or not self._d.wordAt(target):
@@ -465,18 +469,18 @@ class SliceEvaluator:
         return fc_manager.isCodeAddress(target) and (high is None or target < high)
 
     def _returnsBelow(self, expr, index, low, bound):
-        """Whether one of the table's entries behind `index` points into the function in front
-        of `bound`: then the table goes on in this function."""
+        """The index of an entry behind `index` that points into the function in front of `bound`,
+        or 0: with one, the table goes on in this function."""
         for later in range(index + 1, index + 65):
             try:
                 target = self._evaluate(expr, later)
             except _Unresolvable:
-                return False
+                return 0
             if target % INSTRUCTION_SIZE or target < low or not self._d.fc_manager.isCodeAddress(target):
-                return False
+                return 0
             if target < bound:
-                return True
-        return False
+                return later
+        return 0
 
     def _opensForeignFrame(self, address, framed):
         """Whether another function's frame opens at `address`. Behind a return or jump it
@@ -563,8 +567,11 @@ class SliceEvaluator:
                 # down the one way to where the ways meet, then up the one asked for
                 meeting, source = via
                 while start[0] != meeting:
-                    (before,) = (at for at in state.code_refs_to[start[0]] if at in state.instruction_start_bytes)
-                    start = self._step(before, *start)
+                    befores = [at for at in state.code_refs_to[start[0]] if at in state.instruction_start_bytes]
+                    if len(befores) != 1:
+                        # a case found since then lands between the meeting and the jump
+                        raise _Unresolvable
+                    start = self._step(befores[0], *start)
                 if start[1][0] not in ("r", "s"):
                     # the table is read behind the meeting: one switch, whichever way it is reached
                     raise _Unresolvable
@@ -682,7 +689,7 @@ class SliceEvaluator:
 
     def _writtenConstant(self, leaf, address):
         """The constant the instruction at `address` leaves in the register or slot `leaf`, or None."""
-        outer = self._visited, self._open, self._reaching, self._steps, self._any_path
+        outer = self._visited, self._open, self._reaching, self._steps, self._any_path, self._nodes
         nested = self._outer
         if nested is None:
             # the walk below counts on its own: the one around it stands where it stood
@@ -705,9 +712,8 @@ class SliceEvaluator:
             pass
         finally:
             self._written_steps = self._steps - (_MAX_STEPS - _WRITTEN_STEPS)
-            self._visited, self._open, self._reaching, self._steps, self._any_path = outer
+            self._visited, self._open, self._reaching, self._steps, self._any_path, self._nodes = outer
             self._outer = nested
-            self._nodes = _MAX_NODES
         return None
 
     def _reachingConstant(self, leaf, cursor, strict=False):
@@ -738,8 +744,11 @@ class SliceEvaluator:
                         return None
                 word = d.wordAt(address)
                 before = address - INSTRUCTION_SIZE
-                if strict and before in decoded and not self._callKeeps(before, leaf[1]):
-                    return None
+                if strict and before in decoded:
+                    owner = d.wordAt(before)
+                    # (a likely branch that falls through has not run its delay slot)
+                    if not self._callKeeps(before, leaf[1]) or (flowOf(owner) == FLOW_COND and isLikely(owner)):
+                        return None
                 if self._storesTo(word, leaf) if is_slot else writtenRegister(word) == leaf[1]:
                     written.append(address)
                 else:

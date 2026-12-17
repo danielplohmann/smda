@@ -225,6 +225,54 @@ class MipsBufferTest(unittest.TestCase):
         # a constant takes a handful of instructions: neither walk goes up its whole chain
         self.assertLessEqual(len(nested), 32)
 
+    def testAWriterInTheDelaySlotOfALikelyBranchIsNoConstantWhereWaysMeet(self):
+        # lui/addiu $v1, T; beql $a1, $zero, M; addiu $v1, 16; beql $a2, $zero, M; addiu $v1, 16; b out
+        # M: the table read is T + 16 whichever branch was taken, and never T + 32
+        head = [0x27BDFFE0, 0x2C810004, 0x1020002D, 0x00042080, 0x14E0000D, 0]
+        ways = [0x3C030040, 0x246300C8, 0x50A00005, 0x24630010, 0x50C00003, 0x24630010, 0x10000023, 0]
+        reads = [0x00641821, 0x8C620000, 0x10000005, 0, 0x3C030040, 0x246300E8, 0x00641821, 0x8C620000]
+        cases = [word for value in range(12) for word in (0x10000017 - 2 * value, 0x24020000 | value)]
+        table = [0x400060 + 8 * index for index in range(12)]
+        function = self._report(
+            [*head, *ways, *reads, 0x00400008, 0, *cases, 0x03E00008, 0x27BD0020, *table, 0, 0]
+        ).getFunction(0x400000)
+        self.assertEqual(function.blockrefs[0x400058], table[4:])
+
+    def testACaseBetweenWhereWaysMeetAndTheirJumpEndsTheAskingPerWayIn(self):
+        # three table reads run into `M: nop; X: nop; jr $v0`, and the first table decoded has X as a case
+        head = [0x27BDFFE0, 0x2C810004, 0x10200031, 0x00042080, 0x14E0000F, 0, 0x14C00007, 0]
+        reads = [
+            word
+            for low, leave in ((0xF8, 0x1000000B), (0xD8, 0x10000005), (0xE8, 0))
+            for word in (0x3C030040, 0x24630000 | low, 0x00641821, 0x8C620000, leave, 0)
+        ]
+        cases = [word for value in range(12) for word in (0x10000017 - 2 * value, 0x24020000 | value)]
+        tables = [0x4000B0, 0x4000B8, 0x4000C0, 0x4000C8, 0x400090, 0x400098, 0x4000A0, 0x4000A8]
+        report = self._report(
+            [*head, *reads[:-2], 0, 0, 0x00400008, 0, *cases, 0x03E00008, 0x27BD0020]
+            + [*tables, 0x400064, 0x400078, 0x400080, 0x400088, 0, 0]
+        )
+        self.assertEqual(report.status, "ok")
+        self.assertEqual(report.getFunction(0x400000).num_instructions, 44)
+
+    def testEntriesForAnUnreachableDefaultAreNotEachLookedPastAgain(self):
+        # a table without bound of 4096 entries: every 64th a case, the others the next function
+        jump = [0x00041080, 0x3C010040, 0x24210054, 0x00220821, 0x8C210000, 0x00200008, 0]
+        cases = [0x10000003, 0x24020000, 0x10000001, 0x24020001, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        table = [0x400048 if index % 64 else 0x40002C + 8 * (index // 64 % 2) for index in range(4096)]
+        words = [0x27BDFFE0, 0xAFBF001C, 0x0C100012, 0, *jump, *cases, 0x27BDFFE0, 0x03E00008, 0x27BD0020, *table]
+        read = []
+        evaluate = SliceEvaluator._evaluate
+
+        def counted(evaluator, *args):
+            read.append(args[1])
+            return evaluate(evaluator, *args)
+
+        with patch.object(SliceEvaluator, "_evaluate", counted):
+            report = self._report(words)
+        self.assertEqual(self._sizes(report), [(0x400000, 18), (0x400048, 3)])
+        self.assertLess(len(read), 32 * len(table))
+
     def testACallOfTheNextFunctionNamesIt(self):
         # addiu $sp, -32; sw $ra; jal next; nop; next: addiu $sp, -32; jr $ra; addiu $sp, 32
         report = self._report([0x27BDFFE0, 0xAFBF001C, 0x0C100004, 0x00000000, 0x27BDFFE0, 0x03E00008, 0x27BD0020])
