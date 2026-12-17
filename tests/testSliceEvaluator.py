@@ -211,5 +211,87 @@ class TableBaseFromAPcThunkTest(_SwitchImage, unittest.TestCase):
         self.assertFalse(set(cases) & self._blocks(report))
 
 
+class TableBaseFromACallToTheNextInstructionTest(_SwitchImage, unittest.TestCase):
+    """i386 PIC without a thunk: `call $+5; pop ebx` reads the pc."""
+
+    def _head(self, call=b"\xe8\0\0\0\0"):
+        code = bytes.fromhex("558bec")  # push ebp; mov ebp, esp
+        code += bytes.fromhex("6800180000")  # push 0x1800
+        code += call
+        pop = self.FUNCTION + len(code)
+        code += bytes.fromhex("5b")  # pop ebx
+        code += bytes.fromhex("8db3") + struct.pack("<i", self.TABLE - pop)  # lea esi, [ebx + table - pc]
+        return code + bytes.fromhex("8b5508")  # mov edx, dword ptr [ebp + 8]
+
+    def test_the_pop_gives_the_pc(self):
+        report, cases = self._report()
+
+        self.assertTrue(set(cases) <= self._blocks(report))
+
+    def test_the_bytes_of_a_call_inside_another_instruction_give_nothing(self):
+        # mov dword ptr [ebp - 0x18], 0 ends in e8 00 00 00 00; the pop takes the pushed value
+        report, cases = self._report(call=bytes.fromhex("c745e800000000"))
+
+        self.assertFalse(set(cases) & self._blocks(report))
+
+    def test_a_call_from_elsewhere_to_the_pop_gives_nothing(self):
+        """The function starts with the pop and calls itself further down: the pop takes that
+        call's return address, not its own."""
+        base = 0x800
+        dispatch = (
+            bytes.fromhex("8bb493") + struct.pack("<I", base) + bytes.fromhex("01deffe6")
+        )  # mov esi, [ebx + edx*4 + base]; add esi, ebx; jmp esi
+        bodies = b"".join(bytes.fromhex("b8") + struct.pack("<I", case) + b"\xc3" for case in range(4))
+        bodies += bytes.fromhex("31c0c3")
+        bounded = bytes.fromhex("83fa0377") + bytes([len(dispatch) + 24]) + dispatch  # cmp edx, 3; ja default
+        code = (
+            bytes.fromhex("5b85c074") + bytes([len(bounded) + len(bodies)]) + bounded
+        )  # pop ebx; test eax, eax; je recurse
+        cases = [0x100 + len(code) + 6 * case for case in range(4)]
+        code += bodies
+        code += bytes.fromhex("e8") + struct.pack("<i", -(len(code) + 5)) + b"\xc3"  # recurse: call function
+        buffer = bytearray(0x2000)
+        buffer[0x100 : 0x100 + len(code)] = code
+        buffer[0x10:0x16] = bytes.fromhex("e8") + struct.pack("<i", 0x100 - 0x15) + bytes.fromhex("c3")
+        buffer[0x100 + base : 0x110 + base] = b"".join(struct.pack("<I", case - 0x100) for case in cases)
+        report = Disassembler(SmdaConfig()).disassembleBuffer(bytes(buffer), 0, bitness=32)
+
+        self.assertFalse(set(cases) & self._blocks(report))
+
+
+class BoundCheckInALoopTest(unittest.TestCase):
+    """The bound's branch jumps back over the compare, so the way into the dispatch holds it
+    twice: once falling through, once taken."""
+
+    TABLE = 0x1000
+
+    def _blocks(self, exit_jump):
+        # sub edx, 6; entry: cmp edx, 5; <exit_jump> back to the sub
+        code = bytes.fromhex("83ea0683fa05") + exit_jump + bytes.fromhex("f8")
+        code += bytes.fromhex("be") + struct.pack("<I", self.TABLE)  # mov esi, table
+        code += bytes.fromhex("033496ffe6")  # add esi, dword ptr [esi + edx*4]; jmp esi
+        cases = [0x100 + len(code) + 6 * case for case in range(6)]
+        code += b"".join(bytes.fromhex("b8") + struct.pack("<I", case) + b"\xc3" for case in range(6))
+        buffer = bytearray(0x2000)
+        buffer[0x100 : 0x100 + len(code)] = code
+        buffer[0x10:0x16] = bytes.fromhex("e8") + struct.pack("<i", 0x103 - 0x15) + bytes.fromhex("c3")
+        buffer[self.TABLE : self.TABLE + 24] = b"".join(
+            struct.pack("<I", case - self.TABLE & 0xFFFFFFFF) for case in cases
+        )
+        report = Disassembler(SmdaConfig()).disassembleBuffer(bytes(buffer), 0, bitness=32)
+        blocks = {block.offset for block in report.getFunction(0x103).getBlocks()}
+        return set(cases), blocks
+
+    def test_falling_out_of_a_loop_on_above_bounds_the_index(self):
+        cases, blocks = self._blocks(bytes.fromhex("77"))  # ja
+
+        self.assertTrue(cases <= blocks)
+
+    def test_falling_out_of_a_loop_on_below_or_equal_does_not(self):
+        cases, blocks = self._blocks(bytes.fromhex("76"))  # jbe: past it the index is above 5
+
+        self.assertFalse(cases & blocks)
+
+
 if __name__ == "__main__":
     unittest.main()
