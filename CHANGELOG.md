@@ -105,6 +105,17 @@ past roughly six lines it belongs in the PR the entry links.
   instructions move into the function the symbol tables put them in, none move out; nearly all of it is AArch64
   (interpreter loops and `-Os` switches). *On 28 ARM Malpedia samples with symbols:* output identical.
   *Callgrind on the gate fixtures:* -0.01% total against the parent commit, +0.32% on the AArch64 fixture.
+- **(intel)** The x86 def-use evaluator runs on the walk and table read of `smda.common.slicing` and keeps only
+  the x86 instruction semantics (#481). Its bound rule stays its own: the last `cmp` with an immediate on the way
+  has to be the unsigned bound, and a `test`, a register compare or a branch behind it does not refuse the
+  dispatch. The stricter rule the ARM backends use was tried and costs 9,321 instructions on 6 of 120 x86/x64 ELF
+  binaries (range-split switches, a branch between bound and dispatch).
+  Three things change. A table ends where the first of its own cases begins. A bound check whose branch loops
+  back over the compare is read by where it sits on the way, not by its address (falling out of
+  `cmp edx, 5; jbe back` used to pass as a bound of 6, falling out of `ja back` as none). And `pop reg` reads the
+  pc only behind a call placed right in front of it, no longer behind any call that targets it.
+  *Measured against the parent on 55 x86/x64 truth binaries, 65 distribution ELF binaries, 66 Malpedia Windows
+  dumps and the 50 fixtures:* output identical. *Callgrind on three truth binaries:* within 0.15%.
 
 ### Deprecated
 
@@ -115,6 +126,11 @@ past roughly six lines it belongs in the PR the entry links.
   whole. Only the first piece was, and each one behind it became a function of two instructions. *lighttpd 1.4.49
   built with gcc -O3: 6 extra starts behind `strftime_cache_get`, now none. Function starts unchanged on the 516
   binaries of the earlier sets.*
+- **(report)** PE synthesis of a report without a PE header skips an import slot that lies further from the
+  functions than `MAX_IMAGE_SIZE`. `.smdaIAT` spans all slots, so one slot 1 GiB out cost a 1 GiB file, one near
+  4 GiB raised `struct.error` and one at 2^40 `MemoryError`. An import whose library or function name is not
+  text raised `AttributeError` in PE output; it is skipped for every output format. *Found while sweeping the
+  sibling fields of the string-ref crash; both inputs are pinned under `tests/fuzz_regressions/`.*
 - **(report)** `synthesizeBinary` no longer raises on a report whose string refs cannot be planted. A function
   that carries the analyzer's mapping of referencing address to string instead of the list of refs (or entries
   without an integer data address and a text) raised `AttributeError` or `TypeError`; such refs are skipped. In

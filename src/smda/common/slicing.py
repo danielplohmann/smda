@@ -171,6 +171,7 @@ class SliceEvaluator:
     _boundCheck(path, taken, dispatch)  (position, key, entries) of the last compare bounding an
                                  index; `dispatch` unset for a path cut short of the dispatch
     _dispatch(jump)              the expression of the jump's target
+    _accept(expr)                refuses a resolved expression that is no table (optional)
     _step(insn, expr)            `expr` in terms of the state in front of `insn`
     _writers(state, leaf)        the (address, size) of every instruction of the function that
                                  writes a register or slot the function keeps a value in
@@ -198,6 +199,8 @@ class SliceEvaluator:
         self._keeping = False
         self._bounded = False
         self._ahead = ()
+        # the instruction in front of the one being stepped over, None at the start of the way
+        self._behind = None
 
     def _read(self, address, size):
         raw = self._disassembly.getBytes(address, size) if self._disassembly.isAddrWithinMemoryImage(address) else None
@@ -289,6 +292,7 @@ class SliceEvaluator:
                 if insn is None:
                     raise Unresolvable("decode")
                 self._ahead = way[current + 1 :]
+                self._behind = way[current - 1] if current else None
                 expr = self._advance(insn, expr)
             if free(expr):
                 expr = self._keep(state, address, expr)
@@ -296,6 +300,7 @@ class SliceEvaluator:
                 # one target computed outright is as often a tail call as a local branch, and a
                 # load without an index is a pointer, not a table
                 raise Unresolvable("no table")
+            self._accept(expr)
             targets = []
             self._reads = []
             # a table ends where the first of its own cases begins: the bound a compare gives
@@ -338,6 +343,9 @@ class SliceEvaluator:
         if stepped is not expr and size(stepped) > self.MAX_SIZE:
             raise Unresolvable("expression grows")
         return stepped
+
+    def _accept(self, expr):
+        """Raises Unresolvable if the resolved expression is no table of this backend's."""
 
     @staticmethod
     def _target(value):

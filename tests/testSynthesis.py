@@ -596,6 +596,43 @@ class SynthesisLayoutTestSuite(unittest.TestCase):
         assert all(section.virtual_address > 0 for section in parsed.sections)
         assert ".smdaIAT" not in [section.name for section in parsed.sections]
 
+    def test_an_import_slot_far_from_the_functions_is_dropped_not_spanned(self):
+        report = copy.deepcopy(self.pe_report)
+        report.xheader = None
+        base = report.base_addr
+        kept = lief.parse(report.synthesizeBinary(output_format=FORMAT_PE, with_strings=False))
+        kept_names = [(library.name, entry.name) for library in kept.imports for entry in library.entries]
+        library_name = next(iter(self.pe_report.xmetadata["imported_functions"].values()))[0]
+        # one in a library of its own and one in a library the image imports from anyway
+        for far in (base + (1 << 30), base + (1 << 32) - 0x2000, base + (1 << 40)):
+            imports = dict(self.pe_report.xmetadata["imported_functions"])
+            imports[str(far)] = ["far.dll", "FarAway"]
+            imports[str(far + 0x100)] = [library_name, "FarSibling"]
+            report.xmetadata["imported_functions"] = imports
+            synthesized = report.synthesizeBinary(output_format=FORMAT_PE, with_strings=False)
+            parsed = lief.parse(synthesized)
+            assert len(synthesized) < 0x100000
+            assert [(library.name, entry.name) for library in parsed.imports for entry in library.entries] == kept_names
+
+    def test_import_names_that_are_not_text_are_skipped(self):
+        report = copy.deepcopy(self.pe_report)
+        base = report.base_addr
+        for xheader in (report.xheader, None):
+            report.xheader = xheader
+            report.xmetadata["imported_functions"] = dict(self.pe_report.xmetadata["imported_functions"])
+            kept = lief.parse(report.synthesizeBinary(output_format=FORMAT_PE, with_strings=False))
+            report.xmetadata["imported_functions"].update(
+                {
+                    str(base + 0x90000): ["a.dll", 5],
+                    str(base + 0x90008): [7, "ByNumberedDll"],
+                    str(base + 0x90010): ["a.dll", ["nested"]],
+                }
+            )
+            parsed = lief.parse(report.synthesizeBinary(output_format=FORMAT_PE, with_strings=False))
+            assert [entry.name for library in parsed.imports for entry in library.entries] == [
+                entry.name for library in kept.imports for entry in library.entries
+            ]
+
     def test_a_low_string_ref_does_not_produce_a_section_at_rva_zero(self):
         report = copy.deepcopy(self.pe_report)
         report.xheader = None
