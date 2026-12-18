@@ -79,6 +79,15 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+- **(ppc)** A function whose last instruction is a call is told from one that returns by the word clang keeps
+  in front of the next 32-bit function. The walk that decides whether a function returns ended undecided at that
+  word, so a function ending in a call through a pointer (`dropbear_exit`) was taken to return and its callers ran
+  on into the next function. Only a word with a function opening right behind it counts, and not where the call
+  went there itself: data a callee reads behind its call and returns past is left alone. *dropbear 2018.76, ppc32
+  clang -O2 of 2018 (the pair attached to #490): `constant_time_memcmp` is found, `expand_homedir_path` ends
+  where it should. On the 1,418 gcc 13 and clang 18 builds no function start changes; 8 clang ppc32 builds lose
+  64 dead instructions behind calls to `dropbear_close`, `Exit`, `quit` and `less_exit`, none of which returns.
+  The 533 samples are unchanged.*
 
 ### Security
 

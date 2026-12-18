@@ -499,6 +499,46 @@ class PpcCallTest(unittest.TestCase):
         self.assertEqual(report.getFunction(self.BASE).num_instructions, 4)
         self.assertEqual(report.getFunction(self.BASE).outrefs, {self.BASE + 0xC: [self.BASE + 0x28]})
 
+    def testTheWordClangKeepsInFrontOfAFunctionEndsTheOneBefore(self):
+        # dropbear_exit, clang -O2: its last instruction calls through a hook pointer, and behind
+        # it lies the distance to the GOT that clang puts in front of the next function
+        returning = (*self.OPENING, *self.CLOSING)
+        data = 0x00044F50
+        words = [*self.OPENING, 0x4800000D, 0x38C00000, BLR]  # bl .+0xc; li r6, 0; blr: a function nothing calls
+        starts = {}
+
+        def place(name, *body):
+            starts[name] = self.BASE + 4 * len(words)
+            words.extend(body)
+
+        def call(name):
+            return 0x48000001 | ((starts[name] - self.BASE - 4 * (len(words) + 3)) & 0x03FFFFFC)
+
+        place("through a pointer", *self.OPENING, 0x7CC903A6, 0x4E800421, data)  # mtctr r6; bctrl
+        place("returns", *returning)
+        place("no call", 0x38600000, data, *returning)  # li r3, 0
+        place("direct", *self.OPENING, call("returns"), data, *returning)
+        # the callee reads its argument behind the call and returns past it: li r3, 0; blr
+        place("inline argument", *self.OPENING, call("returns"), data, 0x38600000, BLR)
+        place("over the word", *self.OPENING, 0x48000009, data, *returning)  # bl .+8
+        place("one instruction on", *self.OPENING, call("returns"), NOP, data, *returning)
+        disassembler, report = self._analyze(words)
+        never_returns = disassembler.disassembler.fc_manager.neverReturns
+        self.assertEqual(
+            {name: never_returns(start) for name, start in starts.items()},
+            {
+                "through a pointer": True,
+                "returns": False,
+                "no call": False,
+                "direct": True,
+                "inline argument": False,
+                "over the word": False,
+                "one instruction on": False,
+            },
+        )
+        self.assertEqual(report.getFunction(self.BASE).num_instructions, 4)
+        self.assertEqual(report.getFunction(self.BASE + 0x10).num_instructions, 2)
+
     def testACallThroughARegisterSetInThePrologueIsFollowed(self):
         # stw r31, 12(r1); lis r31, 0x1000; ori r31, r31, 0x120; sixty instructions; mtctr r31; bctrl
         setup = (0x93E1000C, 0x3FE01000, 0x63FF0120)
