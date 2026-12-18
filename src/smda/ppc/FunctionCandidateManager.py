@@ -331,9 +331,10 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
 
     def neverReturns(self, target, depth=0):
         """Whether the function at `target` has no way back to its caller: no return, no jump
-        through a register, and every path ending in a trap, a loop, an exit or a call to such
-        a function. Decided on the instruction words alone, before the function is analysed,
-        and only ever True when the walk saw all of it."""
+        through a register, and every path ending in a trap, a loop, an exit, a call to such
+        a function or a call with the next function right behind it. Decided on the instruction
+        words alone, before the function is analysed, and only ever True when the walk saw all
+        of it."""
         known = self._never_returns.get(target)
         if known is not None:
             return known
@@ -379,6 +380,8 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
         while queue:
             addr, got = queue.pop()
             link = offset = None
+            # where the call in front of this word went, -1 for one through a register
+            called = None
             # the words since the last call: where they lead, any walk through one of them goes
             line = []
             while addr not in seen:
@@ -393,9 +396,13 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                     self._noreturn_cut = True
                     return False
                 word = self._wordAt(addr)
-                if word == 0 and self.isCodeAddress(addr):
-                    # the illegal instruction abort() is built around, or the end of the code
-                    break
+                if word is not None and not word >> 26 and self.isCodeAddress(addr):
+                    behind = addr + INSTRUCTION_SIZE
+                    if not word or (called is not None and called != behind and self.opensFunctionAt(behind)):
+                        # the illegal instruction abort() is built around, the end of the code, or
+                        # the word clang keeps in front of the next function: the call was the end
+                        break
+                called = None
                 if word is None or not word >> 26 or not self.isCodeAddress(addr):
                     return False
                 kind = flowOf(word)
@@ -439,9 +446,11 @@ class FunctionCandidateManager(_CommonFunctionCandidateManager):
                     link = following if skip else None
                     addr += skip or INSTRUCTION_SIZE
                     line = []
+                    called = None if skip else callee
                 elif kind == FLOW_CALL_REG:
                     addr = following
                     line = []
+                    called = -1
                 else:
                     returning.update(line)
                     return False

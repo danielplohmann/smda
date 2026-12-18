@@ -85,10 +85,22 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+- **(ppc)** A function whose last instruction is a call is told from one that returns by a word behind the call
+  that is no instruction, with a function opening right behind it (clang keeps the distance to the GOT there in
+  front of a 32-bit function). The walk that decides whether a function returns ended undecided at that word, so
+  a function ending in a call through a pointer (`dropbear_exit`) was taken to return and its callers ran on into
+  the next function. A call to the function right behind that word does not count. *dropbear 2018.76, ppc32 clang
+  -O2 of 2018 (the pair attached to #490): `constant_time_memcmp` is found, `expand_homedir_path` ends where it should.
+  On the 1,418 gcc 13 and clang 18 builds no function start changes; 8 clang ppc32 builds lose 64 dead
+  instructions behind calls to `dropbear_close`, `Exit`, `quit` and `less_exit`, none of which returns. The 533
+  samples are unchanged.* (#495)
 
 ### Security
 
 ### Compatibility
+- Recovery output moves on PowerPC functions whose last instruction is a call followed by a word that is no
+  instruction, with a function opening behind it (#495): their callers end at the call, dead code behind it is no
+  longer decoded, and a function start the caller ran into can appear.
 
 ## [v7.0.0] - 2026-12-18
 
