@@ -640,6 +640,68 @@ class PpcCallTest(unittest.TestCase):
         self.assertEqual(report.getFunction(self.BASE + 0x28).num_instructions, len(dispatch) + len(cases) + 1)
         self.assertEqual(len(list(report.getFunctions())), 2)
 
+    # gcc -O0, ppc64le: index and table entry go through f0 on their way from one register to the next
+    FLOAT_MOVE_DISPATCH = (
+        MFLR_R0,
+        0xF8010010,
+        0xF821FF91,
+        0x48000015,  # bl .+0x14
+        0x38210070,
+        0xE8010010,
+        0x7C0803A6,
+        BLR,
+        0xF821FF01,  # +0x20: stdu r1, -0x100(r1); stw r3, 0xc0(r1); lwz r9, 0xc0(r1)
+        0x906100C0,
+        0x812100C0,
+        0x2B890008,  # cmplwi cr7, r9, 8; bgt cr7, (exit)
+        0x419D009C,
+        0x79290020,  # clrldi r9, r9, 32; std r9, 0xc8(r1); lfd f0, 0xc8(r1); stfd f0, 0xc8(r1)
+        0xF92100C8,
+        0xC80100C8,
+        0xD80100C8,
+        0xE8E100C8,  # ld r7, 0xc8(r1); sldi r10, r7, 2
+        0x78EA1764,
+        0x3D001000,  # lis r8, 0x1000; addi r9, r8, 0xd4: the table
+        0x392800D4,
+        0x7D2A4A14,  # add r9, r10, r9; lwz r10, 0(r9)
+        0x81490000,
+        0x3CE01000,
+        0x392700D4,
+        0x7D4A07B4,  # extsw r10, r10; std r10, 0xc8(r1); lfd f0, 0xc8(r1); stfd f0, 0xc8(r1)
+        0xF94100C8,
+        0xC80100C8,
+        0xD80100C8,  # +0x70
+        0xE90100C8,  # ld r8, 0xc8(r1); add r9, r8, r9; mtctr r9; bctr
+        0x7D284A14,
+        0x7D2903A6,
+        0x4E800420,
+        *(word for case in range(9) for word in (0x38600000 | case, 0x48000044 - 8 * case)),  # li r3, case; b (exit)
+        0x38210100,  # addi r1, r1, 0x100; blr
+        BLR,
+        *(0xFFFFFFB0 + 8 * case for case in range(9)),
+    )
+
+    def _dispatchLength(self, words):
+        report = Disassembler(SmdaConfig()).disassembleBuffer(
+            b"".join(word.to_bytes(4, "big") for word in words), self.BASE, 64, architecture="ppc"
+        )
+        return report.getFunction(self.BASE + 0x20).num_instructions
+
+    def testAValueStoredBackByTheFloatRegisterThatLoadedItIsFollowed(self):
+        self.assertEqual(self._dispatchLength(self.FLOAT_MOVE_DISPATCH), 45)
+
+    def testAFloatRegisterStoringSomethingElseEndsTheWalk(self):
+        words = list(self.FLOAT_MOVE_DISPATCH)
+        words[28] = 0xD82100C8  # stfd f1, 0xc8(r1)
+        self.assertEqual(self._dispatchLength(words), 27)
+        # the entry kept at 0xd0(r1), where f0 stores what it loaded from 0xc8(r1)
+        words[26], words[28], words[29] = 0xF94100D0, 0xD80100D0, 0xE90100D0
+        self.assertEqual(self._dispatchLength(words), 27)
+        # lfs f0, 0xc8(r1); stfs f0, 0xc8(r1): a single, rounded on its way
+        words = list(self.FLOAT_MOVE_DISPATCH)
+        words[27], words[28] = 0xC00100C8, 0xD00100C8
+        self.assertEqual(self._dispatchLength(words), 27)
+
     def testABranchBehindTheBoundThatGoesByNoCompareHidesIt(self):
         # between the check and the dispatch a branch on what `andi.` left in cr0: whether that
         # says something about the index is not known, the table is left alone
