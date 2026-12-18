@@ -71,6 +71,22 @@ past roughly six lines it belongs in the PR the entry links.
 ## [Unreleased]
 
 ### Added
+
+### Changed
+
+### Deprecated
+
+### Removed
+
+### Fixed
+
+### Security
+
+### Compatibility
+
+## [v7.0.0] - 2026-12-18
+
+### Added
 - **(ppc)** PowerPC backend: `ppc` (big endian) and `ppcle` reports for 32- and 64-bit ELF files (32-bit SysV,
   64-bit ELFv1 and ELFv2) and for buffers, which are routed there when they are dense in `blr` words. Function
   starts come from the entry point, call targets, symbols, the `.opd` descriptors of ELFv1 (a function is where its
@@ -98,10 +114,6 @@ past roughly six lines it belongs in the PR the entry links.
   image, which is tens of megabytes per function once a large `.noptrbss` sits behind the tables. *One 7 MB ppc64
   Go binary with 7,090 functions: 177 s in the name reader alone before, 43 s for the whole analysis after; names unchanged.*
 
-### Deprecated
-
-### Removed
-
 ### Fixed
 - **(mips)** More switch dispatches resolved. A `jr` that several table loads branch to (printf in busybox and
   uClibc) took the table of the first way decoded; it is asked again for each way in. Where ways meet, a
@@ -111,12 +123,14 @@ past roughly six lines it belongs in the PR the entry links.
   the table. *On the 213 binaries with symbols: 27,669 more instructions decoded inside known functions, none
   lost, 4 false starts fewer (Lua's interpreter loop at clang -O0), no start missed that was found before.*
 
-### Security
-
 ### Compatibility
-- No compatibility constant moves and x86, CIL, ARM, AArch64 and MIPS output is unchanged (bundled fixtures:
-  same blocks, references and hashes). PowerPC ELF files and buffers dense in `blr` words, which came back as an
-  error report naming the instruction set, now come back as `ppc` / `ppcle` reports.
+- None of the three constants moves; escaped-block shingles, minhashes and `pic_hash` values of x86 and CIL
+  functions are unchanged. x86, CIL, ARM and AArch64 output is unchanged (bundled fixtures: same blocks,
+  references and hashes).
+- Recovery output moves on MIPS binaries with switch dispatches (#489): function starts stay, more instructions
+  are decoded inside them, and some false starts in code that used to stay undecoded go away.
+- PowerPC ELF files and buffers dense in `blr` words, which came back as an error report naming the instruction
+  set, now come back as `ppc` / `ppcle` reports.
 
 ## [v6.0.0] - 2026-12-17
 
@@ -1503,7 +1517,8 @@ the very bottom predate versioned releases entirely.
  * 2018-11-26: Better handling of multibyte NOPs, ELF loader now provides base addr.
  * 2018-09-28: We now have functional PE/ELF loaders.
 
-[Unreleased]: https://github.com/danielplohmann/smda/compare/v6.0.0...HEAD
+[Unreleased]: https://github.com/danielplohmann/smda/compare/v7.0.0...HEAD
+[v7.0.0]: https://github.com/danielplohmann/smda/compare/v6.0.0...v7.0.0
 [v6.0.0]: https://github.com/danielplohmann/smda/compare/v5.2.1...v6.0.0
 [v5.2.1]: https://github.com/danielplohmann/smda/compare/v5.2.0...v5.2.1
 [v5.2.0]: https://github.com/danielplohmann/smda/compare/v5.1.1...v5.2.0
