@@ -79,6 +79,11 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+- **(ppc)** A value gcc -O0 moves through a float register (`std`, `lfd f0`, `stfd f0`, `ld` on one stack slot,
+  seen for the index and the entry of a switch on ppc64le) is followed: a `stfd` right behind the `lfd` of the
+  same register from the same place stores back what it loaded. *busybox 1.20.2, ppc64le gcc -O0 of 2018 (the
+  pair attached to #490): 17 starts inside functions gone, none missed, 15,927 more instructions inside 67
+  functions, none lost. The 1,418 gcc 13 and clang 18 builds do not have the form and are unchanged.*
 
 ### Security
 

@@ -301,6 +301,17 @@ class PpcSliceEvaluator(SliceEvaluator):
             if not all(self._followed(slot) for slot in leaves(expr, "m", set())):
                 raise Unresolvable("call may write the slot")
             return expr
+        behind = self._behind
+        # gcc -O0 moves a doubleword through a float register: `lfd f0, D(r1); stfd f0, D(r1)`
+        # stores back what it has just loaded. Only the `lfd` right in front counts, also where
+        # a walk does not say what lies behind
+        if (
+            word >> 26 == 54
+            and behind is not None
+            and behind[0] + behind[1] == address
+            and self._disassembler.wordAt(behind[0]) == word ^ (4 << 26)
+        ):
+            return expr
         expr = self._frameWrites(word, expr)
         hit = [register for register in writtenRegisters(word) if ("r", register) in live]
         if not hit:
