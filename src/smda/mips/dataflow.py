@@ -20,7 +20,14 @@ Expressions are small tuples:
     ("shl", a, k), ("and", a, m)  scaling, a mask
     ("sx", a)                     the low 32 bits, sign-extended (a 32-bit result on mips64)
     ("ld", address, size, signed) a load from the image
+
+The helpers over these tuples are the ones of smda.common.slicing. The walk is not: the shared
+one follows one path to a table and takes its bound from a compare on it. This one goes up every
+way in and keeps what they agree on, because it also has to name the target of each `jalr $t9`
+and to read tables no compare bounds.
 """
+
+from smda.common.slicing import INDEX, Unresolvable, leaves, mentions, size, substitute
 
 from .definitions import (
     ADDU_GP_GP_T9,
@@ -67,7 +74,7 @@ _MAX_BODY = 1 << 18
 _OPEN = object()
 _MIN_OPEN_ENTRIES = 4
 _FRAME = (REG_SP, REG_FP)
-_INDEX = ("i",)
+_PLACES = ("r", "s", "a")
 # places setting one register or slot that are looked at for a switch table
 _MAX_STORES = 8
 _WRITTEN_STEPS = 256
@@ -244,11 +251,7 @@ def _recordDataRef(disassembler, state, address, value):
         state.addDataRef(address, value)
 
 
-class _Unresolvable(Exception):
-    pass
-
-
-class _Dead(_Unresolvable):
+class _Dead(Unresolvable):
     """The walk went back over a call that never returns."""
 
 
@@ -256,44 +259,12 @@ class _Known(Exception):
     """One way to a shared jump reads the table another way there has brought already."""
 
 
-def _substitute(expr, leaf, value):
-    if expr == leaf:
-        return value
-    kind = expr[0]
-    if kind in ("add", "or"):
-        return (kind, _substitute(expr[1], leaf, value), _substitute(expr[2], leaf, value))
-    if kind in ("shl", "and", "ld"):
-        return (kind, _substitute(expr[1], leaf, value), *expr[2:])
-    if kind == "sx":
-        return (kind, _substitute(expr[1], leaf, value))
-    return expr
-
-
-def _leaves(expr, found, budget=None):
+def _places(expr, limit=_MAX_NODES):
     """The registers and slots `expr` reads. No table address takes more than `_MAX_NODES`
     operations, and `addu $v0, $v0, $v0` in a row would double the expression each time."""
-    if budget is None:
-        budget = [_MAX_NODES]
-    budget[0] -= 1
-    if budget[0] < 0:
-        raise _Unresolvable
-    kind = expr[0]
-    if kind in ("r", "s", "a"):
-        found.add(expr)
-    elif kind in ("add", "or"):
-        _leaves(expr[1], found, budget)
-        _leaves(expr[2], found, budget)
-    elif kind in ("shl", "and", "ld", "sx"):
-        _leaves(expr[1], found, budget)
-    return found
-
-
-def _isSmall(expr):
-    try:
-        _leaves(expr, set())
-    except _Unresolvable:
-        return False
-    return True
+    if size(expr) > limit:
+        raise Unresolvable
+    return leaves(expr, _PLACES, set())
 
 
 def _scaledOperands(expr, found):
@@ -313,23 +284,12 @@ def _indexedLoad(expr):
     """The innermost load whose address depends on the index: the table read."""
     kind = expr[0]
     if kind == "ld":
-        return _indexedLoad(expr[1]) or (expr if _mentionsIndex(expr[1]) else None)
+        return _indexedLoad(expr[1]) or (expr if mentions(expr[1], INDEX) else None)
     if kind in ("add", "or"):
         return _indexedLoad(expr[1]) or _indexedLoad(expr[2])
     if kind in ("shl", "and", "sx"):
         return _indexedLoad(expr[1])
     return None
-
-
-def _mentionsIndex(expr):
-    kind = expr[0]
-    if kind == "i":
-        return True
-    if kind in ("add", "or"):
-        return _mentionsIndex(expr[1]) or _mentionsIndex(expr[2])
-    if kind in ("shl", "and", "ld", "sx"):
-        return _mentionsIndex(expr[1])
-    return False
 
 
 class SliceEvaluator:
@@ -351,7 +311,7 @@ class SliceEvaluator:
                 return None
             slot = self._evaluate(expr[1], None) if expr[0] == "ld" else None
             return self._evaluate(expr, None), slot
-        except _Unresolvable:
+        except Unresolvable:
             return None
 
     def dispatch(self, state, address, register, via=None):
@@ -377,7 +337,7 @@ class SliceEvaluator:
                 for scaled in _scaledOperands(expr, []):
                     operand = scaled[1]
                     if operand[0] == "ld" and fc_manager.isWritable(self._evaluate(operand[1], None)):
-                        expr, bound = _substitute(expr, scaled, ("shl", _INDEX, scaled[2])), _OPEN
+                        expr, bound = substitute(expr, scaled, ("shl", INDEX, scaled[2])), _OPEN
                         self._open_limit = _MAX_ENTRIES
                         break
             table = _indexedLoad(expr)
@@ -403,7 +363,7 @@ class SliceEvaluator:
                 for index in range(self._open_limit):
                     try:
                         target = self._evaluate(expr, index)
-                    except _Unresolvable:
+                    except Unresolvable:
                         break
                     # nor is an opening the next function's where the entry points right at it
                     # (a table of the next function points past its prologue) or where a later
@@ -460,7 +420,7 @@ class SliceEvaluator:
             return targets, self._evaluate(table[1], 0), table[2] * entries
         except _Known:
             return [], None, 0
-        except _Unresolvable:
+        except Unresolvable:
             return None
 
     def _inFunction(self, target, address):
@@ -474,7 +434,7 @@ class SliceEvaluator:
         for later in range(index + 1, index + 65):
             try:
                 target = self._evaluate(expr, later)
-            except _Unresolvable:
+            except Unresolvable:
                 return 0
             if target % INSTRUCTION_SIZE or target < low or not self._d.fc_manager.isCodeAddress(target):
                 return 0
@@ -512,7 +472,7 @@ class SliceEvaluator:
             return expr[1] & mask
         if kind == "i":
             if index is None:
-                raise _Unresolvable
+                raise Unresolvable
             return index
         if kind == "add":
             return (self._evaluate(expr[1], index) + self._evaluate(expr[2], index)) & mask
@@ -533,12 +493,12 @@ class SliceEvaluator:
             address = self._evaluate(expr[1], index)
             if index is None and not self._d.fc_manager.isLoadTimeConstant(address, self._gp):
                 # a variable, not a GOT entry: what the file holds there is only its initial value
-                raise _Unresolvable
+                raise Unresolvable
             value = self._d.valueAt(address, expr[2], expr[3])
             if value is None:
-                raise _Unresolvable
+                raise Unresolvable
             return value & mask
-        raise _Unresolvable
+        raise Unresolvable
 
     # --- the backward walk -----------------------------------------------------
     def _slice(self, state, address, register, via=None):
@@ -558,7 +518,7 @@ class SliceEvaluator:
         if (state.slice_steps if via is None else state.via_steps) > _FUNCTION_STEPS:
             # hostile code can make every walk run its budget dry: one function gets so many,
             # and as many again for the walks from a shared jump
-            raise _Unresolvable
+            raise Unresolvable
         try:
             start = (address, ("r", register), (), ())
             self._shared = via and address
@@ -570,15 +530,15 @@ class SliceEvaluator:
                     befores = [at for at in state.code_refs_to[start[0]] if at in state.instruction_start_bytes]
                     if len(befores) != 1:
                         # a case found since then lands between the meeting and the jump
-                        raise _Unresolvable
+                        raise Unresolvable
                     start = self._step(befores[0], *start)
-                    _leaves(start[1], set())
+                    _places(start[1])
                 if start[1][0] not in ("r", "s"):
                     # the table is read behind the meeting: one switch, whichever way it is reached
-                    raise _Unresolvable
+                    raise Unresolvable
                 start = self._step(source, *start)
             result = self._walk(*start, window=_WINDOW)
-        except _Unresolvable:
+        except Unresolvable:
             result = None
         finally:
             steps = self._steps - self._skipped - allowance
@@ -591,7 +551,7 @@ class SliceEvaluator:
             result = None
         if result is None:
             if len(self._open) != 1:
-                raise _Unresolvable from None
+                raise Unresolvable from None
             expr, self._open_limit = self._open.popitem()
             if self._any_path and self._open_limit == _MAX_ENTRIES:
                 state.open_tables.add(expr)
@@ -604,8 +564,8 @@ class SliceEvaluator:
         if self._open is None or expr[0] == "c" or self._gp is None and ("r", REG_GP) in leaves:
             return
         for scaled in _scaledOperands(expr, []):
-            indexed = _substitute(expr, scaled, ("shl", ("i",), scaled[2]))
-            if not _leaves(indexed, set()) and _indexedLoad(indexed) is not None:
+            indexed = substitute(expr, scaled, ("shl", INDEX, scaled[2]))
+            if not _places(indexed) and _indexedLoad(indexed) is not None:
                 # an index that is the low bits of something cannot run past them
                 mask = scaled[1][2] if scaled[1][0] == "and" else -1
                 limit = mask + 1 if 0 < mask < _MAX_ENTRIES and not mask & (mask + 1) else _MAX_ENTRIES
@@ -676,8 +636,8 @@ class SliceEvaluator:
         return None if first < cursor <= written_at else value
 
     def _storesTo(self, word, slot):
-        size = _STORES.get(word >> 26)
-        return size and rs_field(word) == slot[1] and -size < signed16(word) - slot[2] < self._d.pointer_size
+        width = _STORES.get(word >> 26)
+        return width and rs_field(word) == slot[1] and -width < signed16(word) - slot[2] < self._d.pointer_size
 
     def _goesOn(self):
         """Whether the walk may go on where it used to end: what it takes from there is not on
@@ -709,7 +669,7 @@ class SliceEvaluator:
                 result = self._walk(*self._step(address, address + INSTRUCTION_SIZE, leaf, (), ()), window=_WINDOW)
             if result is not None and result[1] is None:
                 return self._evaluate(result[0], None)
-        except _Unresolvable:
+        except Unresolvable:
             pass
         finally:
             self._written_steps = self._steps - (_MAX_STEPS - _WRITTEN_STEPS)
@@ -809,11 +769,13 @@ class SliceEvaluator:
             return low <= directTarget(word, address) < high
         return flow in (0, FLOW_RETURN)
 
-    def _settle(self, expr):
+    def _settle(self, expr, leaves):
         """Replace the registers whose value does not depend on the path."""
-        expr = _substitute(expr, ("r", 0), ("c", 0))
-        if self._gp is not None:
-            expr = _substitute(expr, ("r", REG_GP), ("c", self._gp))
+        for register, value in ((0, 0), (REG_GP, self._gp)):
+            leaf = ("r", register)
+            if value is not None and leaf in leaves:
+                expr = substitute(expr, leaf, ("c", value))
+                leaves.discard(leaf)
         return expr
 
     def _walk(self, cursor, expr, guards, conditions, window):
@@ -826,15 +788,15 @@ class SliceEvaluator:
         state = self._state
         while True:
             window -= 1
-            expr = self._settle(expr)
-            leaves = _leaves(expr, set(), [self._nodes])
+            leaves = _places(expr, self._nodes)
             if window < 0:
-                raise _Unresolvable
+                raise Unresolvable
+            expr = self._settle(expr, leaves)
             # a table index is left alone: a switch on a value the function keeps still has
             # its other cases in the code
             scaled = set()
             for operand in _scaledOperands(expr, []):
-                _leaves(operand, scaled)
+                scaled |= _places(operand)
             for leaf in leaves:
                 if leaf[1] in _KEPT[leaf[0]] and leaf not in scaled:
                     constant = self._keptConstant(leaf, cursor)
@@ -843,22 +805,22 @@ class SliceEvaluator:
                             self._reached[leaf] = self._reachingConstant(leaf, cursor)
                         constant = self._reached[leaf]
                     if constant is not None:
-                        expr = _substitute(expr, leaf, ("c", constant))
-                        leaves = _leaves(expr, set())
+                        expr = substitute(expr, leaf, ("c", constant))
+                        leaves = _places(expr)
             for guard, bound in guards:
-                indexed = _substitute(expr, guard, _INDEX)
+                indexed = substitute(expr, guard, INDEX)
                 if indexed == expr and guard[0] == "and":
                     # the check is on the zero-extended value, the index the value itself
                     # where the compiler knows it to fit
-                    indexed = _substitute(expr, guard[1], _INDEX)
+                    indexed = substitute(expr, guard[1], INDEX)
                 elif indexed == expr and guard[0] == "ld":
                     # checked as loaded by `lw`, indexed as loaded by `lwu`
-                    indexed = _substitute(expr, (*guard[:3], not guard[3]), _INDEX)
-                if indexed != expr or guard == _INDEX:
+                    indexed = substitute(expr, (*guard[:3], not guard[3]), INDEX)
+                if indexed != expr or guard == INDEX:
                     # the nearest check that bounds a part of the expression makes that part
                     # the index; how the index came about no longer matters
-                    expr, guards = indexed, ((_INDEX, bound),)
-                    leaves = _leaves(expr, set())
+                    expr, guards = indexed, ((INDEX, bound),)
+                    leaves = _places(expr)
                     if not leaves:
                         return expr, bound
                     break
@@ -875,19 +837,19 @@ class SliceEvaluator:
             at_entry = cursor == state.start_addr and ("r", REG_T9) in leaves
             if not predecessors or at_entry:
                 if not at_entry:
-                    raise _Unresolvable
+                    raise Unresolvable
                 # an abicalls function is entered with its own address in t9, also where it
                 # calls itself or loops back to its first instruction
-                expr = _substitute(expr, ("r", REG_T9), ("c", cursor))
+                expr = substitute(expr, ("r", REG_T9), ("c", cursor))
                 for guard, bound in guards:
-                    indexed = _substitute(expr, guard, _INDEX)
-                    if not _leaves(indexed, set()):
+                    indexed = substitute(expr, guard, INDEX)
+                    if not _places(indexed):
                         return indexed, bound
-                if not _leaves(expr, set()):
+                if not _places(expr):
                     return expr, None
                 if self._open is not None:
-                    self._noteOpenTable(expr, _leaves(expr, set()))
-                raise _Unresolvable
+                    self._noteOpenTable(expr, _places(expr))
+                raise Unresolvable
             if len(predecessors) > 1 and self._reaching:
                 # where ways meet, a register every one of them set to the same constant
                 settled = expr
@@ -899,7 +861,7 @@ class SliceEvaluator:
                             )
                         constant = self._reached[leaf, cursor]
                         if constant is not None:
-                            settled = _substitute(settled, leaf, ("c", constant))
+                            settled = substitute(settled, leaf, ("c", constant))
                 if settled != expr:
                     expr = settled
                     window += 1
@@ -911,7 +873,7 @@ class SliceEvaluator:
                         result = self._walk(*self._step(predecessor, cursor, expr, guards, conditions), window=window)
                     except _Dead:
                         continue
-                    except _Unresolvable:
+                    except Unresolvable:
                         # a switch reads one table whichever way it is reached, so the ways
                         # that can be followed speak for the ones that cannot
                         if not self._any_path or self._steps > _MAX_STEPS:
@@ -920,7 +882,7 @@ class SliceEvaluator:
                     if result is not None:
                         results.add(result)
                 if len(results) != 1:
-                    raise _Unresolvable
+                    raise Unresolvable
                 return results.pop()
             cursor, expr, guards, conditions = self._step(predecessors[0], cursor, expr, guards, conditions)
 
@@ -928,12 +890,12 @@ class SliceEvaluator:
         """Take the walk back over the instruction at `address`, which ran before `successor`."""
         self._steps += 1
         if self._steps > _MAX_STEPS:
-            raise _Unresolvable
+            raise Unresolvable
         d = self._d
         state = self._state
         word = d.wordAt(address)
         if word is None:
-            raise _Unresolvable
+            raise Unresolvable
         before = address - INSTRUCTION_SIZE
         owner = d.wordAt(before) if before in state.instruction_start_bytes else None
         owner_flow = flowOf(owner) if owner is not None else 0
@@ -944,14 +906,14 @@ class SliceEvaluator:
             if before in state.dead_calls:
                 # and did not come back: the code behind it is on no way to here
                 raise _Dead
-            for leaf in _leaves(expr, set()):
+            for leaf in _places(expr):
                 kept = leaf[0] != "r" or leaf[1] in CALLEE_SAVED
                 if not kept and not (self._callKeeps(before, leaf[1]) and self._goesOn()):
-                    raise _Unresolvable
+                    raise Unresolvable
             guards = tuple(
                 guard
                 for guard in guards
-                if all(leaf[0] != "r" or leaf[1] in CALLEE_SAVED for leaf in _leaves(guard[0], set()))
+                if all(leaf[0] != "r" or leaf[1] in CALLEE_SAVED for leaf in _places(guard[0]))
             )
             conditions = tuple(condition for condition in conditions if condition[0] in CALLEE_SAVED)
         if not (owner_flow == FLOW_COND and isLikely(owner) and successor == address + INSTRUCTION_SIZE):
@@ -1044,24 +1006,23 @@ class SliceEvaluator:
             width = rd_field(word) + (33 if word & 0x3F == 0x01 else 1)
             value = ("and", ("r", rs), (1 << width) - 1)
         elif opcode in _LOADS:
-            size, signed = _LOADS[opcode]
             if rs in frame:
                 value = ("s", rs, signed16(word))
             else:
-                value = ("ld", ("add", ("r", rs), ("c", signed16(word))), size, signed)
+                value = ("ld", ("add", ("r", rs), ("c", signed16(word))), *_LOADS[opcode])
         elif opcode in _STORES and rs in frame:
             source = ("r", rt)
             for kind in ("s", "a"):
                 slot = (kind, rs, signed16(word))
-                expr = _substitute(expr, slot, source)
-                guards = tuple((_substitute(guard, slot, source), bound) for guard, bound in guards)
+                expr = substitute(expr, slot, source)
+                guards = tuple((substitute(guard, slot, source), bound) for guard, bound in guards)
             return expr, guards, conditions
         if written == 0:
             return expr, guards, conditions
 
         if written < 0:
             # an encoding nobody modelled
-            raise _Unresolvable
+            raise Unresolvable
         if written in frame:
             # the frame moved under the slots the walk carries: by a constant they are found
             # again, the frame's opening included, but what the function keeps in a slot of
@@ -1069,16 +1030,16 @@ class SliceEvaluator:
             moved = signed16(word) if opcode in (_OP_ADDIU, _OP_DADDIU) and rs == written else None
 
             def rebased(carried):
-                slots = [leaf for leaf in _leaves(carried, set()) if leaf[0] != "r" and leaf[1] == written]
+                slots = [leaf for leaf in _places(carried) if leaf[0] != "r" and leaf[1] == written]
                 if moved is None:
                     return None if slots else carried
                 for slot in sorted(slots, key=lambda slot: (slot[0] == "s", -slot[2] if moved > 0 else slot[2])):
-                    carried = _substitute(carried, slot, ("a", written, slot[2] + moved))
+                    carried = substitute(carried, slot, ("a", written, slot[2] + moved))
                 return carried
 
             expr = rebased(expr)
             if expr is None:
-                raise _Unresolvable
+                raise Unresolvable
             guards = tuple(
                 (guard, bound) for guard, bound in ((rebased(guard), bound) for guard, bound in guards) if guard
             )
@@ -1095,14 +1056,14 @@ class SliceEvaluator:
                 found.append(guard)
         conditions = tuple(remaining)
         if value is None:
-            if target in _leaves(expr, set()):
-                raise _Unresolvable
-            guards = tuple(guard for guard in guards if target not in _leaves(guard[0], set()))
+            if target in _places(expr):
+                raise Unresolvable
+            guards = tuple(guard for guard in guards if target not in _places(guard[0]))
         else:
-            expr = _substitute(expr, target, value)
-            guards = tuple((_substitute(guard, target, value), bound) for guard, bound in guards)
+            expr = substitute(expr, target, value)
+            guards = tuple((substitute(guard, target, value), bound) for guard, bound in guards)
             # a check on something that doubles with every step is no bound check
-            guards = tuple(guard for guard in guards if _isSmall(guard[0]))
+            guards = tuple(guard for guard in guards if size(guard[0]) <= _MAX_NODES)
         # what a bound check compares is the register as it was before this instruction
         return expr, (*guards, *found), conditions
 

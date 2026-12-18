@@ -37,7 +37,11 @@ class Unresolvable(Exception):
 def mentions(expr, leaf):
     if expr == leaf:
         return True
-    return expr[0] not in _LEAF_KINDS and any(isinstance(part, tuple) and mentions(part, leaf) for part in expr[1:])
+    if expr[0] not in _LEAF_KINDS:
+        for part in expr[1:]:
+            if isinstance(part, tuple) and mentions(part, leaf):
+                return True
+    return False
 
 
 def substitute(expr, leaf, value):
@@ -45,21 +49,30 @@ def substitute(expr, leaf, value):
         return value
     if expr[0] in _LEAF_KINDS:
         return expr
-    return (expr[0], *(substitute(part, leaf, value) if isinstance(part, tuple) else part for part in expr[1:]))
+    parts = [expr[0]]
+    for part in expr[1:]:
+        parts.append(substitute(part, leaf, value) if isinstance(part, tuple) else part)
+    return tuple(parts)
 
 
-def leaves(expr, kind, found):
-    if expr[0] == kind:
+def leaves(expr, kinds, found):
+    """The leaves of `expr` of a kind in `kinds`, added to `found`."""
+    if expr[0] in kinds:
         found.add(expr)
     elif expr[0] not in _LEAF_KINDS:
         for part in expr[1:]:
             if isinstance(part, tuple):
-                leaves(part, kind, found)
+                leaves(part, kinds, found)
     return found
 
 
 def size(expr):
-    return 1 if expr[0] in _LEAF_KINDS else 1 + sum(size(part) for part in expr[1:] if isinstance(part, tuple))
+    count = 1
+    if expr[0] not in _LEAF_KINDS:
+        for part in expr[1:]:
+            if isinstance(part, tuple):
+                count += size(part)
+    return count
 
 
 def reaches(state, source, address, limit, seen=None):
@@ -120,7 +133,7 @@ def frameFloor(instructions, frame_pointers=()):
 
 
 def free(expr):
-    return bool(leaves(expr, "r", set()) or leaves(expr, "m", set()))
+    return bool(leaves(expr, ("r",), set()) or leaves(expr, ("m",), set()))
 
 
 def indexedLoad(expr):
@@ -445,7 +458,7 @@ class SliceEvaluator:
         one straight way that gives the value, and that way has to lead to the dispatch."""
         self._keeping = True
         try:
-            for leaf in leaves(expr, "r", set()) | leaves(expr, "m", set()):
+            for leaf in leaves(expr, ("r",), set()) | leaves(expr, ("m",), set()):
                 # a write that never gets to the dispatch (an epilogue's reload) does not count
                 writers = [
                     writer

@@ -157,7 +157,7 @@ class ArmSliceEvaluator(SliceEvaluator):
     def _frameWrites(self, insn, base, conditional, expr, written):
         """`expr` past a write to the frame: a whole-slot `str` gives the slot its value, any
         other write to a live slot, or a move of the register it is based on, is not followed."""
-        slots = leaves(expr, "m", set())
+        slots = leaves(expr, ("m",), set())
         if not slots:
             return expr
         if any(slot[1] in written for slot in slots):
@@ -189,7 +189,7 @@ class ArmSliceEvaluator(SliceEvaluator):
 
     def _step(self, insn, expr):
         base, condition, _sets_flags = self._parts
-        live = leaves(expr, "r", set())
+        live = leaves(expr, ("r",), set())
         if base in CALL_BASES or base == "svc":
             if any(leaf[1] in _CALL_CLOBBERED for leaf in live):
                 raise Unresolvable("call")
@@ -197,7 +197,7 @@ class ArmSliceEvaluator(SliceEvaluator):
         conditional = condition is not None and condition != "al"
         written = written_registers(insn, base)
         expr = self._frameWrites(insn, base, conditional, expr, written)
-        live = leaves(expr, "r", set())
+        live = leaves(expr, ("r",), set())
         hit = {name for name in written if ("r", name) in live}
         if not hit:
             return expr

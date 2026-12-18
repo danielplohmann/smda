@@ -130,7 +130,7 @@ class SliceEvaluator(_SliceEvaluator):
     def _frameWrites(self, insn, expr, written_families):
         """`expr` past a write to the frame: a whole-slot `mov` gives the slot its value, any other
         write to a live slot, or a move of the register it is based on, is not followed."""
-        slots = leaves(expr, "m", set())
+        slots = leaves(expr, ("m",), set())
         if not slots:
             return expr
         if insn.mnemonic == "enter":
@@ -206,7 +206,7 @@ class SliceEvaluator(_SliceEvaluator):
     def _step(self, insn, expr):
         """`expr` in terms of the state in front of `insn`."""
         mnemonic = insn.mnemonic
-        live = leaves(expr, "r", set())
+        live = leaves(expr, ("r",), set())
         if (
             mnemonic == "pop"
             and insn.operands[0].type == X86_OP_REG
@@ -221,7 +221,7 @@ class SliceEvaluator(_SliceEvaluator):
                 return substitute(expr, ("r", thunk[0]), ("c", thunk[1]))
             if any(leaf[1] in self._clobbered for leaf in live):
                 raise Unresolvable("call")
-            if any(slot[1] == "rsp" for slot in leaves(expr, "m", set())):
+            if any(slot[1] == "rsp" for slot in leaves(expr, ("m",), set())):
                 raise Unresolvable("call under a stack-pointer slot")
             return expr
         if mnemonic in _IMPLICIT_WRITERS and live:
@@ -236,7 +236,7 @@ class SliceEvaluator(_SliceEvaluator):
         expr = self._frameWrites(insn, expr, written_families)
         if mnemonic == "lea":
             self._stored_through -= written_families
-        live = leaves(expr, "r", set())
+        live = leaves(expr, ("r",), set())
         operands = insn.operands
         destination = operands[0] if operands else None
         hit = {family for family in written_families if ("r", family) in live}

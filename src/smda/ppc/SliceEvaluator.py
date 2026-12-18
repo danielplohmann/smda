@@ -251,7 +251,7 @@ class PpcSliceEvaluator(SliceEvaluator):
     def _frameWrites(self, word, expr):
         """`expr` past a write to the frame: a whole-slot store gives the slot its value, any
         other write to a live slot, or a move of the register it is based on, is not followed."""
-        slots = leaves(expr, "m", set())
+        slots = leaves(expr, ("m",), set())
         if not slots:
             return expr
         written = writtenRegisters(word)
@@ -291,14 +291,14 @@ class PpcSliceEvaluator(SliceEvaluator):
 
     def _step(self, insn, expr):
         address, word = insn
-        live = leaves(expr, "r", set())
+        live = leaves(expr, ("r",), set())
         if flowOf(word) in CALLS or word == SC:
             if getPcSkip(word, self._disassembler.wordAt, address):
                 # position-independent code reading its own address
                 return substitute(expr, ("r", REG_LR), ("c", address + INSTRUCTION_SIZE))
             if any(leaf[1] in CALL_CLOBBERED for leaf in live):
                 raise Unresolvable("call")
-            if not all(self._followed(slot) for slot in leaves(expr, "m", set())):
+            if not all(self._followed(slot) for slot in leaves(expr, ("m",), set())):
                 raise Unresolvable("call may write the slot")
             return expr
         expr = self._frameWrites(word, expr)
