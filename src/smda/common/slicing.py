@@ -22,6 +22,7 @@ import logging
 from bisect import bisect_left
 from math import inf
 from operator import itemgetter
+from typing import Literal
 
 LOGGER = logging.getLogger(__name__)
 
@@ -61,11 +62,14 @@ def size(expr):
     return 1 if expr[0] in _LEAF_KINDS else 1 + sum(size(part) for part in expr[1:] if isinstance(part, tuple))
 
 
-def reaches(state, source, address, limit):
+def reaches(state, source, address, limit, seen=None):
     """Whether control gets from `source` to `address` over the code decoded so far; None if
-    more than `limit` instructions lie on the ways out of `source`."""
+    more than `limit` instructions lie on the ways out of `source`. A set given as `seen`
+    is filled with the instructions looked at."""
     code_refs_from = state.code_refs_from
-    seen = {source}
+    if seen is None:
+        seen = set()
+    seen.add(source)
     pending = [source]
     while pending:
         for destination in code_refs_from.get(pending.pop(), ()):
@@ -186,6 +190,8 @@ class SliceEvaluator:
     WINDOW = 40
     FAR_WINDOW = 160
     REACH = 4096
+    #: byte order of what a load reads from the image
+    BYTEORDER: Literal["little", "big"] = "little"
 
     def __init__(self, disassembler, bitness):
         self._disassembler = disassembler
@@ -242,7 +248,7 @@ class SliceEvaluator:
             address = self._evaluate(expr[1], index) & self._mask
             raw = self._read(address, expr[2])
             self._reads.append((address, expr[2]))
-            return int.from_bytes(raw, "little", signed=expr[3])
+            return int.from_bytes(raw, self.BYTEORDER, signed=expr[3])
         raise Unresolvable(kind)
 
     def resolve(self, jump_instruction, state, is_code_pointer, ends_masked_table=None):
@@ -284,9 +290,7 @@ class SliceEvaluator:
                     current = len(farther)
                 current -= 1
                 if current == position and not self._masked:
-                    if not mentions(expr, key):
-                        raise Unresolvable("index not the bounded value")
-                    expr = substitute(expr, key, INDEX)
+                    expr, current = self._bind(way, current, key, expr)
                     continue
                 insn = self._decode(*way[current][:3])
                 if insn is None:
@@ -338,6 +342,34 @@ class SliceEvaluator:
             LOGGER.debug("slice at 0x%x unresolved: %s", address, reason)
             return [], []
 
+    def constant(self, state, address, leaf):
+        """(value, address of the last load behind it or None) of a register or slot in front of
+        the instruction at `address`, where the walk back gets it down to constants and loads
+        from the image; None otherwise."""
+        way = path(state, address, self.WINDOW)[0]
+        self._bounded = self._masked = False
+        self._entries = 0
+        expr = leaf
+        try:
+            for position in range(len(way) - 1, -1, -1):
+                if not free(expr):
+                    break
+                insn = self._decode(*way[position][:3])
+                if insn is None:
+                    raise Unresolvable("decode")
+                self._ahead = way[position + 1 :]
+                self._behind = way[position - 1] if position else None
+                expr = self._advance(insn, expr)
+            if free(expr):
+                expr = self._keep(state, address, expr)
+            if mentions(expr, INDEX):
+                raise Unresolvable("indexed")
+            self._reads = []
+            return self._evaluate(expr, 0) & self._mask, self._reads[-1][0] if self._reads else None
+        except Unresolvable as reason:
+            LOGGER.debug("constant at 0x%x unresolved: %s", address, reason)
+            return None
+
     def _advance(self, insn, expr):
         stepped = self._step(insn, expr)
         if stepped is not expr and size(stepped) > self.MAX_SIZE:
@@ -354,6 +386,16 @@ class SliceEvaluator:
 
     def _writers(self, state, leaf):
         raise Unresolvable(f"unresolved {leaf}")
+
+    def _reaches(self, state, source, address):
+        return reaches(state, source, address, self.REACH)
+
+    def _bind(self, way, position, key, expr):
+        """`expr` with the value the compare at way[position] bounds in `key` made the index,
+        and the position the walk goes on from."""
+        if not mentions(expr, key):
+            raise Unresolvable("index not the bounded value")
+        return substitute(expr, key, INDEX), position
 
     def _onlyBound(self, way, taken, bound):
         """`bound`, made sure nothing bounds the index tighter than what was understood: no
@@ -408,7 +450,7 @@ class SliceEvaluator:
                 writers = [
                     writer
                     for writer in self._writers(state, leaf)
-                    if reaches(state, writer[0], address, self.REACH) is not False
+                    if self._reaches(state, writer[0], address) is not False
                 ]
                 if not writers:
                     raise Unresolvable(f"unresolved {leaf}")

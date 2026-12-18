@@ -26,6 +26,8 @@ from smda.common.Tarjan import Tarjan
 from smda.dalvik.DalvikInstructionEscaper import DalvikInstructionEscaper
 from smda.intel.IntelInstructionEscaper import IntelInstructionEscaper
 from smda.mips.definitions import CALL_MNEMONICS as MIPS_CALL_MNEMONICS
+from smda.ppc.definitions import CALL_MNEMONICS as PPC_CALL_MNEMONICS
+from smda.ppc.definitions import RETURN_MNEMONICS as PPC_RETURN_MNEMONICS
 
 from .SmdaInstruction import SmdaInstruction
 
@@ -287,6 +289,10 @@ class SmdaFunction:
             from smda.mips.MipsInstructionEscaper import MipselInstructionEscaper, MipsInstructionEscaper
 
             return MipsInstructionEscaper if architecture == "mips" else MipselInstructionEscaper
+        if architecture in ("ppc", "ppcle"):
+            from smda.ppc.PpcInstructionEscaper import PpcInstructionEscaper, PpcleInstructionEscaper
+
+            return PpcInstructionEscaper if architecture == "ppc" else PpcleInstructionEscaper
         if architecture == "cil":
             # pulls in dncil, which only a .NET report needs
             from smda.cil.CilInstructionEscaper import CilInstructionEscaper
@@ -335,6 +341,8 @@ class SmdaFunction:
             call_mnemonics = AARCH64_CALL_INS
         elif architecture in ("mips", "mipsel"):
             call_mnemonics = MIPS_CALL_MNEMONICS
+        elif architecture in ("ppc", "ppcle"):
+            call_mnemonics = PPC_CALL_MNEMONICS
         elif architecture == "cil":
             call_mnemonics = {"call", "calli", "callvirt"}
         else:
@@ -364,6 +372,8 @@ class SmdaFunction:
                 for ins in block
                 if ins.mnemonic in ("jr", "jr.hb") and ins.operands == "$ra"
             )
+        if architecture in ("ppc", "ppcle"):
+            return sum(1 for block in self.blocks.values() for ins in block if ins.mnemonic in PPC_RETURN_MNEMONICS)
         if architecture == "aarch64":
             return_mnemonics = AARCH64_RET_INS | AARCH64_EXCEPTION_RETURN_INS
         else:
@@ -401,6 +411,11 @@ class SmdaFunction:
             # a .MIPS.stubs or PLT entry: up to four instructions around a jump through $t9
             return self.num_instructions <= 4 and any(
                 ins.mnemonic in ("jr", "jalr") and ins.operands == "$t9" for ins in self.getInstructions()
+            )
+        if architecture in ("ppc", "ppcle"):
+            # a linker-made call stub: a few instructions around a jump through the count register
+            return self.num_instructions <= 8 and any(
+                ins.mnemonic in ("bctr", "bnectr+") for ins in self.getInstructions()
             )
         if self.num_instructions != 1:
             return False

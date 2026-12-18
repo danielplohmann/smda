@@ -19,6 +19,7 @@ from smda.export.Exporter import Exporter
 from smda.ida.IdaExporter import IdaExporter
 from smda.intel.IntelDisassembler import IntelDisassembler
 from smda.mips.definitions import looksLikeMips
+from smda.ppc.definitions import looksLikePpc
 from smda.SmdaConfig import SmdaConfig
 from smda.utility.DexFileLoader import DexFileLoader
 from smda.utility.ElfFileLoader import ElfFileLoader
@@ -31,6 +32,7 @@ from smda.utility.StringExtractor import extract_strings
 if TYPE_CHECKING:
     from smda.cil.CilDisassembler import CilDisassembler
     from smda.mips.MipsDisassembler import MipsDisassembler
+    from smda.ppc.PpcDisassembler import PpcDisassembler
 
 LOGGER = logging.getLogger(__name__)
 
@@ -38,7 +40,7 @@ LOGGER = logging.getLogger(__name__)
 #: PE resolves to intel here rather than to cil: its CLR metadata is addressed by file
 #: offset, which a mapped image no longer has, so routing a dump there on the strength
 #: of the header alone would lose it.
-_BACKEND_ARCHITECTURES = ("intel", "aarch64", "arm", "mips", "mipsel")
+_BACKEND_ARCHITECTURES = ("intel", "aarch64", "arm", "mips", "mipsel", "ppc", "ppcle")
 
 
 def _peDeclaredArchitecture(file_content: bytes) -> str:
@@ -86,6 +88,20 @@ def _mipsDisassembler(config, architecture):
     return MipsDisassembler(config, big_endian=architecture == "mips")
 
 
+def _backendArchitecture(binary_info):
+    """The architecture to pick the backend by: none where the container is one the PowerPC
+    backend does not read (Mach-O), although its code is PowerPC."""
+    if binary_info.architecture in ("ppc", "ppcle") and not binary_info.has_backend:
+        return ""
+    return binary_info.architecture
+
+
+def _ppcDisassembler(config, architecture):
+    from smda.ppc.PpcDisassembler import PpcDisassembler
+
+    return PpcDisassembler(config, big_endian=architecture == "ppc")
+
+
 class Disassembler:
     def __init__(self, config: Optional[SmdaConfig] = None, backend: Optional[str] = None) -> None:
         if config is None:
@@ -97,6 +113,7 @@ class Disassembler:
                 AArch64Disassembler,
                 ArmDisassembler,
                 MipsDisassembler,
+                PpcDisassembler,
                 CilDisassembler,
                 DalvikDisassembler,
                 Exporter,
@@ -104,7 +121,9 @@ class Disassembler:
         ] = None
         self._explicit_backend = bool(backend)
         self._active_architecture = (
-            backend if backend in ("intel", "aarch64", "arm", "mips", "mipsel", "cil", "dalvik") else None
+            backend
+            if backend in ("intel", "aarch64", "arm", "mips", "mipsel", "ppc", "ppcle", "cil", "dalvik")
+            else None
         )
         if backend == "intel":
             self.disassembler = IntelDisassembler(self.config)
@@ -114,6 +133,8 @@ class Disassembler:
             self.disassembler = ArmDisassembler(self.config)
         elif backend in ("mips", "mipsel"):
             self.disassembler = _mipsDisassembler(self.config, backend)
+        elif backend in ("ppc", "ppcle"):
+            self.disassembler = _ppcDisassembler(self.config, backend)
         elif backend == "cil":
             self.disassembler = _cilDisassembler(self.config)
         elif backend == "dalvik":
@@ -147,6 +168,8 @@ class Disassembler:
             self.disassembler = ArmDisassembler(self.config)
         elif architecture in ("mips", "mipsel"):
             self.disassembler = _mipsDisassembler(self.config, architecture)
+        elif architecture in ("ppc", "ppcle"):
+            self.disassembler = _ppcDisassembler(self.config, architecture)
         elif architecture == "cil":
             self.disassembler = _cilDisassembler(self.config)
         elif architecture == "dalvik":
@@ -302,7 +325,7 @@ class Disassembler:
         try:
             loader = FileLoader(file_path, map_file=True, buffer=buffer, config=self.config)
             binary_info = self._populateBinaryInfo(loader, file_path)
-            self.initDisassembler(binary_info.architecture)
+            self.initDisassembler(_backendArchitecture(binary_info))
             if self.disassembler:
                 self.disassembler.addPdbFile(binary_info, pdb_path)
             smda_report = self._disassemble(binary_info, timeout=self.config.TIMEOUT)
@@ -325,7 +348,7 @@ class Disassembler:
         try:
             loader = MemoryFileLoader(file_content, map_file=True, config=self.config)
             binary_info = self._populateBinaryInfo(loader)
-            self.initDisassembler(binary_info.architecture)
+            self.initDisassembler(_backendArchitecture(binary_info))
             smda_report = self._disassemble(binary_info, timeout=self.config.TIMEOUT)
             if self.config.WITH_STRINGS:
                 go_pclntab_offset = GoSymbolProvider(None).getPcLntabOffset(binary_info)
@@ -392,6 +415,10 @@ class Disassembler:
                 architecture = mips
                 if bitness is None:
                     bitness = 32
+            elif ppc := looksLikePpc(file_content):
+                LOGGER.warning("Buffer contains PowerPC machine code; disassembling as %s rather than intel.", ppc)
+                # the backend tells 32 from 64 bit by the frames the code opens
+                architecture = ppc
             else:
                 unsupported_instruction_set = detectUnsupportedInstructionSet(file_content)
         architecture = architecture or "intel"
