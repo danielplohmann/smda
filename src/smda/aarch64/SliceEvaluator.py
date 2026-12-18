@@ -217,7 +217,7 @@ class AArch64SliceEvaluator(SliceEvaluator):
     def _frameWrites(self, insn, expr, written):
         """`expr` past a write to the frame: a whole-slot store gives the slot its value, any
         other write to a live slot, or a move of the register it is based on, is not followed."""
-        slots = leaves(expr, "m", set())
+        slots = leaves(expr, ("m",), set())
         if not slots:
             return expr
         if any(slot[1] in written for slot in slots):
@@ -256,7 +256,7 @@ class AArch64SliceEvaluator(SliceEvaluator):
 
     def _step(self, insn, expr):
         mnemonic = insn.mnemonic
-        live = leaves(expr, "r", set())
+        live = leaves(expr, ("r",), set())
         if mnemonic in _CALLS:
             if any(leaf[1] in _CALL_CLOBBERED for leaf in live):
                 raise Unresolvable("call")
@@ -276,7 +276,7 @@ class AArch64SliceEvaluator(SliceEvaluator):
             # nothing reported written by something that is no plain store: not to be trusted
             raise Unresolvable(mnemonic)
         expr = self._frameWrites(insn, expr, written)
-        live = leaves(expr, "r", set())
+        live = leaves(expr, ("r",), set())
         hit = {family for family in written if ("r", family) in live}
         if not hit:
             return expr

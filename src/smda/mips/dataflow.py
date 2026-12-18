@@ -636,8 +636,8 @@ class SliceEvaluator:
         return None if first < cursor <= written_at else value
 
     def _storesTo(self, word, slot):
-        size = _STORES.get(word >> 26)
-        return size and rs_field(word) == slot[1] and -size < signed16(word) - slot[2] < self._d.pointer_size
+        width = _STORES.get(word >> 26)
+        return width and rs_field(word) == slot[1] and -width < signed16(word) - slot[2] < self._d.pointer_size
 
     def _goesOn(self):
         """Whether the walk may go on where it used to end: what it takes from there is not on
