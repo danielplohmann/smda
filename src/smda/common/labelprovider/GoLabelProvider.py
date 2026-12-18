@@ -217,17 +217,17 @@ class GoSymbolProvider(AbstractLabelProvider):
     def is_active(self):
         return bool(self._func_symbols)
 
-    def _readUtf8(self, buffer):
-        null_byte_index = buffer.find(b"\x00")
+    def _readUtf8(self, buffer, start=0):
+        null_byte_index = buffer.find(b"\x00", start)
         if null_byte_index == -1:
             # No terminator (truncated/corrupt name table): decode a bounded prefix so a
             # genuinely-present name is preserved, without decoding the entire binary tail.
-            null_byte_index = min(len(buffer), _MAX_SYMBOL_NAME_LEN)
+            null_byte_index = min(len(buffer), start + _MAX_SYMBOL_NAME_LEN)
         # errors="replace" is intentional: a single bad byte should not abort parsing of the
         # entire symbol table (the old hex-decode path raised and lost all symbols for the binary).
         # the middle dot separates a package path from a symbol; debug/gosym renders it as a
         # period, so a name reported here matches what go tool nm prints for the same function
-        return buffer[:null_byte_index].decode("utf-8", errors="replace").replace("\u00b7", ".")
+        return buffer[start:null_byte_index].decode("utf-8", errors="replace").replace("\u00b7", ".")
 
     def _parse_pclntab(self, pclntab_offset, binary, text_start=None):
         pclntab_buffer = binary[pclntab_offset:]
@@ -329,7 +329,7 @@ class GoSymbolProvider(AbstractLabelProvider):
                 )[0]
                 # only take lower 32bit in case of 64bit binaries.
                 name_offset &= 0xFFFFFFFF
-                function_name = self._readUtf8(function_name_buffer[name_offset:])
+                function_name = self._readUtf8(function_name_buffer, name_offset)
                 functions[function_offset + start_text] = function_name
         else:
             # a 1.16 _func opens with a pointer-wide entry address, where 1.18+ has a uint32
@@ -355,6 +355,6 @@ class GoSymbolProvider(AbstractLabelProvider):
                     delete = True
                     offsets2.pop(offset)
                     continue
-                function_name = self._readUtf8(function_name_buffer[name_offset:])
+                function_name = self._readUtf8(function_name_buffer, name_offset)
                 functions[function_offset + start_text] = function_name
         return functions

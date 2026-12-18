@@ -73,6 +73,9 @@ past roughly six lines it belongs in the PR the entry links.
 ### Added
 
 ### Changed
+- **(labels)** Go function names are read in place. Each name was cut from a copy of the rest of the mapped
+  image, which is tens of megabytes per function once a large `.noptrbss` sits behind the tables. *One 7 MB ppc64
+  Go binary with 7,090 functions: 177 s in the name reader alone before, 43 s for the whole analysis after; names unchanged.*
 
 ### Deprecated
 
