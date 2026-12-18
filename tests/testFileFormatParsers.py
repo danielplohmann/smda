@@ -600,7 +600,7 @@ class SmdaIntegrationTestSuite(unittest.TestCase):
         # both MIPS endiannesses, bitness derived from the ELF class
         "mirai_mips_xored": ("mips", 32, True),
         "mirai_mipsel_xored": ("mipsel", 32, True),
-        "mirai_ppc_xored": ("ppc", 32, False),
+        "mirai_ppc_xored": ("ppc", 32, True),
         "mirai_sparc_xored": ("sparc", 32, False),
         "mirai_m68k_xored": ("m68k", 32, False),
         "mirai_sh4_xored": ("sh", 32, False),

@@ -45,8 +45,8 @@ cost:
 ```
 
 **The prefix is the PR title's own scope token**, from the list `.github/workflows/semantic-pr-title.yml` already
-enforces: `core`, `intel`, `aarch64`, `arm`, `dalvik`, `cil`, `common`, `utility`, `loaders`, `labels`, `report`, `ida`,
-`binja`, `cli`, `profiling`, `tests`, `ci`, `build`, `docs`. A PR carrying no scope gets no prefix rather than an invented
+enforces: `core`, `intel`, `aarch64`, `arm`, `ppc`, `dalvik`, `cil`, `common`, `utility`, `loaders`, `labels`, `report`,
+`ida`, `binja`, `cli`, `profiling`, `tests`, `ci`, `build`, `docs`. A PR carrying no scope gets no prefix rather than an invented
 one, and a scope added to that workflow is available here the same day -- one vocabulary, enforced in one place.
 
 Four rules for the content:
@@ -73,9 +73,6 @@ past roughly six lines it belongs in the PR the entry links.
 ### Added
 
 ### Changed
-- **(labels)** Go function names are read in place. Each name was cut from a copy of the rest of the mapped
-  image, which is tens of megabytes per function once a large `.noptrbss` sits behind the tables. *One 7 MB ppc64
-  Go binary with 7,090 functions: 177 s in the name reader alone before, 43 s for the whole analysis after; names unchanged.*
 - **(mips)** The def-use walk takes its expression helpers (`substitute`, `leaves`, `size`, `mentions`, `INDEX`,
   `Unresolvable`) from `smda.common.slicing` instead of its own copies. `leaves` there takes several kinds, and
   `substitute`, `size` and `mentions` are plain loops now, which pays for the move on every backend that uses
@@ -88,6 +85,42 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+
+### Security
+
+### Compatibility
+
+## [v7.0.0] - 2026-12-18
+
+### Added
+- **(ppc)** PowerPC backend: `ppc` (big endian) and `ppcle` reports for 32- and 64-bit ELF files (32-bit SysV,
+  64-bit ELFv1 and ELFv2) and for buffers, which are routed there when they are dense in `blr` words. Function
+  starts come from the entry point, call targets, symbols, the `.opd` descriptors of ELFv1 (a function is where its
+  descriptor points), `.eh_frame`, data pointers, Go's pclntab and a gap pass that steps over padding (`nop`, `ori
+  r2,r2,0`, `trap`, zero words) and traceback tables. An ELFv2 function is reported at its global entry; the local
+  entry eight bytes in is not one of its own. `bcl 20,31` and `bl .+4` that only read the program counter are not
+  calls. `bctr` dispatches and calls through `ctr` are resolved by a backward walk over the register's definitions
+  (`smda.common.slicing`), which gives switch tables, TOC and GOT loads and the import behind a linker call stub
+  (32-bit PLT and secure-PLT, `plt_call`) at the call into it; a stub of a 64-bit file whose import has a name is
+  an API thunk itself. `pic_hash` and `opc_hash` byte forms are written most significant byte first in both byte
+  orders. Mach-O and XCOFF PowerPC stay without a backend. *Measured against the symbol tables and DWARF of the
+  unstripped twins of 1,418 stripped binaries: 110 gcc 13 / clang 18 builds of zlib, lz4, Lua and a C++ program and
+  1,308 of busybox, dropbear, inetutils and lighttpd, for ppc, ppc64 and ppc64le at -O0, -O2, -O3 and -Os, static
+  and dynamic, 336,235 functions:* 38 starts missed, 8 reported that no symbol names, no function running into the
+  next one. All 38 misses are in statically linked ppc64le glibc: POWER9/POWER10 variants that begin with an
+  instruction capstone 5 does not decode (`scv`, prefixed instructions, quad-precision VSX). The extras are dead
+  epilogues behind a call that does not return at -O0 and two one-instruction blocks. 0.7% of the instruction words
+  inside the symbols' ranges are not reached (computed gotos without a bound, code behind calls that do not return,
+  traceback bytes counted into a symbol's size). *533 PowerPC malware files (Mirai, Gafgyt, Tsunami and others, 36
+  of them unpacked from UPX first):* 509 analysed, none crashed or timed out; the 24 that return an error report
+  are the still-packed files, whose program headers describe an image larger than `MAX_IMAGE_SIZE`.
+
+### Changed
+- **(labels)** Go function names are read in place. Each name was cut from a copy of the rest of the mapped
+  image, which is tens of megabytes per function once a large `.noptrbss` sits behind the tables. *One 7 MB ppc64
+  Go binary with 7,090 functions: 177 s in the name reader alone before, 43 s for the whole analysis after; names unchanged.*
+
+### Fixed
 - **(mips)** More switch dispatches resolved. A `jr` that several table loads branch to (printf in busybox and
   uClibc) took the table of the first way decoded; it is asked again for each way in. Where ways meet, a
   caller-saved register that every reaching write sets to the same constant is that constant, also across a
@@ -96,9 +129,14 @@ past roughly six lines it belongs in the PR the entry links.
   the table. *On the 213 binaries with symbols: 27,669 more instructions decoded inside known functions, none
   lost, 4 false starts fewer (Lua's interpreter loop at clang -O0), no start missed that was found before.*
 
-### Security
-
 ### Compatibility
+- None of the three constants moves; escaped-block shingles, minhashes and `pic_hash` values of x86 and CIL
+  functions are unchanged. x86, CIL, ARM and AArch64 output is unchanged (bundled fixtures: same blocks,
+  references and hashes).
+- Recovery output moves on MIPS binaries with switch dispatches (#489): function starts stay, more instructions
+  are decoded inside them, and some false starts in code that used to stay undecoded go away.
+- PowerPC ELF files and buffers dense in `blr` words, which came back as an error report naming the instruction
+  set, now come back as `ppc` / `ppcle` reports.
 
 ## [v6.0.0] - 2026-12-17
 
@@ -1485,7 +1523,8 @@ the very bottom predate versioned releases entirely.
  * 2018-11-26: Better handling of multibyte NOPs, ELF loader now provides base addr.
  * 2018-09-28: We now have functional PE/ELF loaders.
 
-[Unreleased]: https://github.com/danielplohmann/smda/compare/v6.0.0...HEAD
+[Unreleased]: https://github.com/danielplohmann/smda/compare/v7.0.0...HEAD
+[v7.0.0]: https://github.com/danielplohmann/smda/compare/v6.0.0...v7.0.0
 [v6.0.0]: https://github.com/danielplohmann/smda/compare/v5.2.1...v6.0.0
 [v5.2.1]: https://github.com/danielplohmann/smda/compare/v5.2.0...v5.2.1
 [v5.2.0]: https://github.com/danielplohmann/smda/compare/v5.1.1...v5.2.0
