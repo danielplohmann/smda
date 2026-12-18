@@ -76,6 +76,12 @@ past roughly six lines it belongs in the PR the entry links.
 - **(labels)** Go function names are read in place. Each name was cut from a copy of the rest of the mapped
   image, which is tens of megabytes per function once a large `.noptrbss` sits behind the tables. *One 7 MB ppc64
   Go binary with 7,090 functions: 177 s in the name reader alone before, 43 s for the whole analysis after; names unchanged.*
+- **(mips)** The def-use walk takes its expression helpers (`substitute`, `leaves`, `size`, `mentions`, `INDEX`,
+  `Unresolvable`) from `smda.common.slicing` instead of its own copies. `leaves` there takes several kinds, and
+  `substitute`, `size` and `mentions` are plain loops now, which pays for the move on every backend that uses
+  them. The walk stays in `mips/dataflow.py`: it follows every way into a jump and names call targets, which the
+  shared single-path walk does not. *Python 3.13: whole reports identical on 156 built MIPS binaries and 74
+  Malpedia MIPS samples (not bundled); callgrind -0.11% on three of the built binaries.*
 
 ### Deprecated
 
