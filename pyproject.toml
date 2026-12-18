@@ -22,6 +22,7 @@ keywords = [
     "x86",
     "aarch64",
     "mips",
+    "powerpc",
     "cil",
     "dalvik",
 ]

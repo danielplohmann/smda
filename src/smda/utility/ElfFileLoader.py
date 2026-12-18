@@ -29,8 +29,8 @@ _ELF_MACHINE_TYPES = {
     lief.ELF.ARCH.I386: ("intel", 32, True),
     lief.ELF.ARCH.AARCH64: ("aarch64", 64, True),
     lief.ELF.ARCH.ARM: ("arm", 32, True),
-    lief.ELF.ARCH.PPC64: ("ppc", 64, False),
-    lief.ELF.ARCH.PPC: ("ppc", 32, False),
+    lief.ELF.ARCH.PPC64: ("ppc", 64, True),
+    lief.ELF.ARCH.PPC: ("ppc", 32, True),
     lief.ELF.ARCH.SPARCV9: ("sparc", 64, False),
     lief.ELF.ARCH.SPARC: ("sparc", 32, False),
     lief.ELF.ARCH.MIPS: ("mips", 0, True),
@@ -93,6 +93,8 @@ def _resolve_elf_machine(elffile):
             return "mips16", bitness, False
         if header.identity_data != lief.ELF.Header.ELF_DATA.MSB:
             architecture = "mipsel"
+    if architecture == "ppc" and header.identity_data != lief.ELF.Header.ELF_DATA.MSB:
+        architecture = "ppcle"
     return architecture, bitness, has_backend
 
 
@@ -488,17 +490,22 @@ class ElfFileLoader:
         delta = base_addr - parsed.imagebase
         targets = {}
         try:
-            for relocation in parsed.dynamic_relocations:
-                if relocation.type in (
-                    lief.ELF.Relocation.TYPE.X86_64_RELATIVE,
-                    lief.ELF.Relocation.TYPE.AARCH64_RELATIVE,
-                ):
-                    targets[relocation.address + delta] = relocation.addend + delta
-                elif relocation.type == lief.ELF.Relocation.TYPE.X86_RELATIVE:
-                    # REL form: the addend is the word already stored in the slot
-                    stored = bytes(parsed.get_content_from_virtual_address(relocation.address, 4))
-                    if len(stored) == 4:
-                        targets[relocation.address + delta] = int.from_bytes(stored, "little") + delta
+            with warnings.catch_warnings():
+                # lief warns on every relocation type outside its enum
+                warnings.simplefilter("ignore", RuntimeWarning)
+                for relocation in parsed.dynamic_relocations:
+                    if relocation.type in (
+                        lief.ELF.Relocation.TYPE.X86_64_RELATIVE,
+                        lief.ELF.Relocation.TYPE.AARCH64_RELATIVE,
+                        lief.ELF.Relocation.TYPE.PPC64_RELATIVE,
+                        lief.ELF.Relocation.TYPE.PPC_RELATIVE,
+                    ):
+                        targets[relocation.address + delta] = relocation.addend + delta
+                    elif relocation.type == lief.ELF.Relocation.TYPE.X86_RELATIVE:
+                        # REL form: the addend is the word already stored in the slot
+                        stored = bytes(parsed.get_content_from_virtual_address(relocation.address, 4))
+                        if len(stored) == 4:
+                            targets[relocation.address + delta] = int.from_bytes(stored, "little") + delta
         except Exception:
             return targets
         return targets

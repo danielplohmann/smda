@@ -45,8 +45,8 @@ cost:
 ```
 
 **The prefix is the PR title's own scope token**, from the list `.github/workflows/semantic-pr-title.yml` already
-enforces: `core`, `intel`, `aarch64`, `arm`, `dalvik`, `cil`, `common`, `utility`, `loaders`, `labels`, `report`, `ida`,
-`binja`, `cli`, `profiling`, `tests`, `ci`, `build`, `docs`. A PR carrying no scope gets no prefix rather than an invented
+enforces: `core`, `intel`, `aarch64`, `arm`, `ppc`, `dalvik`, `cil`, `common`, `utility`, `loaders`, `labels`, `report`,
+`ida`, `binja`, `cli`, `profiling`, `tests`, `ci`, `build`, `docs`. A PR carrying no scope gets no prefix rather than an invented
 one, and a scope added to that workflow is available here the same day -- one vocabulary, enforced in one place.
 
 Four rules for the content:
@@ -71,6 +71,27 @@ past roughly six lines it belongs in the PR the entry links.
 ## [Unreleased]
 
 ### Added
+- **(ppc)** PowerPC backend: `ppc` (big endian) and `ppcle` reports for 32- and 64-bit ELF files (32-bit SysV,
+  64-bit ELFv1 and ELFv2) and for buffers, which are routed there when they are dense in `blr` words. Function
+  starts come from the entry point, call targets, symbols, the `.opd` descriptors of ELFv1 (a function is where its
+  descriptor points), `.eh_frame`, data pointers, Go's pclntab and a gap pass that steps over padding (`nop`, `ori
+  r2,r2,0`, `trap`, zero words) and traceback tables. An ELFv2 function is reported at its global entry; the local
+  entry eight bytes in is not one of its own. `bcl 20,31` and `bl .+4` that only read the program counter are not
+  calls. `bctr` dispatches and calls through `ctr` are resolved by a backward walk over the register's definitions
+  (`smda.common.slicing`), which gives switch tables, TOC and GOT loads and the import behind a linker call stub
+  (32-bit PLT and secure-PLT, `plt_call`) at the call into it; a stub of a 64-bit file whose import has a name is
+  an API thunk itself. `pic_hash` and `opc_hash` byte forms are written most significant byte first in both byte
+  orders. Mach-O and XCOFF PowerPC stay without a backend. *Measured against the symbol tables and DWARF of the
+  unstripped twins of 1,418 stripped binaries: 110 gcc 13 / clang 18 builds of zlib, lz4, Lua and a C++ program and
+  1,308 of busybox, dropbear, inetutils and lighttpd, for ppc, ppc64 and ppc64le at -O0, -O2, -O3 and -Os, static
+  and dynamic, 336,235 functions:* 38 starts missed, 8 reported that no symbol names, no function running into the
+  next one. All 38 misses are in statically linked ppc64le glibc: POWER9/POWER10 variants that begin with an
+  instruction capstone 5 does not decode (`scv`, prefixed instructions, quad-precision VSX). The extras are dead
+  epilogues behind a call that does not return at -O0 and two one-instruction blocks. 0.7% of the instruction words
+  inside the symbols' ranges are not reached (computed gotos without a bound, code behind calls that do not return,
+  traceback bytes counted into a symbol's size). *533 PowerPC malware files (Mirai, Gafgyt, Tsunami and others, 36
+  of them unpacked from UPX first):* 509 analysed, none crashed or timed out; the 24 that return an error report
+  are the still-packed files, whose program headers describe an image larger than `MAX_IMAGE_SIZE`.
 
 ### Changed
 
@@ -83,6 +104,9 @@ past roughly six lines it belongs in the PR the entry links.
 ### Security
 
 ### Compatibility
+- No compatibility constant moves and x86, CIL, ARM, AArch64 and MIPS output is unchanged (bundled fixtures:
+  same blocks, references and hashes). PowerPC ELF files and buffers dense in `blr` words, which came back as an
+  error report naming the instruction set, now come back as `ppc` / `ppcle` reports.
 
 ## [v6.0.0] - 2026-12-17
 

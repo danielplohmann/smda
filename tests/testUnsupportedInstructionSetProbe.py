@@ -19,7 +19,6 @@ FIXTURES = Path(__file__).resolve().parent
 
 # every bundled sample of an instruction set SMDA has no backend for
 UNSUPPORTED_FIXTURES = {
-    "mirai_ppc_xored": "ppc",
     "mirai_sparc_xored": "sparc",
     "mirai_nios2_xored": "nios2",
     "mirai_openrisc_xored": "openrisc",
@@ -225,17 +224,17 @@ class UnsupportedBufferReportTestSuite(unittest.TestCase):
     wrong; naming the instruction set and refusing is the more useful answer."""
 
     def test_a_foreign_buffer_is_reported_as_an_error(self):
-        report = Disassembler(config=_config()).disassembleBuffer(_load("mirai_ppc_xored"), 0x400000)
+        report = Disassembler(config=_config()).disassembleBuffer(_load("mirai_sparc_xored"), 0x400000)
 
         self.assertEqual(report.status, "error")
         self.assertEqual(len(list(report.getFunctions())), 0)
-        self.assertIn("ppc", report.message or "")
+        self.assertIn("sparc", report.message or "")
 
     def test_an_explicitly_named_architecture_still_wins(self):
         """A caller that hands foreign bytes to a named backend on purpose - the buffer fuzz
         target does exactly this - must not be overruled by the probe."""
         report = Disassembler(config=_config()).disassembleBuffer(
-            _load("mirai_ppc_xored"), 0x400000, architecture="intel"
+            _load("mirai_sparc_xored"), 0x400000, architecture="intel"
         )
 
         self.assertEqual(report.status, "ok")
