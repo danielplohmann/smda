@@ -24,6 +24,12 @@ class FunctionAnalysisState(_CommonFunctionAnalysisState):
         self.dead_calls = set()
         # where the function ends when run into: behind the argument area such a call leaves
         self.cut_at = None
+        # resolved `jr` -> (register, the ways there that have been asked for a table of their own)
+        self.shared_jumps = {}
+        # the table readings a dispatch of this function has been resolved from (see dataflow)
+        self.dispatched = set()
+        # (callee, register) -> whether a call of it leaves the register alone (see dataflow)
+        self.callee_keeps = {}
         # (last address, gp or None) of the gp setup being decoded (see dataflow.trackConstants)
         self.gp_setup = None
         # (address, FLOW_* kind, payload) of the last branch, waiting for its delay slot
@@ -32,6 +38,8 @@ class FunctionAnalysisState(_CommonFunctionAnalysisState):
         self.frame_pointer = False
         # steps the backward walks of this function have taken (see dataflow._FUNCTION_STEPS)
         self.slice_steps = 0
+        # and the walks from a jump that dispatches share, one way in at a time
+        self.via_steps = 0
         # the unbounded tables a dispatch of this function was walked to the end for (see dataflow)
         self.open_tables = set()
         # register or sp slot -> the constant the function keeps there, or None (see dataflow)

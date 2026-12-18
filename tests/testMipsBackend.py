@@ -10,6 +10,7 @@ import lief
 from capstone import CS_ARCH_MIPS, CS_MODE_BIG_ENDIAN, CS_MODE_MIPS64, Cs
 
 from smda.Disassembler import Disassembler
+from smda.mips.dataflow import SliceEvaluator
 from smda.mips.definitions import (
     CALL_MNEMONICS,
     FLOW_CALL,
@@ -197,6 +198,19 @@ class MipsBufferTest(unittest.TestCase):
         self.assertEqual(report.status, "ok")
         self.assertLess(time.monotonic() - started, 5)
 
+    def testAnExpressionThatDoublesOnTheWayToASharedJumpIsGivenUp(self):
+        # two table bases meet; 25 times addu $s1, $s1, $s1; sltiu $v1, $s1, 4; beqz $v1, out;
+        # sll $v0, $s1, 2; addu $v0, $v0, $a3; lw $v0, 0($v0); jr $v0
+        bases = [0x14C00004, 0, 0x3C070040, 0x10000003, 0x24E700EC, 0x3C070040, 0x24E700FC]
+        jump = [0x2E230004, 0x10600016, 0, 0x00111080, 0x00471021, 0x8C420000, 0x00400008, 0]
+        cases = [word for value in range(8) for word in (0x1000000F - 2 * value, 0x24020000 | value)]
+        table = [0x4000A4 + 8 * index for index in range(8)]
+        words = [0x27BDFFE0, *bases, *[0x02318821] * 25, *jump, *cases, 0x03E00008, 0x27BD0020, *table, 0, 0]
+        started = time.monotonic()
+        report = self._report(words)
+        self.assertEqual(report.status, "ok")
+        self.assertLess(time.monotonic() - started, 5)
+
     def testABoundCheckOnWhatDoublesIsGivenUp(self):
         # 40 times addu $v0, $v0, $v0; sltiu $v1, $v0, 5; beqz $v1, out; a table jump on $a0
         table_jump = [0x00044080, 0x3C010040, 0x24210100, 0x01014021, 0x8D080000, 0x01000008, 0x00000000]
@@ -205,6 +219,72 @@ class MipsBufferTest(unittest.TestCase):
         report = self._report([*words, 0x03E00008, 0x27BD0020])
         self.assertEqual(report.status, "ok")
         self.assertLess(time.monotonic() - started, 5)
+
+    def testAWalkFromAWriterGivesUpOnWhatIsNoConstant(self):
+        # two ways meet in front of a dispatch off $v1, each behind 60 times addu $v1, $v1, $a1
+        chain = [0x00651821] * 60
+        jump = [0x2C810004, 0x10200006, 0, 0x00041080, 0x00431021, 0x8C420000, 0x00400008, 0]
+        words = [0x27BDFFE0, *chain, 0x14C0003D, 0, *chain, *jump, 0x03E00008, 0x27BD0020]
+        nested = []
+        step = SliceEvaluator._step
+
+        def counted(evaluator, *args):
+            if evaluator._outer is not None:
+                nested.append(args[0])
+            return step(evaluator, *args)
+
+        with patch.object(SliceEvaluator, "_step", counted):
+            self._report(words)
+        # a constant takes a handful of instructions: neither walk goes up its whole chain
+        self.assertLessEqual(len(nested), 32)
+
+    def testAWriterInTheDelaySlotOfALikelyBranchIsNoConstantWhereWaysMeet(self):
+        # lui/addiu $v1, T; beql $a1, $zero, M; addiu $v1, 16; beql $a2, $zero, M; addiu $v1, 16; b out
+        # M: the table read is T + 16 whichever branch was taken, and never T + 32
+        head = [0x27BDFFE0, 0x2C810004, 0x1020002D, 0x00042080, 0x14E0000D, 0]
+        ways = [0x3C030040, 0x246300C8, 0x50A00005, 0x24630010, 0x50C00003, 0x24630010, 0x10000023, 0]
+        reads = [0x00641821, 0x8C620000, 0x10000005, 0, 0x3C030040, 0x246300E8, 0x00641821, 0x8C620000]
+        cases = [word for value in range(12) for word in (0x10000017 - 2 * value, 0x24020000 | value)]
+        table = [0x400060 + 8 * index for index in range(12)]
+        function = self._report(
+            [*head, *ways, *reads, 0x00400008, 0, *cases, 0x03E00008, 0x27BD0020, *table, 0, 0]
+        ).getFunction(0x400000)
+        self.assertEqual(function.blockrefs[0x400058], table[4:])
+
+    def testACaseBetweenWhereWaysMeetAndTheirJumpEndsTheAskingPerWayIn(self):
+        # three table reads run into `M: nop; X: nop; jr $v0`, and the first table decoded has X as a case
+        head = [0x27BDFFE0, 0x2C810004, 0x10200031, 0x00042080, 0x14E0000F, 0, 0x14C00007, 0]
+        reads = [
+            word
+            for low, leave in ((0xF8, 0x1000000B), (0xD8, 0x10000005), (0xE8, 0))
+            for word in (0x3C030040, 0x24630000 | low, 0x00641821, 0x8C620000, leave, 0)
+        ]
+        cases = [word for value in range(12) for word in (0x10000017 - 2 * value, 0x24020000 | value)]
+        tables = [0x4000B0, 0x4000B8, 0x4000C0, 0x4000C8, 0x400090, 0x400098, 0x4000A0, 0x4000A8]
+        report = self._report(
+            [*head, *reads[:-2], 0, 0, 0x00400008, 0, *cases, 0x03E00008, 0x27BD0020]
+            + [*tables, 0x400064, 0x400078, 0x400080, 0x400088, 0, 0]
+        )
+        self.assertEqual(report.status, "ok")
+        self.assertEqual(report.getFunction(0x400000).num_instructions, 44)
+
+    def testEntriesForAnUnreachableDefaultAreNotEachLookedPastAgain(self):
+        # a table without bound of 4096 entries: every 64th a case, the others the next function
+        jump = [0x00041080, 0x3C010040, 0x24210054, 0x00220821, 0x8C210000, 0x00200008, 0]
+        cases = [0x10000003, 0x24020000, 0x10000001, 0x24020001, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        table = [0x400048 if index % 64 else 0x40002C + 8 * (index // 64 % 2) for index in range(4096)]
+        words = [0x27BDFFE0, 0xAFBF001C, 0x0C100012, 0, *jump, *cases, 0x27BDFFE0, 0x03E00008, 0x27BD0020, *table]
+        read = []
+        evaluate = SliceEvaluator._evaluate
+
+        def counted(evaluator, *args):
+            read.append(args[1])
+            return evaluate(evaluator, *args)
+
+        with patch.object(SliceEvaluator, "_evaluate", counted):
+            report = self._report(words)
+        self.assertEqual(self._sizes(report), [(0x400000, 18), (0x400048, 3)])
+        self.assertLess(len(read), 32 * len(table))
 
     def testACallOfTheNextFunctionNamesIt(self):
         # addiu $sp, -32; sw $ra; jal next; nop; next: addiu $sp, -32; jr $ra; addiu $sp, 32
@@ -337,6 +417,26 @@ class MipsBufferTest(unittest.TestCase):
         # jr $ra; nop; then lui $v0; lw $v1, 0x100($v0); addiu $sp, $sp, -32; sw $ra; ...
         words = [0x03E00008, 0, 0x3C020040, 0x8C430100, 0x27BDFFE0, 0xAFBF001C, 0x8FBF001C, 0x03E00008, 0x27BD0020]
         self.assertEqual(self._sizes(self._report(words)), [(0x400000, 2), (0x400008, 7)])
+
+    def testAConstantOneWayToASharedJumpBringsIsALabelOnlyInsideTheFunction(self):
+        # f: `jr $v0` reached with lui/addiu of g on one way and of h on the other; g is a leaf
+        # right behind f that nothing calls, h is called elsewhere
+        words = """03E00008 24020001 27BDFFE0 AFBF001C 0C10001B 00000000 8FBF001C 03E00008 27BD0020 27BDFFE0
+            AFBF001C 0C100000 00000000 8FBF001C 10400004 00000000 3C020040 10000003 2442005C 3C020040 2442006C
+            00400008 27BD0020 3C030041 8C620000 03E00008 24420001 3C030041 8C620004 03E00008 24420002 00000000"""
+        report = self._report([int(word, 16) for word in words.split()])
+        self.assertEqual(self._sizes(report)[2:], [(0x400024, 14), (0x40005C, 4), (0x40006C, 4)])
+
+    def testAJumpThroughT9ResolvedLateIsNotAskedPerWayIn(self):
+        # f: one `jr $t9` reached with `move $t9, $a1`, a table load and lui/addiu of g, which
+        # follows f's cases: the tail call to g does not make g a label of f
+        words = """03E00008 24020001 27BDFFE0 AFBF001C 14E0000E 00000000 14C00009 00000000 2C810004 10200014
+            3C010040 0004C880 242100A0 0039C821 10000005 8F390000 3C190040 10000002 27390084 00A0C825 8FBF001C
+            03200008 27BD0020 10000006 24050001 10000004 24050002 10000002 24050003 24050004 00A01025 03E00008
+            27BD0020 3C030041 8C620000 03E00008 24420001 00000000 00000000 00000000 0040005C 00400064 0040006C
+            00400074 00000000 00000000 00000000 00000000"""
+        report = self._report([int(word, 16) for word in words.split()])
+        self.assertIn((0x400084, 4), self._sizes(report))
 
     def testACalleeReachedThroughLuiAddiuT9CanBeTheOneThatNeverReturns(self):
         # die: b die. mid calls it with `lui $t9; addiu $t9; jalr $t9` and has a return behind
@@ -600,6 +700,57 @@ class MipsBufferTest(unittest.TestCase):
         call = [0x0C100000, 0, 0x0220C825, 0x0320F809, 0, 0x8FB10018, 0x8FBF001C, 0x03E00008, 0x27BD0020]
         report = self._report([*die, *h, *head, *call])
         self.assertEqual(report.getFunction(0x400010).outrefs[0x40003C], [0x400008])
+
+    def testAMaskLoadedIntoARegisterBoundsTheTable(self):
+        # clang -O0: srl $v0, $a0, 0; li $v1, 3; and $v0, $v0, $v1; the word behind the table points into a case
+        jump = [0x00041002, 0x24030003, 0x00431024, 0x00021080, 0x3C010040, 0x24210050, 0x00220821, 0x8C210000]
+        cases = [0x10000006, 0x24020001, 0x10000004, 0x24020002, 0x10000002, 0x24020003, 0x24020004]
+        table = [0x0040002C, 0x00400034, 0x0040003C, 0x00400044, 0x00400030]
+        words = [0x27BDFFE0, *jump, 0x00200008, 0, *cases, 0x03E00008, 0x27BD0020, *table]
+        function = self._report(words).getFunction(0x400000)
+        self.assertEqual(sorted(function.blocks), [0x400000, 0x40002C, 0x400034, 0x40003C, 0x400044, 0x400048])
+
+    def testAnUnreachableDefaultAtTheEndOfTheFunctionIsNotTheEndOfTheTable(self):
+        # clang's table for a switch whose default cannot happen: {4 cases, the next function, a 5th case}
+        caller = [0x27BDFFE0, 0xAFBF001C, 0x0C10001A, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        jump = [0x27BDFFE0, 0x00041080, 0x3C010040, 0x24210074, 0x00220821, 0x8C210000, 0x00200008, 0]
+        cases = [0x10000008, 0x24020001, 0x10000006, 0x24020002, 0x10000004, 0x24020003, 0x10000002, 0x24020004]
+        tail = [0x24020005, 0x03E00008, 0x27BD0020, 0x27BDFFE0, 0x03E00008, 0x27BD0020]
+        table = [0x0040003C, 0x00400044, 0x0040004C, 0x00400054, 0x00400068, 0x0040005C]
+        function = self._report([*caller, *jump, *cases, *tail, *table]).getFunction(0x40001C)
+        self.assertEqual(
+            sorted(function.blocks), [0x40001C, 0x40003C, 0x400044, 0x40004C, 0x400054, 0x40005C, 0x400060]
+        )
+
+    def testATableWithoutBoundEndsAtAPointerToTheNextFunction(self):
+        # {4 cases}, then pointers that are not the table's: the next function, this function's entry
+        caller = [0x27BDFFE0, 0xAFBF001C, 0x0C10001A, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        jump = [0x27BDFFE0, 0x00041080, 0x3C010040, 0x24210074, 0x00220821, 0x8C210000, 0x00200008, 0]
+        cases = [0x10000008, 0x24020001, 0x10000006, 0x24020002, 0x10000004, 0x24020003, 0x10000002, 0x24020004]
+        tail = [0x24020005, 0x03E00008, 0x27BD0020, 0x27BDFFE0, 0x03E00008, 0x27BD0020]
+        table = [0x0040003C, 0x00400044, 0x0040004C, 0x00400054, 0x00400068, 0x0040001C]
+        function = self._report([*caller, *jump, *cases, *tail, *table]).getFunction(0x40001C)
+        self.assertEqual(function.blockrefs[0x40001C], [0x40003C, 0x400044, 0x40004C, 0x400054])
+
+    def testAMaskSetInADelaySlotIsNotTheMaskOfTheNextInstruction(self):
+        # li $v1, 7; beql $a1, $zero, out; li $v1, 3; and $v0, $a0, $v1: the table has 8 entries
+        head = [0x27BDFFE0, 0x24030007, 0x50A00018, 0x24030003, 0x00831024, 0x00021080]
+        jump = [0x3C010040, 0x24210074, 0x00220821, 0x8C210000, 0x00200008, 0]
+        cases = [word for value in range(7) for word in (0x1000000E - 2 * value, 0x24020000 | value)]
+        table = [0x400030 + 8 * index for index in range(8)]
+        function = self._report(
+            [*head, *jump, *cases, 0x24020007, 0x03E00008, 0x27BD0020, *table, 0, 0, 0]
+        ).getFunction(0x400000)
+        self.assertEqual(function.blockrefs[0x400010], table)
+
+    def testACalleeThatRunsOnIntoTheNextFunctionIsNotTrustedToKeepARegister(self):
+        # lui/addiu $t6, A; jal leaf; jr $t6, and `leaf` falls through into a function that sets $t6
+        caller = [0x27BDFFE0, 0xAFBF001C, 0x3C0E0040, 0x25CE0020, 0x0C10000E, 0, 0x01C00008, 0]
+        rest = [0x10000002, 0x24020001, 0x24020002, 0x8FBF001C, 0x03E00008, 0x27BD0020]
+        leaves = [0x24840001, 0x3C0E0040, 0x25CE0028, 0x03E00008, 0]
+        other = [0x27BDFFE0, 0xAFBF001C, 0x0C10000F, 0, 0x8FBF001C, 0x03E00008, 0x27BD0020, 0, 0]
+        function = self._report([*caller, *rest, *leaves, *other]).getFunction(0x400000)
+        self.assertEqual(function.blockrefs[0x400000], [])
 
     def testALikelyBranchThatFallsThroughHasNotRunItsDelaySlot(self):
         # lui $v0; addiu $v0, L; beql $a0, $zero, out; li $v0, 0; jr $v0

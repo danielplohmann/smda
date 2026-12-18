@@ -82,6 +82,13 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+- **(mips)** More switch dispatches resolved. A `jr` that several table loads branch to (printf in busybox and
+  uClibc) took the table of the first way decoded; it is asked again for each way in. Where ways meet, a
+  caller-saved register that every reaching write sets to the same constant is that constant, also across a
+  direct call to a leaf that leaves it alone. clang's -O0 index forms (`srl r, r, 0`, a mask from `li`) are read,
+  and the entry clang writes for an unreachable default (the end of the function) is skipped instead of ending
+  the table. *On the 213 binaries with symbols: 27,669 more instructions decoded inside known functions, none
+  lost, 4 false starts fewer (Lua's interpreter loop at clang -O0), no start missed that was found before.*
 
 ### Security
 
