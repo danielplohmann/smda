@@ -592,6 +592,9 @@ class X86Backend(ArchBackend):
             self._collectMemRegSlot(state, i_address, i_op_str)
         if resolved:
             return _NORETURN_IMPORT if is_noreturn_api(resolved[1]) else None
+        if local_target == i_address + i_size and self._popsReturnAddress(d, local_target):
+            # the target is the caller's own code, which runs whether or not it ever returns
+            return None
         if local_target is not None:
             analyzer = self._noreturnAnalyzer(d)
             # functions are called many times over: what a target is gets settled once
@@ -611,6 +614,12 @@ class X86Backend(ArchBackend):
             ):
                 return _NORETURN_LOCAL
         return None
+
+    @staticmethod
+    def _popsReturnAddress(d, address):
+        """Whether `pop reg` opens at `address`, as in the `call $+5; pop reg` 32-bit code reads the program
+        counter with. Without the pop it can be a call to a function placed right behind its caller."""
+        return d.disassembly.binary_info.bitness == 32 and 0x58 <= (d.disassembly.getByte(address) or 0) <= 0x5F
 
     @staticmethod
     def _straightRunReturns(d, address):
