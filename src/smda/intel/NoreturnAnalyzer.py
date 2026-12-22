@@ -47,6 +47,18 @@ _KINDS = {
 _RUN_ENDS = frozenset((_RETURN, _TRAP, _JUMP, _STACK_SWITCH, _UNDECIDED))
 _STACK_POINTERS = ("rsp, ", "esp, ")
 _FRAME_POINTERS = (", rbp", ", ebp")
+# a callee that opens by dropping its return address or by writing another one over it does not
+# come back behind its call: the retpoline thunks of gcc and clang, which put a loop there that
+# only speculation enters
+_RETURN_ADDRESS_DROPS = frozenset(
+    (
+        ("lea", "rsp, [rsp + 8]"),
+        ("lea", "esp, [esp + 4]"),
+        ("add", "rsp, 8"),
+        ("add", "esp, 4"),
+    )
+)
+_RETURN_ADDRESS_WRITES = ("qword ptr [rsp], ", "dword ptr [esp], ")
 
 
 class NoreturnAnalyzer:
@@ -213,8 +225,24 @@ class NoreturnAnalyzer:
                     break
                 if self._callEndsPath(addr, size, op_str, depth, in_progress):
                     break
+                if op_str.startswith("0x") and self._discardsReturnAddress(d.getReferencedAddr(op_str)):
+                    # where the callee goes instead is not followed
+                    undecided = True
+                    break
                 addr += size
         return None if undecided else True
+
+    def _discardsReturnAddress(self, target):
+        """Whether the first instruction at `target` drops or overwrites the return address."""
+        if self._decoded.get(target, False) is False:
+            self._decodeRun(self._d.capstone, target)
+        insn = self.decoded_instructions.get(target)
+        if insn is None:
+            return False
+        _address, _size, mnemonic, op_str = insn
+        if mnemonic == "mov":
+            return op_str.startswith(_RETURN_ADDRESS_WRITES)
+        return (mnemonic, op_str) in _RETURN_ADDRESS_DROPS
 
     def _callEndsPath(self, addr, size, op_str, depth, in_progress):
         if op_str.startswith("0x"):

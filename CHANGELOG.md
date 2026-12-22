@@ -85,10 +85,19 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+- **(intel)** Stop judging functions that go through a retpoline thunk as never returning (#496). The thunk calls
+  over a `pause; lfence; jmp` loop into code that drops its own return address (`lea rsp, [rsp + 8]`) or writes the
+  branch target over it (`mov [rsp], rax`), and callers were cut behind their call. *Measured on 74b96aa, Dropbear
+  2022.83, share of the instructions inside function symbols that is recovered: gcc 13 x64 57-61% to 100%, gcc 13
+  x86 75-80% to 99%, clang 18 x64 94-95% to 100%; starts do not move, no function shrinks. Reports identical on the
+  same programs without retpolines and on 189 other x86/x64 binaries. The builds are not bundled.*
 
 ### Security
 
 ### Compatibility
+- **(intel)** Recovery output moves on x86 and x64 code built with retpolines (`-mindirect-branch=thunk`,
+  `-mfunction-return=thunk`, `-mretpoline`, lld's `-z retpolineplt`): functions keep the code behind calls that
+  were cut before (#496).
 
 ## [v7.0.0] - 2026-12-18
 
