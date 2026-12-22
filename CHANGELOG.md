@@ -85,10 +85,18 @@ past roughly six lines it belongs in the PR the entry links.
 ### Removed
 
 ### Fixed
+- **(intel)** Keep the code behind `call $+5; pop reg` in a function that never returns. The call's target is that
+  code, so where it ends in `abort` the target was judged as never returning and the function was cut at the call.
+  32-bit PIC code from clang reads the program counter this way. *Measured on 74b96aa, clang 18 x86 `-O2` builds of
+  Lua, lz4 and a C++ program: functions with missing code 41 to 9; no instruction is lost on 123 built x86/x64
+  binaries. The builds are not bundled.*
 
 ### Security
 
 ### Compatibility
+- **(intel)** Recovery output moves on 32-bit code that reads the program counter with `call $+5` in functions that
+  never return. The Malpedia gate is red by design: one DanaBot sample loses the false function start at 0x6536b6,
+  the `pop eax` of such a call, and its 12 instructions join the function around it.
 
 ## [v7.0.0] - 2026-12-18
 
