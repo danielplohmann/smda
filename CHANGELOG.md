@@ -95,7 +95,8 @@ past roughly six lines it belongs in the PR the entry links.
 
 ### Compatibility
 - **(intel)** Recovery output moves on 32-bit code that reads the program counter with `call $+5` in functions that
-  never return.
+  never return. The Malpedia gate is red by design: one DanaBot sample loses the false function start at 0x6536b6,
+  the `pop eax` of such a call, and its 12 instructions join the function around it.
 
 ## [v7.0.0] - 2026-12-18
 
